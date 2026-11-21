@@ -1075,6 +1075,7 @@ fn attach_endings(words: Vec<ParsedWord>, sources: Vec<Range<usize>>, tokens: &[
             continue;
         };
         let (previous, token) = (&tokens[source.start - 1], &tokens[source.start]);
+        let next = tokens.get(source.start + 1).filter(|next| next.span.start == token.span.end);
         // Particles and auxiliaries under their lemma: the だ of 読んだ is た, the ん of 行かん is ず
         if matches!(token.field(0), "助動詞" | "助詞") {
             let lemma = token.field(7).split('-').next().unwrap_or_default();
@@ -1086,7 +1087,7 @@ fn attach_endings(words: Vec<ParsedWord>, sources: Vec<Range<usize>>, tokens: &[
         }
         word.kind = WordKind::Grammar;
         head.span.end = word.span.end;
-        for form in ending_form(previous, token).into_iter().chain(own_form(token)) {
+        for form in ending_form(previous, token, next).into_iter().chain(own_form(token)) {
             if head.forms.last().map(|f| f.as_ref()) != Some(form) {
                 head.forms.push(form.into());
             }
@@ -1243,9 +1244,12 @@ fn is_derivation(previous: &Token, token: &Token) -> bool {
     }
 }
 
-/// What a conjugation ending (see [`is_ending`]) means, with the ending in its usual form.
-fn ending_form(previous: &Token, token: &Token) -> Option<&'static str> {
+/// What a conjugation ending (see [`is_ending`]) means, with the ending in its usual form. `next` is the token
+/// right after it, if any, which tells apart a few endings UniDic reads the same. The copula's plain form (大丈夫だ,
+/// 励むべきだ) has none: "is" says nothing a learner needs.
+fn ending_form(previous: &Token, token: &Token, next: Option<&Token>) -> Option<&'static str> {
     let form = token.field(5);
+    let next_lemma = next.map_or("", |n| n.field(7));
     Some(match (token.field(0), token.field(7)) {
         ("助動詞", "れる") => "passive (れる)",
         ("助動詞", "られる") => "passive or potential (られる)",
@@ -1267,6 +1271,50 @@ fn ending_form(previous: &Token, token: &Token) -> Option<&'static str> {
         ("助動詞", "だ") if form == "連用形-ニ" => "adverb (に)",
         ("助動詞", "だ") if form == "連用形-一般" => "te-form (で)",
         ("助動詞", "だ") if form.starts_with("連体形") => "before a noun (な)",
+        ("助動詞", "だ") if form.starts_with("仮定形") => "conditional (なら)",
+        ("助動詞", "だ") if form == "連用形-促音便" => "copula (だ)",
+        ("助動詞", "だ") if form == "連用形-融合" => "copula (じゃ = では)",
+        ("助動詞", "べし") if form.starts_with("連体形") => "should (べき)",
+        ("助動詞", "べし") if form.starts_with("連用形") => "in order to (べく)",
+        ("助動詞", "べし") => "should (べし)",
+        ("助動詞", "まじ") => "must not (まじき)",
+        ("助動詞", "やがる") => "contempt (やがる)",
+        ("助動詞", "てく") => "going (てく = ていく)",
+        ("助動詞", "とる") => "ongoing (とる = ている)",
+        ("助動詞", "よる") => "ongoing (よる = ている)",
+        ("助動詞", "てらっしゃる") => "ongoing, honorific (てらっしゃる)",
+        ("助動詞", "たがる") => "wants to (たがる)",
+        // UniDic reads the げ of 言いたげ (たい + げ) as たげる: たげる before て, た or ます, else たげ
+        ("助動詞", "たげる") if token.surface == "たげ" && !matches!(next_lemma, "て" | "た" | "ます") => "seeming to want to (たげ)",
+        ("助動詞", "たげる") => "do for someone (たげる = てあげる)",
+        ("助動詞", "たる" | "ちゃる") => "do to someone (たる = てやる)",
+        ("助動詞", "しめる") => "causative (しめる)",
+        ("助動詞", "つう") => "quoting (って)",
+        // The ん after a verb is the classical volitional む before と, ばかり or a noun (言わんとする, 言わんばかり,
+        // あらん限り), else UniDic's reading of the negative ん (わからん, ならん)
+        ("助動詞", "む") if token.surface.ends_with('ん') && !(matches!(next_lemma, "と" | "ばかり") || next.is_some_and(|n| n.field(0) == "名詞")) => {
+            "negative (ん)"
+        }
+        ("助動詞", "む") => "volitional (む)",
+        ("助動詞", "じ") => "will not (じ)",
+        ("助動詞", "へん") => "negative (へん)",
+        ("助動詞", "なんだ") => "did not (なんだ)",
+        ("助動詞", "り") => "classical perfect (り)",
+        ("助動詞", "たり-完了") => "classical perfect (たり)",
+        ("助動詞", "き") if previous.field(0) == "形容詞" => "before a noun (classical き)",
+        ("助動詞", "き") if form.starts_with("連体形") => "classical past (し)",
+        ("助動詞", "き") => "classical past (き)",
+        ("助動詞", "けり") => "classical past (けり)",
+        ("助動詞", "たり-断定") => "classical copula (たる)",
+        ("助動詞", "なり-断定") => "classical copula (なり)",
+        ("助動詞", "らし") => "seems (らしき)",
+        ("助動詞", "ごとし") => "like (ごとし)",
+        ("助動詞", "じゃ") => "copula (じゃ)",
+        ("助動詞", "や") => "copula (や)",
+        ("助動詞", "どす") => "copula (どす)",
+        ("助動詞", "んす") => "polite (んす)",
+        ("助動詞", "やす") => "polite (やす)",
+        ("助動詞", "はる" | "しゃる") => "honorific (はる)",
         ("形状詞", "そう-様態") => "looks (そう)",
         ("形状詞", "そう-伝聞") => "hearsay (そう)",
         ("形状詞", "みたい") => "seems (みたい)",
@@ -1867,7 +1915,17 @@ mod dictionary_tests {
         // The ない of an adjective is its negative, and the だ of 読んだ is た
         assert_eq!(conjugated("美しくなかった"), one("美しくなかった", "美しい", "negative (ない), past (た)", "無い, た"));
         assert_eq!(conjugated("読んだ"), one("読んだ", "読む", "past (た)", "た"));
-        assert_eq!(conjugated("静かだった"), one("静かだった", "静か", "past (た)", "だ, た"));
+        assert_eq!(conjugated("静かだった"), one("静かだった", "静か", "copula (だ), past (た)", "だ, た"));
+        // Auxiliaries of their own, classical and colloquial; the plain だ says nothing
+        assert_eq!(conjugated("励むべきだ"), one("励むべきだ", "励む", "should (べき)", "べし, だ"));
+        assert_eq!(conjugated("ふざけやがって"), one("ふざけやがって", "ふざける", "contempt (やがる), te-form (て)", "やがる, て"));
+        assert_eq!(conjugated("行くなら").remove(0).2, "conditional (なら)");
+        assert_eq!(conjugated("好きじゃない").remove(0).2, "copula (じゃ = では), negative (ない)");
+        assert_eq!(conjugated("知りたがる").remove(0).2, "wants to (たがる)");
+        // UniDic's misreadings: 言いたげ is たい + げ, and the ん of 話にならん the negative
+        assert_eq!(conjugated("何か言いたげな顔").iter().find(|w| w.0.starts_with("言い")).unwrap().2, "seeming to want to (たげ), before a noun (な)");
+        assert_eq!(conjugated("それでは話にならん").pop().unwrap().2, "negative (ん)");
+        assert_eq!(conjugated("言わんばかりの顔").remove(0).2, "volitional (む)");
         assert_eq!(conjugated("高かったら"), one("高かったら", "高い", "conditional (たら)", "た"));
         assert_eq!(conjugated("早く書け").remove(1), one("書け", "書く", "imperative", "").remove(0));
         // Suffixes that make another word, and plurals; JMdict's words made this way stay whole

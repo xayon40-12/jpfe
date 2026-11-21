@@ -250,6 +250,21 @@ Found by the user in the reader ([plans-sync-and-highlighting.md](plans-sync-and
 
 On the six books, the CLI's outputs are identical, with and without `--include-particles`: the copula is counted as grammar under だ either way.
 
+### 21. Every auxiliary in a word says what it means (commit "Every auxiliary in a word says what it means")
+
+Found by the user in the reader: 励むべきだ showed only 励む, and こきやがって "te-form (て)" with nothing for やがる. Every auxiliary after a verb, adjective or auxiliary is attached (decision 2), but `ending_form` named only some. The survey (six books, [plans-sync-and-highlighting.md](plans-sync-and-highlighting.md)) found 31,116 affixes out of 1,280,823 with no meaning, all auxiliaries: the copula's forms (21,476: plain だ 12,377, なら 4,415, だっ 2,644, じゃ 2,038), べし 4,729, やがる 749, り 560, む 480, てく 463, つう 440, とる 365, たがる 278, き 275, then about thirty rarer ones.
+
+**Decided, with the user:** each gets a meaning in the window: "should (べき)", "in order to (べく)", "must not (まじき)", "contempt (やがる)", "conditional (なら)", "copula (だ)" for the だっ of だった, "copula (じゃ = では)", "going (てく = ていく)", "ongoing (とる = ている)", "wants to (たがる)", "quoting (って)", "causative (しめる)", the classical forms ("classical perfect (り)", "classical past (し)", "classical copula (たる)", "will not (じ)", "did not (なんだ)") and the dialect ones ("negative (へん)", "copula (じゃ)", "copula (や)", "polite (んす)"). **Except the plain だ** (大丈夫だ, 励むべきだ): "is" says nothing a learner needs, so 励むべきだ shows "should (べき)" alone.
+
+**Two UniDic misreadings, told apart by the token after the ending** (`ending_form` now gets it):
+
+- The げ of 言いたげ (たい + げ: 103 times, nearly all of たげる's) is read as たげる (てあげる). たげ before anything but て, た or ます is "seeming to want to (たげ)".
+- The ん after a verb is sometimes read as the classical volitional む where it is the negative (話にならん, わからん, せん). It is "volitional (む)" before と, ばかり or a noun (言わんとする, 言わんばかり, あらん限り), and otherwise "negative (ん)". Only the meaning shown changes: the affix stays む in word lists.
+
+Left as they are: らむ (7, all misreadings), the fused ちゃ of the copula (127).
+
+On the six books, the CLI's outputs are identical, with and without `--include-particles`: `forms` are only shown by the reader.
+
 ## What remains
 
 Every problem of the scan of 2026-11-15 (commit `abd6fcb`) is resolved (decisions 10 to 16), and so are the two found while doing that work (decision 17, and decision 6 of [the reader](decisions-reader.md)), and the two tokenizer errors found by the survey of the reader's colors (decisions 18 and 19), and two found by the user in the reader (decisions 20 and 21).
