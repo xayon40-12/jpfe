@@ -115,11 +115,91 @@ The user saw the highlight and the dictionary window disagree (家 and 心 color
 
 The rule the user then chose, and its results, are decision 9 of [decisions-reader.md](decisions-reader.md).
 
-## Next investigation (after the Dropbox sync and the reader's top-bar change are merged)
+## Reader quirks: investigation (21 November 2026)
 
-The user found these issues on the first page of chapter 0 (the prologue) of 無職転生, on 20 November 2026. The first two show in both the PDF and the EPUB; the third only in the EPUB:
+The user found four quirks in the reader on 20 November 2026, on the first page of the prologue of 無職転生 and in chapter 3 (第三話「魔術教本」). They were investigated before any fix. Nothing is changed yet: each item below gives the cause, how often it happens and the possible fixes, for the user to choose. Counts are over the six test books. 無職転生 is counted twice, once as its EPUB and once as its PDF, unless the five distinct books are given.
 
-- **A に shown as だ in the dictionary window.** In 逆にぼっこぼこにされた, clicking the に of 逆に opens the entry だ ("as used here: auxiliary", then た and 兊【だ】). UniDic likely tags this に as the continuative form of the copula だ, so the window looks up its dictionary form. Find whether the tokenization is right, and whether the window should show the form as written (に, "continuative of だ") rather than だ.
-- **Line breaks after 、 that look inconsistent.** Some columns end right after a comma (兄弟たちの奸計にハマり、 / 見事に家を追い出された。, 床ドンと壁ドンをマスターし、 / 家で傍若無人に…), others run on. Find whether the EPUB itself breaks these lines (the prologue's layout), or whether the extraction or the reader joins or splits sentences and whitespace wrongly.
-- **Spacing in the EPUB much larger than in the PDF.** In the EPUB, the same passage shows an empty column between each line (兄弟たちの…追い出された。 / empty / 床ドンと壁ドンをマスターし、 / empty / 家で傍若無人に…), and a blank cell after ハマり、 before 見事に (likely a full-width space, now given to UniDic as ASCII spaces but still drawn as a cell). Find what the EPUB's markup holds there (empty paragraphs, `<br/>`, spaces) and how the EPUB extraction turns it into lines, then decide how the reader should show it: e.g. collapse empty lines, or treat a full-width space after 、 as a line's continuation.
-- **Endings in a word's span but not explained in the window.** 励むべきだ (chapter 3 of 無職転生) shows only 励む, with no line for べき (should) or だ; こきやがって shows 放く with "te-form (て)" but nothing for やがる (contempt). The span holds these endings, so the tokenizer attaches them, but the meanings list (`ParsedWord::forms`) has no entry for them. Survey which affixes come out without a meaning across the six books, and add the missing ones (べき, やがる, …).
+### 1. The に of 逆に shown as だ
+
+**Cause.** UniDic tags 逆 `名詞,普通名詞,形状詞可能` (a noun that can be a な-adjective) and the に after it `助動詞,助動詞-ダ,連用形-ニ` (the copula's continuative form, as in 静かに). `is_ending` attaches the copula only after a 形状詞 (ぼっこぼこに is ぼっこぼこ, "adverb (に)", in the same sentence). After a noun it does not (decision 2 of word-grouping: nouns take nothing else). So に stays a word of its own, kind Grammar, whose `base_word` is UniDic's orthBase, だ. The window shows `base_word` and its entries (だ, then た and 兊【だ】, which JMdict also reads だ). It never shows the surface に. JMdict merging does not make 逆に either: `longest_headword` skips a run that ends in an auxiliary, and `longest_expression` needs a particle inside the run.
+
+**How often.** Standalone copula に right after a 形状詞可能 noun: 13,090 in the six books (12,414 after a plain one, 676 after a サ変形状詞可能 one), about 11,300 in the five distinct books. The most common: 別に 1,288, 風に 881, 逆に 661, 勝手に 579, 急に 351, 普通に 351, 自由に 268, 無駄に 263, 慎重に 231. Of these, 4,051 are JMdict adverbs written in kanji (16 headwords: 別に, 逆に, 勝手に, 普通に, 急に, 自由に, 馬鹿に, 不意に, 変に…). The same happens to な after these nouns (13,808 standalone な). It also happens to every standalone copula after a noun (学生で, 何だろう: 268,000 in all), where showing だ is right but says nothing of the form.
+
+**Fixes:**
+
+- **A. Attach the copula's に and な to a 形状詞可能 noun** (tokenizer: `is_ending`), as after a 形状詞. 逆に would be 逆, "adverb (に)". The window opens 逆 when に is clicked, and に takes the ending color inside 逆's rectangle. Only に (連用形-ニ) and な (連体形) would attach: they mark the な-adjective use without doubt, while だ, で and だった after these nouns can be the noun with the copula (必要だ). This goes against "nouns take nothing else", for nouns UniDic itself marks as possible な-adjectives. The color does not change: rule 5 of `usage` already makes the noun a な-adjective before a copula. Word lists should not change: the copula is counted as grammar under だ whether it is a word or an affix. This needs the six-book CLI diff.
+- **B. Merge the JMdict adverbs X+に into one word** (tokenizer: an expression rule). 逆に means "conversely" and 別に "(not) particularly". Their glosses share nothing with 逆 and 別, so they are words to learn. But 勝手に, 自由に and 急に are just the な-adjective with に. Merging all 16 would move 4,051 occurrences away from 逆, 別, 勝手, 普通… A rule like decision 3's (merge only when the entry shares no gloss with the noun's) would keep 別に and 逆に and leave the rest. This changes word lists.
+- **C. Say what the form is** (no effect on word lists). Either the tokenizer gives standalone copulas a form as it does for endings ("adverb (に)", "te-form (で)", "before a noun (な)", "conditional (なら)": `own_form` already gives だろう "presumptive"), or the window shows the surface first when it differs from the base form ("に, form of だ"). C helps with every standalone copula. A or B is still needed for 逆に to open 逆.
+
+Proposed: A, plus C for the copulas that stay standalone after nouns. B (limited to 別に and 逆に) is for the user to decide.
+
+### 2. Columns that end at 、
+
+**Cause: the book's own layout.** The prologue is written in short paragraphs, many of them ending at a comma. In the EPUB (WebToEpub, from 小説家になろう) each is its own `<p>`:
+
+```
+<p id="L3">　つい三時間ほど前までは住所不定ではない、</p>
+<p id="L4">　ただの引きこもりベテランニートだったのだが、</p>
+<p id="L7">　兄弟たちの奸計にハマり、見事に家を追い出された。</p>
+<p id="L8"><br /></p>
+<p id="L9">　床ドンと壁ドンをマスターし、</p>
+<p id="L10">　家で傍若無人に振舞っていた俺に味方はいなかった。</p>
+```
+
+The PDF draws each of these as an indented line of its own, and the PDF extraction keeps it a paragraph: it does not reach the full width of 30 characters, and the next line is indented. Both extractions give the same paragraphs, and the reader starts a new column for each one. 床ドンと壁ドンをマスターし、 / 家で傍若無人に… are two paragraphs in both files. 兄弟たちの奸計にハマり、見事に家を追い出された。 is one paragraph of 25 characters in both: it breaks after 、 only when a column holds 12 or 13 cells (with 12, the 、 hangs past the end), so that break was the column length.
+
+**How often.** 無職転生 has 3,966 paragraphs that end in 、 (EPUB; 3,959 in the PDF), out of 133,837 paragraphs. 3,847 of them are followed by an indented paragraph and the rest by dialogue. Re:ゼロ has 14,615, almost all a narration clause before dialogue (「). The other books have 22 to 237.
+
+**Fix:** none proposed. Joining a paragraph that ends in 、 with the next one would rewrite the author's layout. No join or split bug was found: in 無職転生's PDF, the lines ending in 、 that are not followed by an indented line (230) are followed by dialogue or a page number, in every sample checked.
+
+### 3. Spacing in the EPUB
+
+**Cause: the newlines between the XHTML's tags.** `clean_xhtml` (`src/epub.rs`) turns `</p>` and `<br/>` into line breaks, and keeps the source's own newline after each `</p>`. So every paragraph is followed by an empty line, and a blank paragraph `<p><br /></p>` (the author's blank line) becomes four empty lines: "追い出された。\n\n\n\n\n　床ドン". The reader makes an empty column of each empty line. The PDF has no blank lines at all: the なろう PDF does not draw the web version's blank lines, so its scene breaks are lost at the source. Only a line holding a lone full-width space shows as an empty line.
+
+**There is no space after ハマり、.** Both files have ハマり、見事に with nothing between them, and the two extractions are the same there. In vertical text the reader draws 、 in the top-right corner of its own cell (`VerticalForm::Shifted(0.55, -0.55)`), as printed books do, so most of that cell looks empty. That is the likely "blank cell" (*not confirmed*: the same text is drawn the same way from the PDF). Full-width spaces after 、 are rare: 7 in the whole EPUB. After ！ and ？ there are 2,563, which is Japanese typesetting: the reader is right to draw them.
+
+**How much.** In 無職転生's EPUB: 426,439 lines, of which 292,313 are empty (69%). The markup has 133,837 text paragraphs, 52,353 `<p><br /></p>` and 165 paragraphs holding only a full-width space. Blank paragraphs come in runs of 1 (45,588 times), 2 (3,193), 3 (106) and up to 14. The PDF has 458 empty lines in 141,964.
+
+**Fixes:**
+
+- **A. Extraction (proposed):** drop ASCII whitespace between tags (`>[\r\n\t ]+<` → `><`, never the full-width space), and a `<br/>` that ends a `<p>` or `<div>` (so `<p><br/></p>` is one empty line, as a browser shows it). Tried on 無職転生's EPUB: 426,439 lines become 187,288, and 292,313 empty lines become 53,162 (one per blank paragraph). Paragraphs then follow each other like the PDF's, and scene breaks show as one empty column. The words are the same: over the 286 chapters (1,266,417 words), every word's text, key, kind and forms are identical. UniDic skips line breaks, and merging already stops where tokens are not next to each other. So word lists do not change. Spans move, since the text is shorter. A saved reading place is found again by its text (`find_place`), and stored analyses are redone because the viewer's build hash changes with the code.
+- **B. Also collapse runs of empty lines** to one (in the extraction, or in the reader's layout, which can skip empty paragraphs without touching spans). This only matters for the 3,332 runs of 2 or more blank paragraphs left after A. Optional.
+- **C. Reader only:** draw an empty line narrower than a column (as PDF page numbers are drawn half size). This changes how breaks look, not how many there are.
+
+Seen on the way: the EPUB's chapter text starts with its `<h1>` (プロローグ, 第三話「魔術教本」), which the reader shows under the title it already draws, and which word lists count. The PDF's chapter text has no heading.
+
+### 4. Endings with no meaning in the window
+
+**Cause.** `attach_endings` attaches every auxiliary after a verb, adjective or auxiliary (`is_ending`), but `ending_form` and `own_form` give a meaning to only some of them. 励むべきだ is one word: UniDic gives 励む + べき (`助動詞,文語助動詞-ベシ,連体形`) + だ (`助動詞-ダ,終止形`). Both are affixes of 励む (だ attaches because the token before it is an auxiliary), and neither has a form. So the window shows only 励む. In こきやがって, やがっ (`助動詞,五段-ラ行,連用形-促音便`, lemma やがる) has none, and て gives "te-form (て)". In this test sentence JMdict merging made 調子こく of 調子こきやがって; the user's sentence gave 放く.
+
+**How often.** 1,280,823 affixes after a stem in the six books, of which 31,116 have no meaning (2.4%; 25,678 in the five distinct books: 無職転生 5,438, 最果てのパラディン 1,276, 蜘蛛ですが 2,259, 陰の実力者 785, Re:ゼロ 15,920). All of them are auxiliaries. Particles and suffixes all have meanings. Most frequent first, with proposed meanings:
+
+| Auxiliary (UniDic lemma) | Count | Examples | Proposed form |
+|---|---|---|---|
+| だ, plain form (終止形) | 12,377 | 大丈夫だ, いるようだ, 励むべきだ | "plain (だ)", or none |
+| だ, なら (仮定形) | 4,415 | あるなら, するなら | "conditional (なら)" |
+| だ, だっ (連用形-促音便) | 2,644 | 好きだった, ようだった | none ("past (た)" follows) |
+| だ, じゃ (連用形-融合) | 2,038 | いいじゃない, 好きじゃない | "(じゃ = では)" |
+| べし | 4,729 | すべき 562, いうべき, すべく, うべからざる | べき "should (べき)"; べく "in order to (べく)"; べから "must not (べからず)" |
+| やがる | 749 | しやがって, きやがった, してやが | "contempt (やがる)" |
+| り (classical) | 560 | おける 305, 持てる, 生ける, 至れり | "classical perfect (り)" |
+| む (classical) | 480 | 言わん 277, ならん, あらん | "volitional (む)" (わからん, 6, is a UniDic misreading of the negative) |
+| てく | 463 | 連れてって, 出てった, 置いてく | "going (てく = ていく)" |
+| つう | 440 | しろって, だっつー, つって | "quoting (って)" |
+| とる | 365 | しとる, 知っとる, しとった | "ongoing (とる = ている)" |
+| たがる | 278 | 会いたがって, 知りたがる | "wants to (たがる)" |
+| き (classical) | 275 | 至りし, せし, 忌まわしき, 思いき | "classical past (し)"; after an adjective, UniDic's reading of the classical しき |
+| じゃ (dialect) | 156 | すぎじゃ, いんじゃ | "copula (じゃ)" |
+| んす | 141 | ありんした, ござりんす | "polite (んす)" |
+| たげる | 138 | 言いたげ 103, したげる | "do for someone (たげる = てあげる)"; 言いたげ(な) is たい + げ, misread by UniDic: "seeming to want to (たげ)" |
+| しめる | 121 | 知らしめる, 至らしめた | "causative (しめる)" |
+| てらっしゃる | 120 | 行ってらっしゃい, してらっしゃる | "ongoing, honorific (てらっしゃる)" |
+| たり (classical copula) | 119 | 来たる, 優れたる, 秘めたる | "classical (たる)" |
+| なり (classical copula) | 105 | 言うなれば 51 | "if it is (なれば)" |
+| や (dialect copula) | 103 | せや, せやったら | "copula (や)" |
+| らし | 50 | いたらしき | "seems (らしき)" |
+| まじ, じ, なんだ, へん, けり, よる, やす, たる, はる… | 230 | あるまじき, 負けじ, 思わなんだ, あらへん | "must not (まじき)", "will not (じ)", "did not (なんだ)", "negative (へん)"… |
+
+**Fix:** add these to `ending_form` (tokenizer). It changes no word list, since `forms` are only shown by the reader, so the six-book CLI outputs stay the same (still to be checked, as for every tokenizer change). The open question for the user is the plain だ: a line for it would show on 12,000 words, and "plain (だ)" says little. With べきだ the window would say "should (べき)", and だ could stay without a line, or be folded into "should (べきだ)". Consecutive equal forms are already shown once.
+
+**Unsure:** UniDic's reading of some classical forms (思いき 56: perhaps 思い切る cut short; 来たる as たり) and of dialect contractions. The proposed glosses are a learner's approximations, to review.
