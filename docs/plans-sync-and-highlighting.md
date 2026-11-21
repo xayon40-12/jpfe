@@ -117,7 +117,7 @@ The rule the user then chose, and its results, are decision 9 of [decisions-read
 
 ## Reader quirks: investigation (21 November 2026)
 
-The user found four quirks in the reader on 20 November 2026, on the first page of the prologue of 無職転生 and in chapter 3 (第三話「魔術教本」). They were investigated before any fix. Nothing is changed yet: each item below gives the cause, how often it happens and the possible fixes, for the user to choose. Counts are over the six test books. 無職転生 is counted twice, once as its EPUB and once as its PDF, unless the five distinct books are given.
+The user found four quirks in the reader on 20 November 2026, on the first page of the prologue of 無職転生 and in chapter 3 (第三話「魔術教本」). They were investigated before any fix: each item below gives the cause, how often it happens and the possible fixes. **The user then chose fixes 1A, 3A (with the heading left out of EPUB chapters) and 4**, now built: decisions 20 and 21 of [word-grouping.md](word-grouping.md) and decision 10 of [decisions-reader.md](decisions-reader.md). Checked in the web build on the 無職転生 EPUB: no empty column between paragraphs, the title shown once, 逆に opening 逆 with "adverb (に)" and "as used here: な-adjective", 励むべきだ showing "should (べき)". Counts are over the six test books. 無職転生 is counted twice, once as its EPUB and once as its PDF, unless the five distinct books are given.
 
 ### 1. The に of 逆に shown as だ
 
@@ -132,6 +132,8 @@ The user found four quirks in the reader on 20 November 2026, on the first page 
 - **C. Say what the form is** (no effect on word lists). Either the tokenizer gives standalone copulas a form as it does for endings ("adverb (に)", "te-form (で)", "before a noun (な)", "conditional (なら)": `own_form` already gives だろう "presumptive"), or the window shows the surface first when it differs from the base form ("に, form of だ"). C helps with every standalone copula. A or B is still needed for 逆に to open 逆.
 
 Proposed: A, plus C for the copulas that stay standalone after nouns. B (limited to 別に and 逆に) is for the user to decide.
+
+**Done: A** (decision 20 of word-grouping). B and C were not taken up. The six books' CLI outputs are unchanged.
 
 ### 2. Columns that end at 、
 
@@ -150,7 +152,7 @@ The PDF draws each of these as an indented line of its own, and the PDF extracti
 
 **How often.** 無職転生 has 3,966 paragraphs that end in 、 (EPUB; 3,959 in the PDF), out of 133,837 paragraphs. 3,847 of them are followed by an indented paragraph and the rest by dialogue. Re:ゼロ has 14,615, almost all a narration clause before dialogue (「). The other books have 22 to 237.
 
-**Fix:** none proposed. Joining a paragraph that ends in 、 with the next one would rewrite the author's layout. No join or split bug was found: in 無職転生's PDF, the lines ending in 、 that are not followed by an indented line (230) are followed by dialogue or a page number, in every sample checked.
+**Fix:** none proposed, and none made. Joining a paragraph that ends in 、 with the next one would rewrite the author's layout. No join or split bug was found: in 無職転生's PDF, the lines ending in 、 that are not followed by an indented line (230) are followed by dialogue or a page number, in every sample checked.
 
 ### 3. Spacing in the EPUB
 
@@ -167,6 +169,8 @@ The PDF draws each of these as an indented line of its own, and the PDF extracti
 - **C. Reader only:** draw an empty line narrower than a column (as PDF page numbers are drawn half size). This changes how breaks look, not how many there are.
 
 Seen on the way: the EPUB's chapter text starts with its `<h1>` (プロローグ, 第三話「魔術教本」), which the reader shows under the title it already draws, and which word lists count. The PDF's chapter text has no heading.
+
+**Done: A, and the heading** (decision 10 of the reader document). Collapsing runs of blank paragraphs (B) was not done. **The blank cell is the 、's cell:** with highlighting on, ハマり's rectangle ends, the 、 sits in the top-right corner of a cell of its own with no rectangle, and 見事 starts in the next cell.
 
 ### 4. Endings with no meaning in the window
 
@@ -201,5 +205,7 @@ Seen on the way: the EPUB's chapter text starts with its `<h1>` (プロローグ
 | まじ, じ, なんだ, へん, けり, よる, やす, たる, はる… | 230 | あるまじき, 負けじ, 思わなんだ, あらへん | "must not (まじき)", "will not (じ)", "did not (なんだ)", "negative (へん)"… |
 
 **Fix:** add these to `ending_form` (tokenizer). It changes no word list, since `forms` are only shown by the reader, so the six-book CLI outputs stay the same (still to be checked, as for every tokenizer change). The open question for the user is the plain だ: a line for it would show on 12,000 words, and "plain (だ)" says little. With べきだ the window would say "should (べき)", and だ could stay without a line, or be folded into "should (べきだ)". Consecutive equal forms are already shown once.
+
+**Done** (decision 21 of word-grouping): every auxiliary of the table has its meaning, except the plain だ, which the user chose to leave without a line. The だっ of だった says "copula (だ)". The two misreadings are told apart by the token after the ending: 言いたげ is "seeming to want to (たげ)", and the ん of 話にならん "negative (ん)" (it stays む in word lists). The six books' CLI outputs are unchanged.
 
 **Unsure:** UniDic's reading of some classical forms (思いき 56: perhaps 思い切る cut short; 来たる as たり) and of dialect contractions. The proposed glosses are a learner's approximations, to review.

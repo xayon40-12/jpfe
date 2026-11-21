@@ -261,7 +261,7 @@ Found by the user in the reader: 励むべきだ showed only 励む, and こき�
 - The げ of 言いたげ (たい + げ: 103 times, nearly all of たげる's) is read as たげる (てあげる). たげ before anything but て, た or ます is "seeming to want to (たげ)".
 - The ん after a verb is sometimes read as the classical volitional む where it is the negative (話にならん, わからん, せん). It is "volitional (む)" before と, ばかり or a noun (言わんとする, 言わんばかり, あらん限り), and otherwise "negative (ん)". Only the meaning shown changes: the affix stays む in word lists.
 
-Left as they are: らむ (7, all misreadings), the fused ちゃ of the copula (127).
+Left as they are: らむ (7, all misreadings), the fused ちゃ of the copula (2 as an ending). C of the investigation (a form for the copulas that stay words of their own after a noun: 学生で, 何だろう) was not taken up.
 
 On the six books, the CLI's outputs are identical, with and without `--include-particles`: `forms` are only shown by the reader.
 
