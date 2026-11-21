@@ -209,6 +209,19 @@ Only the entry the window shows is searched in step 5: searching every entry rea
 
 **Effect on the six books**, with the two tokenizer bugs fixed (8,138,342 words): 2.7% of words change color (218,000): nouns become な-adjectives (66,000), suffixes of their own nouns (64,000), nouns pronouns (自分, 17,000) or adverbs (16,000), names that are common words nouns (4,400). The color agrees with the first sense of the entry the window shows first for 93.8% of words (92.6% with the colors of decision 8), and departs from it on purpose for the rest, which the window marks: grammar found in a later sense, な-adjectives used as such, counters, adverbs before verbs. With the bugs still there, the numbers were 93.7% and 92.4%; of their cases, words of their own tagged as suffixes right after a paragraph indent went from 8,046 to 118 (臭い read くそう, らしい: UniDic's own choices), and departures caused by a reading taken from elsewhere from 11,110 to 72.
 
+### 10. EPUB paragraphs as a browser shows them, without the heading (commit "EPUB paragraphs as a browser shows them, without the heading")
+
+Found by the user in the reader ([plans-sync-and-highlighting.md](plans-sync-and-highlighting.md), "Reader quirks"): in the 無職転生 EPUB, an empty column followed every line, and the chapter's title showed twice. `clean_xhtml` (`src/epub.rs`) turned `</p>` and `<br/>` into line breaks, and kept the file's own line break after each `</p>` as well. So every paragraph was followed by an empty line, and the author's blank paragraph `<p><br /></p>` became four: 292,313 of the EPUB's 426,439 lines were empty. The PDF has none of these (the なろう PDF drops even the author's blank lines). The `<h1>` the chapter file opens with was also part of the text, under the title the reader already draws.
+
+**Decided:**
+
+- **Whitespace between tags is dropped** (ASCII only: the full-width space is text), as a browser drops it, and so is a `<br/>` that ends a block (`<p><br/></p>` is one empty line, as `<p>text<br/></p>` is one line). A paragraph is followed by one line break, and each blank paragraph is one empty line. 無職転生: 426,439 lines become 186,658, of which 52,818 are empty: about one for each of the author's blank paragraphs (52,353 `<p><br /></p>` and 165 holding only a full-width space), and the empty end after each chapter's last line break.
+- **The heading a chapter file starts with** (an `<h1>` to `<h6>` with only tags before it) is left out of the text. It titles the chapter when the table of contents and `<title>` do not. A heading after text stays text. A file whose only text is its heading stays a chapter, with no text, so chapter numbers do not move.
+
+**Not done:** collapsing runs of blank paragraphs (2 to 14 in a row, 3,332 times): they are the author's.
+
+**Effect on word lists** (CLI on the six books against the previous commit): only the EPUB changes. Without the line breaks, every token is the same: checked on all 286 chapters (1,266,417 words), with the same text, key, kind and forms. So the only changes are the headings' words: 話 loses 264 occurrences (237 as the suffix of 第一話, 27 as a noun), 間話 19, 前編 and 後編 12 each, and the words of the chapter titles (ターニング, 兆し, 探し求める: 5 or 6 each); 第 loses 235 with `--include-particles`. 23 words that only titles had leave the lists (44 chapter entries change). The EPUB and the PDF now agree: the words whose book counts differ between the two editions went from 428 to 34, the rest being the editions' own differences (Latin words, ｖｓ). Spans move, since the text is shorter: a saved reading place is found again by its text (`find_place`), and stored analyses are redone because the viewer's build hash changes with the code.
+
 ## Rejected or replaced approaches
 
 - **Egui's own window scrolling** for the dictionary windows: it always takes the maximum height, leaving empty space under short entries. Replaced by a scroll area that shrinks to its content.
