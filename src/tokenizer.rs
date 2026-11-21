@@ -1166,7 +1166,8 @@ fn attach_prefixes(words: Vec<ParsedWord>) -> Vec<ParsedWord> {
 /// - after a verb, adjective or auxiliary (or a suffix that conjugates, っぽい): auxiliaries (られる, た, ない,
 ///   ます), the particles that make conjugated forms (て, ば, たり, ながら), the stems of そうだ and ようだ, and
 ///   ない after an adjective (美しくない, 行きたくない; not after a noun: 関係ない)
-/// - after a na-adjective, the stem of そうだ or げ: the copula (静かだった, 静かな, 寒そうだ, 悲しげな)
+/// - after a na-adjective, the stem of そうだ or げ: the copula (静かだった, 静かな, 寒そうだ, 悲しげな); after a noun
+///   UniDic marks as a possible na-adjective, only its に and な (逆に, 勝手な)
 /// - the suffixes that make another word of an adjective, na-adjective or noun that can be one (静かさ, 寒がる,
 ///   子供っぽさ, 真剣さ), plurals of nouns (彼ら, 子供達, 私ども), and 方, 難い, やすい and づらい after the stem
 ///   of a verb (戦い方, 使いやすい, 食べ辛い): see [`is_derivation`]
@@ -1177,6 +1178,11 @@ fn is_ending(previous: &Token, token: &Token) -> bool {
         return is_derivation(previous, token);
     }
     let previous_pos = previous.field(0);
+    // A noun UniDic marks as a possible な-adjective (逆, 完璧, 勝手) takes the copula's に and な, which only a
+    // な-adjective takes (逆に, 勝手な); not だ, で or だった, which may be the noun's copula (必要だ)
+    if previous_pos == "名詞" && previous.field(2).ends_with("形状詞可能") {
+        return token.field(0) == "助動詞" && token.field(7) == "だ" && matches!(token.field(5), "連用形-ニ" | "連体形-一般");
+    }
     let na = previous_pos == "形状詞" || previous_pos == "接尾辞" && previous.field(1) == "形状詞的";
     let conjugates = na || matches!(previous_pos, "動詞" | "形容詞" | "助動詞") || previous_pos == "接尾辞" && is_set(previous.field(4));
     if !conjugates {
@@ -1763,6 +1769,10 @@ mod dictionary_tests {
     }
 
     /// What identifies each word listed in `text` in counts.
+    fn written_of(text: &str) -> Vec<String> {
+        conjugated(text).into_iter().map(|(w, ..)| w).collect()
+    }
+
     fn counted(text: &str) -> Vec<String> {
         let mut tokenizer = JapaneseTokenizer::new(None, true).unwrap();
         tokenizer.tokenize(text).unwrap().iter().filter(|w| w.is_listed(false)).map(|w| w.key().into_owned()).collect()
@@ -1866,6 +1876,10 @@ mod dictionary_tests {
         // JMdict's word, also conjugated
         assert_eq!(conjugated("寒がった"), one("寒がった", "寒がる", "past (た)", "た"));
         assert_eq!(conjugated("悲しげな"), one("悲しげな", "悲しげ", "before a noun (な)", "だ"));
+        // A noun that can be a な-adjective takes its に and な, not the noun's だ, で or だった
+        assert_eq!(conjugated("逆に").remove(0), one("逆に", "逆", "adverb (に)", "だ").remove(0));
+        assert_eq!(conjugated("勝手な真似").remove(0), one("勝手な", "勝手", "before a noun (な)", "だ").remove(0));
+        assert_eq!(written_of("それが必要だった"), ["それ", "が", "必要", "だった"]);
         assert_eq!(conjugated("彼ら"), one("彼ら", "彼", "plural (ら)", "等"));
         assert_eq!(conjugated("子供達"), one("子供達", "子供", "plural (たち)", "達"));
         assert_eq!(conjugated("候補者たち"), one("候補者たち", "候補者", "plural (たち)", "達"));
@@ -1964,7 +1978,7 @@ mod dictionary_tests {
         // UniDic reads a full-width space as a noun, and the word after it as a suffix (心【しん】, 家【か】)
         assert_eq!(
             read(&mut tokenizer, "　心は完璧に折れていた"),
-            quads(&[("心", "心", "こころ", "名詞"), ("完璧", "完璧", "かんぺき", "名詞"), ("折れて", "折れる", "おれる", "動詞"), ("いた", "居る", "いる", "動詞")])
+            quads(&[("心", "心", "こころ", "名詞"), ("完璧に", "完璧", "かんぺき", "名詞"), ("折れて", "折れる", "おれる", "動詞"), ("いた", "居る", "いる", "動詞")])
         );
         assert_eq!(read(&mut tokenizer, "前。\n　家で"), quads(&[("前", "前", "まえ", "名詞"), ("家", "家", "いえ", "名詞")]));
         // Also after a full-width space inside a paragraph, and the spans are those of the text

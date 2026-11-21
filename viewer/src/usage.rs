@@ -336,9 +336,11 @@ mod tests {
 
     #[test]
     fn a_noun_that_can_be_a_na_adjective_is_one_before_a_copula() {
-        // UniDic tags 完璧 a noun, and the に after it a copula: a な-adjective, used adverbially
-        assert_eq!(used("心は完璧に折れていた", "完璧").0, Part::Adjective);
-        assert_eq!(used("完璧な計画", "完璧").0, Part::Adjective);
+        // UniDic tags 完璧 a noun, and the に after it a copula, now its ending: a な-adjective, used adverbially
+        assert_eq!(used("心は完璧に折れていた", "完璧に").0, Part::Adjective);
+        assert_eq!(used("完璧な計画", "完璧な").0, Part::Adjective);
+        // 逆に: 逆, a な-adjective, rather than a word だ
+        assert_eq!(used("兄は空手の有段者で、逆にぼっこぼこにされた", "逆に").0, Part::Adjective);
         // Before a particle, a noun
         assert_eq!(used("完璧と言える", "完璧").0, Part::Noun);
     }

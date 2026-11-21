@@ -238,9 +238,21 @@ On the six books, the words after a space that UniDic takes for suffixes go from
 
 Tokenizing is about 3% faster (Re:ゼロ: 9.28 s to 9.04 s for the CLI's tokenizing, 無職転生 2.73 s to 2.60 s, three runs each), since looking up the cache made a string for every word.
 
+### 20. The に and な of a noun that can be a な-adjective (commit "The に and な of 逆に and 勝手な belong to the noun")
+
+Found by the user in the reader ([plans-sync-and-highlighting.md](plans-sync-and-highlighting.md), "Reader quirks"): clicking the に of 逆に opened だ. UniDic tags 逆 `名詞,普通名詞,形状詞可能` (a noun that can be a な-adjective) and the に `助動詞-ダ,連用形-ニ`, the copula's continuative. Decision 2 attached the copula only after a 形状詞, so this に stayed a word, whose dictionary form is だ: ぼっこぼこに in the same sentence was one word, 逆に two. There were 13,090 such に in the six books (別に 1,288, 風に 881, 逆に 661, 勝手に 579), and 13,808 な.
+
+**Decided:** after a noun UniDic marks 形状詞可能 (or サ変形状詞可能), the copula's に and な attach to it, as after a 形状詞: 逆に is 逆, "adverb (に)"; 勝手な is 勝手, "before a noun (な)". Only these two forms: they are what makes a な-adjective, while だ, で and だった after such a noun may be the noun with its copula (必要だった stays 必要 + だった), and decision 2 keeps that apart.
+
+**The reader's color rule fits as it is:** rule 5 of `usage` (decision 9 of [the reader](decisions-reader.md)) reads the token right after the stem, the first ending when there is one, so the copula is still what makes 逆 a な-adjective. The window shows 逆 with "adverb (に)", and the に takes the ending color inside 逆's rectangle instead of a grammar rectangle of its own.
+
+**Not done:** merging JMdict's adverbs in に (逆に "conversely", 別に "(not) particularly": 4,051 occurrences of 16 kanji headwords), which would take occurrences from 逆, 別, 勝手, 普通, 急 in word lists.
+
+On the six books, the CLI's outputs are identical, with and without `--include-particles`: the copula is counted as grammar under だ either way.
+
 ## What remains
 
-Every problem of the scan of 2026-11-15 (commit `abd6fcb`) is resolved (decisions 10 to 16), and so are the two found while doing that work (decision 17, and decision 6 of [the reader](decisions-reader.md)), and the two tokenizer errors found by the survey of the reader's colors (decisions 18 and 19).
+Every problem of the scan of 2026-11-15 (commit `abd6fcb`) is resolved (decisions 10 to 16), and so are the two found while doing that work (decision 17, and decision 6 of [the reader](decisions-reader.md)), and the two tokenizer errors found by the survey of the reader's colors (decisions 18 and 19), and two found by the user in the reader (decisions 20 and 21).
 
 ### Kept as they are, on purpose
 
