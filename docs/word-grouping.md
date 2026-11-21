@@ -258,8 +258,8 @@ Found by the user in the reader: 励むべきだ showed only 励む, and こき�
 
 **Two UniDic misreadings, told apart by the token after the ending** (`ending_form` now gets it):
 
-- The げ of 言いたげ (たい + げ: 103 times, nearly all of たげる's) is read as たげる (てあげる). たげ before anything but て, た or ます is "seeming to want to (たげ)".
-- The ん after a verb is sometimes read as the classical volitional む where it is the negative (話にならん, わからん, せん). It is "volitional (む)" before と, ばかり or a noun (言わんとする, 言わんばかり, あらん限り), and otherwise "negative (ん)". Only the meaning shown changes: the affix stays む in word lists.
+- The げ of 言いたげ (たい + げ: 103 times, nearly all of たげる's) is read as たげる (てあげる). たげ before anything other than a verbal auxiliary (て, た, ます, ない, よう, たい, ちゃう, とく, られる) is "seeming to want to (たげ)".
+- The ん after a verb is sometimes read as the classical volitional む where it is the negative (話にならん, わからん, せん). It is "volitional (む)" in its fixed idioms (before と, ばかり, が, 限り, or 事 after 有る: 言わんとする, 言わんばかり, 守らんがため, あらん限り, あらんことか), and otherwise "negative (ん)". Only the meaning shown changes: the affix stays む in word lists.
 
 Left as they are: らむ (7, all misreadings), the fused ちゃ of the copula (2 as an ending). C of the investigation (a form for the copulas that stay words of their own after a noun: 学生で, 何だろう) was not taken up.
 
