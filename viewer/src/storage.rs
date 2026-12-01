@@ -14,7 +14,7 @@ pub enum Key {
     /// One zstd-compressed dictionary file, as downloaded (web only; unpacked on each load,
     /// since keeping the 200 MB unpacked dictionary makes Safari run out of memory)
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    DictionaryFile(String),
+    DictionaryFile { version: String, name: String },
     /// A book's original EPUB or PDF
     Source(u64),
     /// A book's tokenized chapters and word counts
@@ -26,7 +26,7 @@ impl Key {
         match self {
             Key::State => "state.json".into(),
             Key::DictionaryVersion => "dict/version.txt".into(),
-            Key::DictionaryFile(name) => format!("dict/{name}.zst"),
+            Key::DictionaryFile { version, name } => format!("dict/{version}/{name}.zst"),
             Key::Source(id) => format!("books/{id}/source"),
             Key::Analysis(id) => format!("books/{id}/analysis.bin"),
         }
@@ -48,6 +48,12 @@ pub fn write(inbox: &Inbox, ctx: &egui::Context, key: Key, bytes: &[u8]) {
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub fn remove_dictionary(inbox: &Inbox, ctx: &egui::Context) {
     imp::remove(inbox.clone(), ctx.clone(), "dict".to_string());
+}
+
+/// Forget the stored files of one dictionary version (after a newer version is written).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn remove_dictionary_version(inbox: &Inbox, ctx: &egui::Context, version: &str) {
+    imp::remove(inbox.clone(), ctx.clone(), format!("dict/{version}"));
 }
 
 /// Forget everything stored for a book.
@@ -475,5 +481,11 @@ mod tests {
     fn book_ids_are_the_numbered_folders() {
         let names = ["3", "0", "notes", "12"].map(String::from);
         assert_eq!(super::book_ids(names), [0, 3, 12]);
+    }
+
+    #[test]
+    fn dictionary_files_are_keyed_by_version() {
+        let key = super::Key::DictionaryFile { version: "abc123".into(), name: "matrix.mtx".into() };
+        assert_eq!(key.path(), "dict/abc123/matrix.mtx.zst");
     }
 }

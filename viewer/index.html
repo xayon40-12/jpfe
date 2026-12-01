@@ -3,9 +3,21 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="jpfe">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#1e1e1e" media="(prefers-color-scheme: dark)">
   <title>jpfe · Japanese vocabulary statistics</title>
+  <link rel="manifest" href="./manifest.json">
+  <link rel="apple-touch-icon" href="./apple-touch-icon.png">
   <link data-trunk rel="rust" data-bin="jpfe-viewer" data-wasm-opt="s">
   <link data-trunk rel="copy-dir" href="assets">
+  <link data-trunk rel="copy-file" href="manifest.json">
+  <link data-trunk rel="copy-file" href="apple-touch-icon.png">
+  <link data-trunk rel="copy-file" href="icon-192.png">
+  <link data-trunk rel="copy-file" href="icon-512.png">
   <style>
     html, body { margin: 0; height: 100%; overflow: hidden; background: #fff; }
     @media (prefers-color-scheme: dark) { html, body { background: #1e1e1e; } }
@@ -16,6 +28,26 @@
     #loading { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
                font: 15px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #6e6e73; }
   </style>
+  <script>
+    if ("serviceWorker" in navigator) {
+      const hadController = Boolean(navigator.serviceWorker.controller);
+      navigator.serviceWorker.addEventListener("controllerchange", () => {
+        if (hadController) {
+          window.__jpfeUpdateReady = true;
+          window.dispatchEvent(new Event("jpfe-update-ready"));
+        }
+      });
+      window.addEventListener("TrunkApplicationStarted", () => {
+        navigator.serviceWorker.register("./sw.js", { updateViaCache: "none" }).then((reg) => {
+          document.addEventListener("visibilitychange", () => {
+            if (!document.hidden) {
+              reg.update().catch(() => {});
+            }
+          });
+        }).catch(() => {});
+      }, { once: true });
+    }
+  </script>
 </head>
 <body>
   <div id="loading">Loading jpfe…</div>

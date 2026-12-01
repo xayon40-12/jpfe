@@ -29,7 +29,10 @@ pub enum Incoming {
     DictionaryVersion(Option<String>),
     /// A downloaded, zstd-compressed dictionary file (web only)
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    DictionaryFile { name: String, bytes: Result<Vec<u8>, String> },
+    DictionaryFile { version: String, name: String, bytes: Result<Vec<u8>, String> },
+    /// A newer Service Worker or dictionary version is ready on disk for the next reload (web only)
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    UpdateAvailable,
     /// Contents read from storage, `None` if missing
     Stored { key: Key, bytes: Option<Vec<u8>> },
     /// A storage write finished
@@ -145,6 +148,11 @@ mod native {
     /// Nothing to do: the desktop app is not suspended like a page.
     pub fn watch_page_hidden(_on_hidden: fn()) {}
 
+    /// Nothing to do: the desktop app does not have a Service Worker shell update.
+    pub fn watch_app_update(_inbox: &Inbox, _ctx: &egui::Context) {}
+
+    pub fn reload_page() {}
+
     pub fn save_file(file_name: &str, bytes: Vec<u8>) -> Result<()> {
         if let Some(path) = rfd::FileDialog::new().set_file_name(file_name).add_filter("Zip", &["zip"]).save_file() {
             std::fs::write(path, bytes)?;
@@ -195,20 +203,26 @@ mod web {
         });
     }
 
+    /// Download one compressed dictionary file of `version`.
+    pub fn download_dictionary_file(inbox: &Inbox, ctx: &egui::Context, version: &str, name: &str) {
+        let (inbox, ctx) = (inbox.clone(), ctx.clone());
+        let (version, name) = (version.to_string(), name.to_string());
+        // The version in the URL avoids getting older files from the HTTP cache
+        ehttp::fetch(ehttp::Request::get(format!("assets/dict/{name}.zst?v={version}")), move |result| {
+            let bytes = match result {
+                Ok(r) if r.ok => Ok(r.bytes),
+                Ok(r) => Err(format!("HTTP {} {}", r.status, r.status_text)),
+                Err(e) => Err(e),
+            };
+            inbox.push(Incoming::DictionaryFile { version, name, bytes });
+            ctx.request_repaint();
+        });
+    }
+
     /// Download the compressed dictionary files of `version`.
     pub fn download_dictionary(inbox: &Inbox, ctx: &egui::Context, version: &str) {
         for name in WEB_DICTIONARY_FILES {
-            let (inbox, ctx) = (inbox.clone(), ctx.clone());
-            // The version in the URL avoids getting older files from the HTTP cache
-            ehttp::fetch(ehttp::Request::get(format!("assets/dict/{name}.zst?v={version}")), move |result| {
-                let bytes = match result {
-                    Ok(r) if r.ok => Ok(r.bytes),
-                    Ok(r) => Err(format!("HTTP {} {}", r.status, r.status_text)),
-                    Err(e) => Err(e),
-                };
-                inbox.push(Incoming::DictionaryFile { name: name.to_string(), bytes });
-                ctx.request_repaint();
-            });
+            download_dictionary_file(inbox, ctx, version, name);
         }
     }
 
@@ -292,6 +306,30 @@ mod web {
         let _ = document.add_event_listener_with_callback("visibilitychange", on_change.as_ref().unchecked_ref());
         let _ = window.add_event_listener_with_callback("pagehide", on_change.as_ref().unchecked_ref());
         on_change.forget();
+    }
+
+    /// Watch for a newer Service Worker taking over (`jpfe-update-ready` from `index.html`).
+    pub fn watch_app_update(inbox: &Inbox, ctx: &egui::Context) {
+        use wasm_bindgen::closure::Closure;
+        let Some(window) = web_sys::window() else { return };
+        if js_sys::Reflect::get(&window, &"__jpfeUpdateReady".into()).ok().is_some_and(|v| v.is_truthy()) {
+            inbox.push(Incoming::UpdateAvailable);
+            ctx.request_repaint();
+        }
+        let (inbox, ctx) = (inbox.clone(), ctx.clone());
+        let on_ready = Closure::<dyn FnMut()>::new(move || {
+            inbox.push(Incoming::UpdateAvailable);
+            ctx.request_repaint();
+        });
+        let _ = window.add_event_listener_with_callback("jpfe-update-ready", on_ready.as_ref().unchecked_ref());
+        on_ready.forget();
+    }
+
+    pub fn reload_page() {
+        crate::sync::account::flush_now();
+        if let Some(window) = web_sys::window() {
+            let _ = window.location().reload();
+        }
     }
 
     /// Hand the file to the browser as a download.

@@ -33,9 +33,9 @@ const LONG_PRESS_SLOP: f32 = 8.0;
 const BUILD_ID: &str = env!("JPFE_BUILD_ID");
 
 enum DictionaryState {
-    /// Web only: waiting for the server's and the stored dictionary versions (`None` = unknown yet)
+    /// Web only: waiting for the stored dictionary version (and remote version if nothing is stored)
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    Checking { remote: Option<Option<String>>, stored: Option<Option<String>> },
+    Checking { stored_missing: bool },
     /// Web only: files of `version`, read from storage or downloaded (`received` compressed ones;
     /// `compressed` still to unpack, `files` unpacked)
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -43,6 +43,56 @@ enum DictionaryState {
     /// `version` is part of the key of cached analyses
     Ready { tokenizer: Box<JapaneseTokenizer>, version: String },
     Failed(String),
+}
+
+/// Web only: a newer dictionary version being fetched one file at a time into OPFS in the background.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+struct BackgroundDictionaryUpdate {
+    old_version: String,
+    new_version: String,
+    next_index: usize,
+    finishing_version_write: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DictionaryAction<'a> {
+    Wait,
+    UseStored(&'a str),
+    Download(&'a str),
+    Fail,
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn decide_dictionary<'a>(stored: Option<Option<&'a str>>, remote: Option<Option<&'a str>>) -> DictionaryAction<'a> {
+    match (stored, remote) {
+        (Some(Some(v)), _) => DictionaryAction::UseStored(v),
+        (Some(None), Some(Some(v))) => DictionaryAction::Download(v),
+        (Some(None), Some(None)) => DictionaryAction::Fail,
+        _ => DictionaryAction::Wait,
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn should_background_update<'a>(loaded: &str, remote: Option<&'a Option<String>>) -> Option<&'a str> {
+    match remote {
+        Some(Some(new)) if !new.is_empty() && new != loaded => Some(new.as_str()),
+        _ => None,
+    }
+}
+
+fn show_update_banner(ui: &mut Ui, palette: Palette, available: bool, dismissed: &mut bool) {
+    if !available || *dismissed {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("A newer version is ready").small().color(palette.secondary_text));
+        if ui.small_button("Reload").clicked() {
+            platform::reload_page();
+        }
+        if ui.small_button("Dismiss").clicked() {
+            *dismissed = true;
+        }
+    });
 }
 
 /// How long the steps of this page load took, shown in the sidebar (loading is slow on some phones).
@@ -187,6 +237,18 @@ pub struct ViewerApp {
     wanted_shown: Option<u64>,
     /// Version of the dictionary being written to storage, and how many of its files are written
     dictionary_writes: Option<(String, usize)>,
+    /// Web: latest dictionary version reported by the server (`None` = pending, `Some(None)` = offline/failed)
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    remote_dictionary: Option<Option<String>>,
+    /// Web: newer dictionary version being saved one file at a time after startup finishes
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    dictionary_update: Option<BackgroundDictionaryUpdate>,
+    /// Web: stored dictionary version whose files were incomplete, so books restored under it are re-analyzed
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    failed_stored_version: Option<String>,
+    /// Web: a newer Service Worker or dictionary is ready on disk for the next reload
+    update_available: bool,
+    update_dismissed: bool,
     storage_error: Option<String>,
 
     /// A long press on a chart is in progress: the finger moves the hover, the page does not scroll
@@ -217,6 +279,7 @@ impl ViewerApp {
         let ctx = &cc.egui_ctx;
         platform::load_assets(&inbox, ctx);
         platform::watch_page_hidden(sync::account::flush_now);
+        platform::watch_app_update(&inbox, ctx);
         let account = Account::new(&inbox, ctx);
         storage::read(&inbox, ctx, Key::State);
         storage::list_books(&inbox, ctx);
@@ -225,7 +288,7 @@ impl ViewerApp {
             Some(Err(e)) => DictionaryState::Failed(e.to_string()),
             None => {
                 storage::read(&inbox, ctx, Key::DictionaryVersion);
-                DictionaryState::Checking { remote: None, stored: None }
+                DictionaryState::Checking { stored_missing: false }
             }
         };
         Self {
@@ -279,6 +342,11 @@ impl ViewerApp {
             decoded: Vec::new(),
             wanted_shown: None,
             dictionary_writes: None,
+            remote_dictionary: None,
+            dictionary_update: None,
+            failed_stored_version: None,
+            update_available: false,
+            update_dismissed: false,
             storage_error: None,
             inspecting: LongPress::default(),
             plot_rects: Vec::new(),
@@ -337,37 +405,72 @@ impl ViewerApp {
                     }
                 }
                 Incoming::DictionaryVersion(version) => {
-                    if let DictionaryState::Checking { remote, .. } = &mut self.dictionary {
-                        *remote = Some(version);
+                    self.remote_dictionary = Some(version);
+                }
+                Incoming::DictionaryFile { version, name, bytes } => {
+                    match &mut self.dictionary {
+                        DictionaryState::Loading { version: cur, compressed, received, from_storage: false, .. } if *cur == version => {
+                            match bytes {
+                                Ok(bytes) => {
+                                    // Stored as downloaded (35 MB in all), and unpacked again on each load
+                                    storage::write(&self.inbox, ctx, Key::DictionaryFile { version, name: name.clone() }, &bytes);
+                                    compressed.push((name, bytes));
+                                    *received += 1;
+                                    if *received == WEB_DICTIONARY_FILES.len() {
+                                        self.load_times.fetched("downloading the dictionary");
+                                    }
+                                }
+                                Err(e) => self.dictionary = DictionaryState::Failed(format!("Downloading {name}: {e}")),
+                            }
+                        }
+                        _ if self.dictionary_update.as_ref().is_some_and(|u| u.new_version == version) => match bytes {
+                            Ok(bytes) => storage::write(&self.inbox, ctx, Key::DictionaryFile { version, name }, &bytes),
+                            Err(e) => {
+                                platform::log(&format!("Background dictionary update {version} ({name}) failed: {e}"));
+                                self.dictionary_update = None;
+                            }
+                        },
+                        _ => {}
                     }
                 }
-                Incoming::DictionaryFile { name, bytes } => {
-                    if let DictionaryState::Loading { compressed, received, from_storage: false, .. } = &mut self.dictionary {
-                        match bytes {
-                            Ok(bytes) => {
-                                // Stored as downloaded (35 MB in all), and unpacked again on each load
-                                storage::write(&self.inbox, ctx, Key::DictionaryFile(name.clone()), &bytes);
-                                compressed.push((name, bytes));
-                                *received += 1;
-                                if *received == WEB_DICTIONARY_FILES.len() {
-                                    self.load_times.fetched("downloading the dictionary");
-                                }
-                            }
-                            Err(e) => self.dictionary = DictionaryState::Failed(format!("Downloading {name}: {e}")),
-                        }
-                    }
+                Incoming::UpdateAvailable => {
+                    self.update_available = true;
                 }
                 Incoming::Stored { key, bytes } => {
                     book_read |= matches!(key, Key::Analysis(_) | Key::Source(_));
                     self.handle_stored(ctx, key, bytes);
                 }
-                Incoming::Written(Key::DictionaryFile(_)) => {
-                    if let Some((version, written)) = &mut self.dictionary_writes {
-                        *written += 1;
-                        // Written last, so an interrupted download is never taken as complete
-                        if *written == WEB_DICTIONARY_FILES.len() {
-                            storage::write(&self.inbox, ctx, Key::DictionaryVersion, version.as_bytes());
-                            self.dictionary_writes = None;
+                Incoming::Written(Key::DictionaryFile { version, .. }) => {
+                    if let Some((write_ver, written)) = &mut self.dictionary_writes {
+                        if *write_ver == version {
+                            *written += 1;
+                            // Written last, so an interrupted download is never taken as complete
+                            if *written == WEB_DICTIONARY_FILES.len() {
+                                storage::write(&self.inbox, ctx, Key::DictionaryVersion, write_ver.as_bytes());
+                                self.dictionary_writes = None;
+                            }
+                        }
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    if let Some(upd) = &mut self.dictionary_update {
+                        if upd.new_version == version && !upd.finishing_version_write {
+                            upd.next_index += 1;
+                            if let Some(&next_name) = WEB_DICTIONARY_FILES.get(upd.next_index) {
+                                platform::download_dictionary_file(&self.inbox, ctx, &upd.new_version, next_name);
+                            } else {
+                                upd.finishing_version_write = true;
+                                storage::write(&self.inbox, ctx, Key::DictionaryVersion, upd.new_version.as_bytes());
+                            }
+                        }
+                    }
+                }
+                Incoming::Written(Key::DictionaryVersion) => {
+                    #[cfg(target_arch = "wasm32")]
+                    if self.dictionary_update.as_ref().is_some_and(|u| u.finishing_version_write) {
+                        if let Some(upd) = self.dictionary_update.take() {
+                            storage::remove_dictionary_version(&self.inbox, ctx, &upd.old_version);
+                            timeline::note(format!("dictionary {} ready for next reload", upd.new_version));
+                            self.update_available = true;
                         }
                     }
                 }
@@ -443,12 +546,30 @@ impl ViewerApp {
                 self.books_known();
             }
             Key::DictionaryVersion => {
-                if let DictionaryState::Checking { stored, .. } = &mut self.dictionary {
-                    *stored = Some(bytes.and_then(|b| String::from_utf8(b).ok()).map(|v| v.trim().to_string()));
+                if let DictionaryState::Checking { stored_missing } = &mut self.dictionary {
+                    let stored = bytes
+                        .and_then(|b| String::from_utf8(b).ok())
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty());
+                    match stored {
+                        Some(version) => {
+                            #[cfg(target_arch = "wasm32")]
+                            self.read_stored_dictionary(ctx, version);
+                            #[cfg(not(target_arch = "wasm32"))]
+                            let _ = version;
+                        }
+                        None => *stored_missing = true,
+                    }
                 }
             }
-            Key::DictionaryFile(name) => {
+            Key::DictionaryFile { version: file_ver, name } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                let _ = (file_ver, name, bytes);
+                #[cfg(target_arch = "wasm32")]
                 if let DictionaryState::Loading { version, compressed, received, from_storage: true, .. } = &mut self.dictionary {
+                    if *version != file_ver {
+                        return;
+                    }
                     match bytes {
                         Some(bytes) => {
                             compressed.push((name.clone(), bytes));
@@ -459,13 +580,18 @@ impl ViewerApp {
                             // One file at a time, to keep memory low
                             let next = WEB_DICTIONARY_FILES.iter().position(|f| *f == name).and_then(|i| WEB_DICTIONARY_FILES.get(i + 1));
                             if let Some(next) = next {
-                                storage::read(&self.inbox, ctx, Key::DictionaryFile(next.to_string()));
+                                storage::read(&self.inbox, ctx, Key::DictionaryFile { version: file_ver, name: (*next).to_string() });
                             }
                         }
-                        // Incomplete cache: download this version instead
+                        // Incomplete cache (or upgrading from flat dict/*.zst): fall back to downloading
                         None => {
-                            let version = version.clone();
-                            self.start_download(ctx, version);
+                            self.unpacking = None;
+                            self.failed_stored_version = Some(file_ver);
+                            match self.remote_dictionary.clone() {
+                                Some(Some(remote)) => self.start_download(ctx, remote),
+                                Some(None) => self.dictionary = DictionaryState::Failed("stored dictionary is incomplete; connect to download it".into()),
+                                None => self.dictionary = DictionaryState::Checking { stored_missing: true },
+                            }
                         }
                     }
                 }
@@ -576,8 +702,11 @@ impl ViewerApp {
         }
     }
 
-    #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))]
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code, unused_variables))]
     fn start_download(&mut self, ctx: &egui::Context, version: String) {
+        if self.failed_stored_version.take().is_some_and(|old| old != version) {
+            self.reanalyze_books(ctx);
+        }
         self.load_times.fetching_since = Some(Instant::now());
         // Also removes files stored by older versions of the app
         storage::remove_dictionary(&self.inbox, ctx);
@@ -655,6 +784,21 @@ impl ViewerApp {
                 platform::log(&summary);
             }
         }
+        #[cfg(target_arch = "wasm32")]
+        if all_ready && self.dictionary_update.is_none() && !self.update_available {
+            if let DictionaryState::Ready { version, .. } = &self.dictionary {
+                if let Some(new_ver) = should_background_update(version, self.remote_dictionary.as_ref()) {
+                    let new_version = new_ver.to_string();
+                    self.dictionary_update = Some(BackgroundDictionaryUpdate {
+                        old_version: version.clone(),
+                        new_version: new_version.clone(),
+                        next_index: 0,
+                        finishing_version_write: false,
+                    });
+                    platform::download_dictionary_file(&self.inbox, ctx, &new_version, WEB_DICTIONARY_FILES[0]);
+                }
+            }
+        }
 
         let DictionaryState::Ready { tokenizer, .. } = &mut self.dictionary else { return };
         let Some(book) = self.pending.first_mut() else { return };
@@ -684,17 +828,17 @@ impl ViewerApp {
     #[cfg(target_arch = "wasm32")]
     fn prepare_dictionary(&mut self, ctx: &egui::Context) -> bool {
         match &mut self.dictionary {
-            DictionaryState::Checking { remote: Some(remote), stored: Some(stored) } => {
-                match (remote.clone(), stored.clone()) {
-                    // Same as the stored one, or offline with a stored one: no download
-                    (Some(remote), Some(stored)) if remote == stored => self.read_stored_dictionary(ctx, stored),
-                    (None, Some(stored)) => self.read_stored_dictionary(ctx, stored),
-                    (Some(remote), _) => self.start_download(ctx, remote),
-                    (None, None) => self.dictionary = DictionaryState::Failed("could not download it".into()),
+            DictionaryState::Checking { stored_missing } => {
+                if *stored_missing {
+                    let remote = self.remote_dictionary.as_ref().map(|r| r.as_deref());
+                    match decide_dictionary(Some(None), remote) {
+                        DictionaryAction::Download(v) => self.start_download(ctx, v.to_string()),
+                        DictionaryAction::Fail => self.dictionary = DictionaryState::Failed("could not download it".into()),
+                        DictionaryAction::Wait | DictionaryAction::UseStored(_) => {}
+                    }
                 }
                 true
             }
-            DictionaryState::Checking { .. } => true,
             DictionaryState::Loading { version, from_storage, compressed, files, .. } => {
                 // A file at a time, a little of it each frame, in what is left of the frame's time
                 if self.unpacking.is_none() {
@@ -753,7 +897,7 @@ impl ViewerApp {
     fn read_stored_dictionary(&mut self, ctx: &egui::Context, version: String) {
         self.load_times.fetching_since = Some(Instant::now());
         // The others are read one after the other, as each one arrives
-        storage::read(&self.inbox, ctx, Key::DictionaryFile(WEB_DICTIONARY_FILES[0].to_string()));
+        storage::read(&self.inbox, ctx, Key::DictionaryFile { version: version.clone(), name: WEB_DICTIONARY_FILES[0].to_string() });
         self.dictionary = DictionaryState::Loading { version, from_storage: true, compressed: Vec::new(), files: HashMap::new(), received: 0 };
     }
 
@@ -1001,6 +1145,28 @@ impl ViewerApp {
         }
     }
 
+    /// Queue every loaded or restoring book to be tokenized and analyzed again.
+    fn reanalyze_books(&mut self, ctx: &egui::Context) {
+        for book in &mut self.pending {
+            book.restart();
+        }
+        let books: Vec<PendingBook> = self.books.drain(..).map(Book::retokenize).collect();
+        self.pending.splice(0..0, books);
+        // Books being restored were analyzed with the old setting or dictionary too
+        for book in std::mem::take(&mut self.decoded) {
+            let id = book.id();
+            match book.retokenize() {
+                Some(book) => {
+                    self.restoring.retain(|b| b.id != id);
+                    self.pending.push(book);
+                }
+                // Its chapters are not decoded yet: from its file
+                None => storage::read(&self.inbox, ctx, Key::Source(id)),
+            }
+        }
+        self.generation += 1;
+    }
+
     /// Rebuild the word lists once the edited settings differ, but not while a slider is dragged.
     fn apply_settings(&mut self, ctx: &egui::Context) {
         if self.edited_settings == self.settings || ctx.input(|i| i.pointer.any_down()) {
@@ -1009,29 +1175,13 @@ impl ViewerApp {
         let retokenize = self.edited_settings.include_particles != self.settings.include_particles;
         self.settings = self.edited_settings;
         if retokenize {
-            for book in &mut self.pending {
-                book.restart();
-            }
-            let books: Vec<PendingBook> = self.books.drain(..).map(Book::retokenize).collect();
-            self.pending.splice(0..0, books);
-            // Books being restored were analyzed with the old setting too
-            for book in std::mem::take(&mut self.decoded) {
-                let id = book.id();
-                match book.retokenize() {
-                    Some(book) => {
-                        self.restoring.retain(|b| b.id != id);
-                        self.pending.push(book);
-                    }
-                    // Its chapters are not decoded yet: from its file
-                    None => storage::read(&self.inbox, ctx, Key::Source(id)),
-                }
-            }
+            self.reanalyze_books(ctx);
         } else {
             for book in &mut self.books {
                 book.apply(&self.settings);
             }
+            self.generation += 1;
         }
-        self.generation += 1;
     }
 
     fn progress_key(&self, shown: usize) -> StatsKey {
@@ -1382,6 +1532,7 @@ impl ViewerApp {
                 }
             });
         }
+        show_update_banner(ui, palette, self.update_available, &mut self.update_dismissed);
         if reader.needs_words() {
             if let DictionaryState::Ready { tokenizer, .. } = &mut self.dictionary {
                 // Every word the tokenizer finds can be looked up, whether word lists count it or not
@@ -1430,6 +1581,10 @@ impl ViewerApp {
         if toggle {
             self.toggle_view();
         }
+    }
+
+    fn update_banner(&mut self, ui: &mut Ui, palette: Palette) {
+        show_update_banner(ui, palette, self.update_available, &mut self.update_dismissed);
     }
 
     /// Recompute the shown book's statistics if the books or progress changed.
@@ -1518,6 +1673,7 @@ impl ViewerApp {
                 ui.label(RichText::new(e).small().color(palette.secondary_text));
             }
         }
+        self.update_banner(ui, palette);
         ui.add_space(8.0);
 
         let remaining = self.remaining_counts();
@@ -2281,5 +2437,27 @@ mod tests {
         let click = Event::PointerButton { pos: pos2(100.0, 100.0), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
         assert!(!frame(&ctx, &mut press, 1.0, vec![Event::PointerMoved(pos2(100.0, 100.0)), click]));
         assert!(!frame(&ctx, &mut press, 2.0, vec![]));
+    }
+
+    #[test]
+    fn dictionary_decision_boots_from_stored_before_remote() {
+        // Stored version wins immediately, even before remote responds or when offline
+        assert_eq!(decide_dictionary(Some(Some("v1")), None), DictionaryAction::UseStored("v1"));
+        assert_eq!(decide_dictionary(Some(Some("v1")), Some(None)), DictionaryAction::UseStored("v1"));
+        assert_eq!(decide_dictionary(Some(Some("v1")), Some(Some("v2"))), DictionaryAction::UseStored("v1"));
+        // Missing stored version waits for remote, then downloads or fails
+        assert_eq!(decide_dictionary(Some(None), None), DictionaryAction::Wait);
+        assert_eq!(decide_dictionary(None, Some(Some("v2"))), DictionaryAction::Wait);
+        assert_eq!(decide_dictionary(Some(None), Some(Some("v2"))), DictionaryAction::Download("v2"));
+        assert_eq!(decide_dictionary(Some(None), Some(None)), DictionaryAction::Fail);
+    }
+
+    #[test]
+    fn background_dictionary_update_triggers_only_on_newer_version() {
+        assert_eq!(should_background_update("v1", None), None);
+        assert_eq!(should_background_update("v1", Some(&None)), None);
+        assert_eq!(should_background_update("v1", Some(&Some(String::new()))), None);
+        assert_eq!(should_background_update("v1", Some(&Some("v1".into()))), None);
+        assert_eq!(should_background_update("v1", Some(&Some("v2".into()))), Some("v2"));
     }
 }
