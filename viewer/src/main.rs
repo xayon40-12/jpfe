@@ -1,10 +1,12 @@
 //! Interactive vocabulary statistics for several books, as a desktop app or a web page.
 
 mod app;
-mod chart;
 mod book;
+mod chart;
+mod flashcards;
 mod platform;
 mod reader;
+mod srs;
 mod state;
 mod storage;
 mod sync;

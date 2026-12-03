@@ -109,6 +109,57 @@ fn sentence_ends_before(chars: &[char], i: usize) -> bool {
     j > 0 && "。！？".contains(chars[j - 1])
 }
 
+/// Extract the sentence containing byte `span` in `text`, trimmed of leading/trailing spaces,
+/// together with the byte range of `span` inside the returned sentence.
+pub(crate) fn extract_sentence(text: &str, span: Range<usize>) -> (String, Range<usize>) {
+    if text.is_empty() {
+        return (String::new(), 0..0);
+    }
+    let start_b = text.floor_char_boundary(span.start.min(text.len()));
+    let end_b = text.ceil_char_boundary(span.end.min(text.len())).max(start_b);
+    let para_start = text[..start_b].rfind('\n').map_or(0, |i| i + 1);
+    let para_end = text[end_b..].find('\n').map_or(text.len(), |i| end_b + i);
+    let para = &text[para_start..para_end];
+    let rel_start = start_b - para_start;
+    let rel_end = end_b - para_start;
+
+    let mut chars = Vec::new();
+    let mut char_bytes = Vec::new();
+    for (byte, c) in para.char_indices() {
+        char_bytes.push(byte);
+        chars.push(match c {
+            '!' => '！',
+            '?' => '？',
+            other => other,
+        });
+    }
+    char_bytes.push(para.len());
+
+    let word_start_c = char_bytes.partition_point(|&b| b < rel_start).min(chars.len());
+    let word_end_c = char_bytes.partition_point(|&b| b < rel_end).min(chars.len()).max(word_start_c);
+
+    let mut start_c = word_start_c;
+    while start_c > 0 && !sentence_ends_before(&chars, start_c) {
+        start_c -= 1;
+    }
+    let mut end_c = word_end_c;
+    while end_c < chars.len() && !sentence_ends_before(&chars, end_c) {
+        end_c += 1;
+    }
+
+    let sent_start_b = char_bytes[start_c];
+    let sent_end_b = char_bytes[end_c];
+    let raw = &para[sent_start_b..sent_end_b];
+    let trim_start = raw.len() - raw.trim_start_matches([' ', '\t', '　']).len();
+    let trim_end = raw.trim_end_matches([' ', '\t', '　']).len().max(trim_start);
+    let sentence = raw[trim_start..trim_end].to_string();
+
+    let abs_sent_start = sent_start_b + trim_start;
+    let hl_start = sentence.floor_char_boundary(rel_start.saturating_sub(abs_sent_start).min(sentence.len()));
+    let hl_end = sentence.ceil_char_boundary(rel_end.saturating_sub(abs_sent_start).clamp(hl_start, sentence.len())).max(hl_start);
+    (sentence, hl_start..hl_end)
+}
+
 /// Definitions and kanji the reader shows.
 pub struct Lookup {
     pub words: Definitions,
@@ -1303,15 +1354,15 @@ fn kanji_links(ui: &mut Ui, word: &str, size: f32, lookup: Option<&Lookup>, pale
 
 /// Width of the word and kanji windows, in their font sizes.
 const WORD_POPUP_WIDTH: f32 = 20.0;
-const KANJI_POPUP_WIDTH: f32 = 16.0;
+pub(crate) const KANJI_POPUP_WIDTH: f32 = 16.0;
 
 /// Font size of the word and kanji windows, for a reader font of `size`.
-fn popup_body(size: f32) -> f32 {
+pub(crate) fn popup_body(size: f32) -> f32 {
     (size * 0.85).clamp(13.0, 20.0)
 }
 
 /// Width of a word or kanji window (`width` in its font sizes), no wider than the screen.
-fn popup_width(ctx: &egui::Context, size: f32, width: f32) -> f32 {
+pub(crate) fn popup_width(ctx: &egui::Context, size: f32, width: f32) -> f32 {
     (popup_body(size) * width).min((ctx.content_rect().width() - 24.0).max(200.0))
 }
 
@@ -1347,7 +1398,7 @@ fn zoom(ui: &Ui, font_size: &mut f32) {
 }
 
 /// Text in several colors, wrapped to the width available.
-fn colored(ui: &Ui, parts: &[(&str, Color32)], size: f32, italics: bool) -> egui::text::LayoutJob {
+pub(crate) fn colored(ui: &Ui, parts: &[(&str, Color32)], size: f32, italics: bool) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     for &(text, color) in parts {
         job.append(text, 0.0, egui::TextFormat { font_id: FontId::proportional(size), color, italics, ..Default::default() });
@@ -1374,7 +1425,7 @@ fn readings_parts<'a>(readings: &[&'a str], palette: Palette) -> Vec<(&'a str, C
 /// The dictionary window of a word: its entries as `used` orders them, the one it is used as first, with the
 /// sense it is used in first and marked "as used here", in the color the word is highlighted with.
 #[allow(clippy::too_many_arguments)]
-fn word_ui(ui: &mut Ui, word: &ParsedWord, surface: &str, lookup: Option<&Lookup>, used: Option<&Usage>, body: f32, palette: Palette) -> Option<char> {
+pub(crate) fn word_ui(ui: &mut Ui, word: &ParsedWord, surface: &str, lookup: Option<&Lookup>, used: Option<&Usage>, body: f32, palette: Palette) -> Option<char> {
     let mut clicked = None;
     let text_color = ui.visuals().text_color();
     let note = |ui: &mut Ui, text: &str| ui.label(RichText::new(text).size(body * 0.8).color(palette.secondary_text));
@@ -1539,7 +1590,7 @@ fn short_tag(code: &str) -> Option<&'static str> {
 }
 
 /// The kanji, its readings and its meanings.
-fn kanji_ui(ui: &mut Ui, kanji: char, kanjidic: &Kanjidic, body: f32, palette: Palette) {
+pub(crate) fn kanji_ui(ui: &mut Ui, kanji: char, kanjidic: &Kanjidic, body: f32, palette: Palette) {
     let Some(k) = kanjidic.lookup(kanji) else {
         ui.label(RichText::new(kanji.to_string()).size(body * 3.0));
         ui.label(RichText::new("Not in the kanji dictionary.").size(body * 0.85).color(palette.secondary_text));
@@ -2034,5 +2085,29 @@ mod tests {
         assert!((zoomed(vec![wheel(Modifiers::SHIFT)]) - 20.0 * WHEEL_ZOOM * WHEEL_ZOOM).abs() < 1e-3);
         assert!((zoomed(vec![Event::Zoom(1.5)]) - 30.0).abs() < 1e-3);
         assert_eq!(zoomed(vec![Event::Zoom(10.0)]), *FONT_SIZES.end());
+    }
+
+    #[test]
+    fn extracts_sentence_with_trimmed_indent_and_highlight_span() {
+        let text = "　最初の文だ。「次の文だよ！」最後の文?\n　二段落目の猫。";
+        let at_next = text.find("次").unwrap();
+        let (sent, hl) = extract_sentence(text, at_next..at_next + "次".len());
+        assert_eq!(sent, "「次の文だよ！」");
+        assert_eq!(&sent[hl], "次");
+
+        let at_first = text.find("最初").unwrap();
+        let (sent, hl) = extract_sentence(text, at_first..at_first + "最初".len());
+        assert_eq!(sent, "最初の文だ。");
+        assert_eq!(&sent[hl], "最初");
+
+        let at_last = text.find("最後").unwrap();
+        let (sent, hl) = extract_sentence(text, at_last..at_last + "最後".len());
+        assert_eq!(sent, "最後の文?");
+        assert_eq!(&sent[hl], "最後");
+
+        let at_cat = text.find("猫").unwrap();
+        let (sent, hl) = extract_sentence(text, at_cat..at_cat + "猫".len());
+        assert_eq!(sent, "二段落目の猫。");
+        assert_eq!(&sent[hl], "猫");
     }
 }

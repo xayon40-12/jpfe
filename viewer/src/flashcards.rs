@@ -1,0 +1,1260 @@
+//! SRS flashcards: learning words in order of first appearance per chapter, showing the reader's
+//! dictionary window (with clickable kanji) and the first sentence on the back, swipe / arrow-key
+//! grading, and Previous / Next / Current history navigation with overwrite.
+
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+
+use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui};
+use jpfe::tokenizer::{JapaneseTokenizer, ParsedWord, WordKind};
+
+use crate::book::Book;
+use crate::reader::{self, Lookup};
+use crate::srs::{
+    self, CardState, ReviewEvent, SrsSettings, GRADE_AGAIN, GRADE_GOOD,
+};
+use crate::theme::{self, Palette};
+use crate::usage::{usage, Next};
+
+/// Maximum number of recent reviewed cards kept in the session history buffer.
+const MAX_HISTORY: usize = 200;
+/// Number of other cards shown before a failed (`Again`) card reappears in the same session.
+const RELEARN_COOLDOWN_CARDS: u32 = 3;
+/// Card body maximum width on wide screens.
+const CARD_MAX_WIDTH: f32 = 620.0;
+/// Horizontal drag distance before locking into a swipe (vs vertical scroll).
+const SWIPE_LOCK_PX: f32 = 14.0;
+
+/// Context for one vocabulary item in a chapter.
+#[derive(Clone, Debug)]
+pub struct WordContext {
+    pub key: String,
+    pub display_word: String,
+    pub parsed: ParsedWord,
+    pub next: Next,
+    pub surface: String,
+    pub sentence: String,
+    pub highlight: Range<usize>,
+    pub book_hash: Option<String>,
+    pub chapter: usize,
+    pub chapter_label: String,
+}
+
+#[derive(Default)]
+struct ChapterCache {
+    generation: u64,
+    chapters: HashMap<(u64, usize), Vec<WordContext>>,
+    extra: HashMap<(u64, usize, String), Option<WordContext>>,
+}
+
+impl ChapterCache {
+    fn sync_generation(&mut self, generation: u64) {
+        if self.generation != generation {
+            self.generation = generation;
+            self.chapters.clear();
+            self.extra.clear();
+        }
+    }
+
+    /// Tokenize `chapter` of `book` (if not cached) and return its listed words in order of first appearance.
+    fn chapter_words(&mut self, book: &Book, chapter: usize, tokenizer: &mut JapaneseTokenizer, generation: u64) -> &[WordContext] {
+        self.sync_generation(generation);
+        let key = (book.id, chapter);
+        self.chapters.entry(key).or_insert_with(|| extract_chapter_words(book, chapter, tokenizer))
+    }
+
+    /// Find the first occurrence of `word_key` in `book`'s `chapter` (even if not in `book.words[chapter]`).
+    fn find_word(&mut self, book: &Book, chapter: usize, word_key: &str, tokenizer: &mut JapaneseTokenizer, generation: u64) -> Option<WordContext> {
+        let list = self.chapter_words(book, chapter, tokenizer, generation);
+        if let Some(found) = list.iter().find(|c| c.key == word_key) {
+            return Some(found.clone());
+        }
+        let extra_key = (book.id, chapter, word_key.to_string());
+        if let Some(cached) = self.extra.get(&extra_key) {
+            return cached.clone();
+        }
+        let found = find_word_in_chapter(book, chapter, word_key, tokenizer);
+        self.extra.insert(extra_key, found.clone());
+        found
+    }
+}
+
+/// Extract the listed words of `book`'s `chapter` sorted strictly by first appearance (`span.start`).
+fn extract_chapter_words(book: &Book, chapter: usize, tokenizer: &mut JapaneseTokenizer) -> Vec<WordContext> {
+    let Some(listed) = book.words.get(chapter) else {
+        return Vec::new();
+    };
+    if listed.is_empty() {
+        return Vec::new();
+    }
+    let text = book.chapter_text(chapter);
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let allowed: HashSet<&str> = listed.iter().map(String::as_str).collect();
+    let mut parsed = match tokenizer.tokenize(text) {
+        Ok(tokens) => tokens,
+        Err(e) => {
+            log::warn!("Flashcards: {e:#}");
+            return Vec::new();
+        }
+    };
+    parsed.sort_by_key(|w| w.span.start);
+
+    let mut out = Vec::with_capacity(allowed.len());
+    let mut seen: HashSet<String> = HashSet::with_capacity(allowed.len());
+    let chapter_label = book.chapter_label(chapter);
+
+    for i in 0..parsed.len() {
+        let top = &parsed[i];
+        let following = parsed.get(i + 1).filter(|w| w.span.start == top.span.end);
+        let top_key = top.key().into_owned();
+        if allowed.contains(top_key.as_str()) && seen.insert(top_key.clone()) {
+            out.push(build_context(book, chapter, &chapter_label, text, top, Next::after(top, following), top_key));
+        }
+        for affix in &top.affixes {
+            let affix_key = affix.key().into_owned();
+            if allowed.contains(affix_key.as_str()) && seen.insert(affix_key.clone()) {
+                out.push(build_context(book, chapter, &chapter_label, text, affix, Next::Nothing, affix_key));
+            }
+        }
+    }
+    out
+}
+
+/// Fallback when a previously learned word is no longer in `book.words[chapter]` (e.g. settings changed).
+fn find_word_in_chapter(book: &Book, chapter: usize, target_key: &str, tokenizer: &mut JapaneseTokenizer) -> Option<WordContext> {
+    let text = book.chapter_text(chapter);
+    if text.is_empty() {
+        return None;
+    }
+    let mut parsed = tokenizer.tokenize(text).ok()?;
+    parsed.sort_by_key(|w| w.span.start);
+    let chapter_label = book.chapter_label(chapter);
+    for i in 0..parsed.len() {
+        let top = &parsed[i];
+        let following = parsed.get(i + 1).filter(|w| w.span.start == top.span.end);
+        if top.key() == target_key {
+            return Some(build_context(book, chapter, &chapter_label, text, top, Next::after(top, following), target_key.to_string()));
+        }
+        for affix in &top.affixes {
+            if affix.key() == target_key {
+                return Some(build_context(book, chapter, &chapter_label, text, affix, Next::Nothing, target_key.to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn build_context(
+    book: &Book,
+    chapter: usize,
+    chapter_label: &str,
+    text: &str,
+    word: &ParsedWord,
+    next: Next,
+    key: String,
+) -> WordContext {
+    let surface = text.get(word.span.clone()).unwrap_or(&word.spelling).to_string();
+    let (sentence, highlight) = reader::extract_sentence(text, word.span.clone());
+    let display_word = book.spelling(&key).to_string();
+    WordContext {
+        key,
+        display_word,
+        parsed: word.clone(),
+        next,
+        surface,
+        sentence,
+        highlight,
+        book_hash: book.hash.clone(),
+        chapter,
+        chapter_label: chapter_label.to_string(),
+    }
+}
+
+/// Fallback context when the source book/chapter is unavailable or the tokenizer is still loading.
+fn synthetic_context(key: &str, active_book: Option<&Book>) -> WordContext {
+    let (base, pron, homograph) = match key.split_once('【').and_then(|(b, rest)| rest.strip_suffix('】').map(|r| (b, r))) {
+        Some((b, r)) => (b.to_string(), r.to_string(), Some(r.to_string())),
+        None => (key.to_string(), String::new(), None),
+    };
+    let display_word = active_book.map_or_else(|| base.clone(), |b| b.spelling(key).to_string());
+    let parsed = ParsedWord {
+        base_word: base,
+        spelling: display_word.clone(),
+        pronunciation: pron,
+        pos: String::new(),
+        span: 0..0,
+        kind: WordKind::Word,
+        affixes: Vec::new(),
+        forms: Vec::new(),
+        homograph,
+        written_reading: None,
+        proper_noun: false,
+    };
+    WordContext {
+        key: key.to_string(),
+        display_word,
+        parsed,
+        next: Next::Nothing,
+        surface: String::new(),
+        sentence: String::new(),
+        highlight: 0..0,
+        book_hash: None,
+        chapter: 0,
+        chapter_label: String::new(),
+    }
+}
+
+/// One card in the session's review history buffer (for Previous / Next / Current browsing & overwrite).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistoryEntry {
+    pub t: u64,
+    pub word: String,
+    pub grade: u8,
+    pub book_hash: Option<String>,
+    pub chapter: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveCard {
+    word: String,
+    kind: CardOrigin,
+    context: Option<WordContext>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CardOrigin {
+    Relearning,
+    Due,
+    New { chapter: usize },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SwipeDrag {
+    origin: Pos2,
+    delta: egui::Vec2,
+    locked: Option<bool>,
+}
+
+struct KanjiPopup {
+    kanji: char,
+    anchor: Pos2,
+    pivot: Align2,
+    id: u64,
+}
+
+/// Action requested by the flashcard view for `ViewerApp` to persist and sync.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FlashcardAction {
+    GradeNew {
+        word: String,
+        grade: u8,
+        book_hash: Option<String>,
+        chapter: Option<usize>,
+    },
+    Overwrite {
+        t: u64,
+        word: String,
+        grade: u8,
+        history_index: usize,
+    },
+}
+
+pub struct Flashcards {
+    /// Active book id feeding new cards.
+    pub book: u64,
+    cache: ChapterCache,
+    states: HashMap<String, CardState>,
+    states_key: Option<(u64, SrsSettingsKey)>,
+    history: Vec<HistoryEntry>,
+    history_seeded: bool,
+    history_cursor: Option<usize>,
+    current: Option<ActiveCard>,
+    current_revealed: bool,
+    history_revealed: bool,
+    extra_new_today: usize,
+    relearn_cooldown: HashMap<String, u32>,
+    drag: Option<SwipeDrag>,
+    kanji_popup: Option<KanjiPopup>,
+    popups: u64,
+    hint_dismissed: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct SrsSettingsKey {
+    target_retention_bp: u32,
+    daily_budget: usize,
+    max_new_per_day: usize,
+    alpha_bp: u32,
+}
+
+impl From<&SrsSettings> for SrsSettingsKey {
+    fn from(s: &SrsSettings) -> Self {
+        Self {
+            target_retention_bp: (s.target_retention * 10_000.0).round() as u32,
+            daily_budget: s.daily_budget,
+            max_new_per_day: s.max_new_per_day,
+            alpha_bp: (s.alpha * 10_000.0).round() as u32,
+        }
+    }
+}
+
+impl Flashcards {
+    pub fn new(book: u64) -> Self {
+        Self {
+            book,
+            cache: ChapterCache::default(),
+            states: HashMap::new(),
+            states_key: None,
+            history: Vec::new(),
+            history_seeded: false,
+            history_cursor: None,
+            current: None,
+            current_revealed: false,
+            history_revealed: true,
+            extra_new_today: 0,
+            relearn_cooldown: HashMap::new(),
+            drag: None,
+            kanji_popup: None,
+            popups: 0,
+            hint_dismissed: false,
+        }
+    }
+
+    /// Switch the active book feeding new cards.
+    pub fn set_book(&mut self, book: u64) {
+        if self.book != book {
+            self.book = book;
+            self.current = None;
+            self.current_revealed = false;
+            self.kanji_popup = None;
+            self.drag = None;
+        }
+    }
+
+    /// Recompute FSRS states if `events_version` or `srs_settings` changed, and seed/sync history.
+    pub fn sync_events(&mut self, events: &[ReviewEvent], events_version: u64, srs_settings: &SrsSettings) {
+        let key = (events_version, SrsSettingsKey::from(srs_settings));
+        if self.states_key != Some(key) {
+            self.states = srs::replay(events, srs_settings);
+            self.states_key = Some(key);
+            if !self.history_seeded {
+                self.seed_history(events);
+            } else {
+                self.reconcile_history(events);
+            }
+        }
+    }
+
+    fn seed_history(&mut self, events: &[ReviewEvent]) {
+        self.history_seeded = true;
+        let mut ordered: Vec<&ReviewEvent> = events.iter().collect();
+        ordered.sort_by(|a, b| a.t.cmp(&b.t).then_with(|| a.w.cmp(&b.w)));
+        let start = ordered.len().saturating_sub(MAX_HISTORY);
+        self.history = ordered[start..]
+            .iter()
+            .map(|e| HistoryEntry { t: e.t, word: e.w.clone(), grade: e.g, book_hash: e.b.clone(), chapter: e.c })
+            .collect();
+        self.history_cursor = None;
+    }
+
+    fn reconcile_history(&mut self, events: &[ReviewEvent]) {
+        // Keep history entries up to date with any remote overwrites, and append any newly synced events
+        for entry in &mut self.history {
+            if let Some(ev) = events.iter().find(|e| e.t == entry.t && e.w == entry.word) {
+                entry.grade = ev.g;
+            }
+        }
+        if self.history.is_empty() && !events.is_empty() {
+            self.seed_history(events);
+        }
+    }
+
+    /// Record a newly created event in local session state & history.
+    pub fn on_graded_new(&mut self, event: &ReviewEvent) {
+        for count in self.relearn_cooldown.values_mut() {
+            *count = count.saturating_sub(1);
+        }
+        if event.g == GRADE_AGAIN {
+            self.relearn_cooldown.insert(event.w.clone(), RELEARN_COOLDOWN_CARDS);
+        } else {
+            self.relearn_cooldown.remove(&event.w);
+        }
+        self.history.push(HistoryEntry {
+            t: event.t,
+            word: event.w.clone(),
+            grade: event.g,
+            book_hash: event.b.clone(),
+            chapter: event.c,
+        });
+        if self.history.len() > MAX_HISTORY {
+            let overflow = self.history.len() - MAX_HISTORY;
+            self.history.drain(..overflow);
+            if let Some(c) = &mut self.history_cursor {
+                *c = c.saturating_sub(overflow);
+            }
+        }
+        self.current = None;
+        self.current_revealed = false;
+        self.kanji_popup = None;
+        self.drag = None;
+        self.hint_dismissed = true;
+    }
+
+    /// Update history cursor after overwriting a past review.
+    pub fn on_overwritten(&mut self, history_index: usize, new_grade: u8) {
+        if let Some(entry) = self.history.get_mut(history_index) {
+            entry.grade = new_grade;
+        }
+        if history_index + 1 < self.history.len() {
+            self.history_cursor = Some(history_index + 1);
+            self.history_revealed = true;
+        } else {
+            self.history_cursor = None;
+            self.current_revealed = false;
+        }
+        self.kanji_popup = None;
+        self.drag = None;
+        self.hint_dismissed = true;
+    }
+
+    /// Ensure `self.current` holds the next card to study (if any).
+    fn ensure_current(
+        &mut self,
+        books: &[Book],
+        generation: u64,
+        tokenizer: Option<&mut JapaneseTokenizer>,
+        srs_settings: &SrsSettings,
+        now_ms: u64,
+    ) {
+        let today = srs::study_day(now_ms);
+        // Validate pinned card if its origin is no longer valid (e.g. overwritten in history)
+        if let Some(active) = &self.current {
+            let still_valid = match active.kind {
+                CardOrigin::Relearning => self.states.get(&active.word).is_some_and(|s| s.relearning),
+                CardOrigin::Due => self.states.get(&active.word).is_some_and(|s| !s.relearning && s.due_day <= today),
+                CardOrigin::New { .. } => !self.states.contains_key(&active.word),
+            };
+            if !still_valid {
+                self.current = None;
+                self.current_revealed = false;
+            }
+        }
+        if self.current.is_some() {
+            return;
+        }
+        self.current = self.pick_next_card(books, generation, tokenizer, srs_settings, now_ms);
+        self.current_revealed = false;
+    }
+
+    fn pick_next_card(
+        &mut self,
+        books: &[Book],
+        generation: u64,
+        tokenizer: Option<&mut JapaneseTokenizer>,
+        srs_settings: &SrsSettings,
+        now_ms: u64,
+    ) -> Option<ActiveCard> {
+        let today = srs::study_day(now_ms);
+
+        // 1. Ready relearning cards
+        let mut ready_relearn: Vec<(&String, &CardState)> = self
+            .states
+            .iter()
+            .filter(|(w, s)| {
+                s.relearning
+                    && (self.relearn_cooldown.get(*w).copied().unwrap_or(0) == 0 || now_ms >= s.relearn_due_ms)
+            })
+            .collect();
+        ready_relearn.sort_by(|a, b| a.1.last_review_ms.cmp(&b.1.last_review_ms).then_with(|| a.0.cmp(b.0)));
+        if let Some((word, _)) = ready_relearn.first() {
+            return Some(ActiveCard { word: (*word).clone(), kind: CardOrigin::Relearning, context: None });
+        }
+
+        // 2. Due multi-day cards
+        let mut due: Vec<(&String, &CardState)> = self
+            .states
+            .iter()
+            .filter(|(_, s)| !s.relearning && s.due_day <= today)
+            .collect();
+        due.sort_by(|a, b| {
+            a.1.due_day
+                .cmp(&b.1.due_day)
+                .then_with(|| a.1.last_review_ms.cmp(&b.1.last_review_ms))
+                .then_with(|| a.0.cmp(b.0))
+        });
+        if let Some((word, _)) = due.first() {
+            return Some(ActiveCard { word: (*word).clone(), kind: CardOrigin::Due, context: None });
+        }
+
+        // 3. New words from active book (starting after Learned up to, in chapter first-appearance order)
+        let quota = srs::daily_new_quota(&self.states, today, srs_settings) + self.extra_new_today;
+        let introduced = srs::new_introduced_today(&self.states, today);
+        if introduced < quota {
+            if let (Some(book), Some(tok)) = (books.iter().find(|b| b.id == self.book), tokenizer) {
+                let known_elsewhere: HashSet<&str> = books.iter().flat_map(|b| b.learned_words()).collect();
+                let start_chapter = book.learned.map_or(0, |pos| pos + 1);
+                for ch in start_chapter..book.chapters.len() {
+                    let has_unseen = book.words[ch]
+                        .iter()
+                        .any(|w| !self.states.contains_key(w.as_str()) && !known_elsewhere.contains(w.as_str()));
+                    if !has_unseen {
+                        continue;
+                    }
+                    let list = self.cache.chapter_words(book, ch, tok, generation);
+                    if let Some(ctx) = list
+                        .iter()
+                        .find(|c| !self.states.contains_key(&c.key) && !known_elsewhere.contains(c.key.as_str()))
+                    {
+                        return Some(ActiveCard {
+                            word: ctx.key.clone(),
+                            kind: CardOrigin::New { chapter: ch },
+                            context: Some(ctx.clone()),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 4. Any remaining relearning cards (so failed cards finish before ending the session)
+        let mut rest_relearn: Vec<(&String, &CardState)> = self.states.iter().filter(|(_, s)| s.relearning).collect();
+        rest_relearn.sort_by(|a, b| a.1.last_review_ms.cmp(&b.1.last_review_ms).then_with(|| a.0.cmp(b.0)));
+        if let Some((word, _)) = rest_relearn.first() {
+            return Some(ActiveCard { word: (*word).clone(), kind: CardOrigin::Relearning, context: None });
+        }
+
+        None
+    }
+
+    fn resolve_context(
+        &mut self,
+        word_key: &str,
+        preferred_book: Option<&str>,
+        preferred_chapter: Option<usize>,
+        books: &[Book],
+        generation: u64,
+        tokenizer: Option<&mut JapaneseTokenizer>,
+    ) -> WordContext {
+        let active_book = books.iter().find(|b| b.id == self.book);
+        let state_source = self.states.get(word_key).map(|s| (s.source_book.as_deref(), s.source_chapter));
+        let (src_hash, src_ch) = match (preferred_book, preferred_chapter) {
+            (Some(b), Some(c)) => (Some(b), Some(c)),
+            _ => match state_source {
+                Some((b, c)) => (b, c),
+                None => (None, None),
+            },
+        };
+
+        if let Some(tok) = tokenizer {
+            // Try preferred/recorded source book & chapter first
+            if let (Some(hash), Some(ch)) = (src_hash, src_ch) {
+                if let Some(book) = books.iter().find(|b| b.hash.as_deref() == Some(hash) && ch < b.chapters.len()) {
+                    if let Some(ctx) = self.cache.find_word(book, ch, word_key, tok, generation) {
+                        return ctx;
+                    }
+                }
+            }
+            // Next try active book's first occurrence chapter, then any other loaded book
+            for book in active_book.into_iter().chain(books.iter().filter(|b| b.id != self.book)) {
+                if let Some(ch) = book.first_chapter_of(word_key) {
+                    if let Some(ctx) = self.cache.find_word(book, ch, word_key, tok, generation) {
+                        return ctx;
+                    }
+                }
+            }
+        }
+
+        synthetic_context(word_key, active_book)
+    }
+
+    fn due_and_new_counts(&self, books: &[Book], srs_settings: &SrsSettings, now_ms: u64) -> (usize, usize, usize) {
+        let today = srs::study_day(now_ms);
+        let due_count = self.states.values().filter(|s| s.relearning || s.due_day <= today).count();
+        let quota = srs::daily_new_quota(&self.states, today, srs_settings) + self.extra_new_today;
+        let introduced = srs::new_introduced_today(&self.states, today);
+        let mut new_left = quota.saturating_sub(introduced);
+        if let Some(book) = books.iter().find(|b| b.id == self.book) {
+            let known_elsewhere: HashSet<&str> = books.iter().flat_map(|b| b.learned_words()).collect();
+            let start = book.learned.map_or(0, |p| p + 1);
+            let available: usize = book.words[start..]
+                .iter()
+                .flat_map(|ws| ws.iter())
+                .filter(|w| !self.states.contains_key(w.as_str()) && !known_elsewhere.contains(w.as_str()))
+                .take(new_left)
+                .count();
+            new_left = available;
+        } else {
+            new_left = 0;
+        }
+        (due_count, new_left, quota)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui,
+        books: &[Book],
+        generation: u64,
+        mut tokenizer: Option<&mut JapaneseTokenizer>,
+        lookup: Option<&Lookup>,
+        srs_settings: &SrsSettings,
+        now_ms: u64,
+        font_size: f32,
+        palette: Palette,
+        show_settings: bool,
+    ) -> Option<FlashcardAction> {
+        let mut action = None;
+        let ctx = ui.ctx().clone();
+
+        if let Some(cursor) = self.history_cursor {
+            if cursor >= self.history.len() {
+                self.history_cursor = None;
+            }
+        }
+        if self.history_cursor.is_none() {
+            self.ensure_current(books, generation, tokenizer.as_deref_mut(), srs_settings, now_ms);
+        }
+
+        let (due_count, new_left, _quota) = self.due_and_new_counts(books, srs_settings, now_ms);
+
+        // Navigation & status strip: ‹ › Current + status counter
+        ui.horizontal_wrapped(|ui| {
+            let can_prev = !self.history.is_empty() && self.history_cursor != Some(0);
+            let can_next = self.history_cursor.is_some();
+            if ui.add_enabled(can_prev, egui::Button::new("‹")).on_hover_text("Previous reviewed card").clicked() {
+                self.history_cursor = Some(match self.history_cursor {
+                    None => self.history.len() - 1,
+                    Some(i) => i.saturating_sub(1),
+                });
+                self.history_revealed = true;
+                self.kanji_popup = None;
+                self.drag = None;
+            }
+            if ui.add_enabled(can_next, egui::Button::new("›")).on_hover_text("Next reviewed card").clicked() {
+                self.history_cursor = match self.history_cursor {
+                    Some(i) if i + 1 < self.history.len() => Some(i + 1),
+                    _ => None,
+                };
+                self.history_revealed = true;
+                self.kanji_popup = None;
+                self.drag = None;
+            }
+            if ui.add_enabled(can_next, egui::Button::new("Current")).on_hover_text("Return to current card").clicked() {
+                self.history_cursor = None;
+                self.kanji_popup = None;
+                self.drag = None;
+            }
+            ui.add_space(6.0);
+            if let Some(i) = self.history_cursor {
+                ui.label(
+                    RichText::new(format!("History {}/{}", i + 1, self.history.len()))
+                        .small()
+                        .color(palette.accent),
+                );
+            } else {
+                ui.label(
+                    RichText::new(format!("Due: {due_count} · New today: {new_left}"))
+                        .small()
+                        .color(palette.secondary_text),
+                );
+            }
+        });
+        ui.add_space(6.0);
+
+        // Determine active display target (history entry vs current card)
+        let viewing_history = self.history_cursor.and_then(|i| self.history.get(i).cloned().map(|e| (i, e)));
+        if viewing_history.is_none() && self.current.is_none() {
+            self.empty_state_ui(ui, books, tokenizer.is_some(), palette);
+            return None;
+        }
+
+        let (word_key, badge_text, history_info, word_ctx) = if let Some((hist_idx, entry)) = viewing_history {
+            let context = self.resolve_context(
+                &entry.word,
+                entry.book_hash.as_deref(),
+                entry.chapter,
+                books,
+                generation,
+                tokenizer,
+            );
+            let badge = if entry.grade == GRADE_AGAIN {
+                "Reviewed · Wrong".to_string()
+            } else {
+                "Reviewed · Correct".to_string()
+            };
+            (entry.word.clone(), badge, Some((hist_idx, entry)), context)
+        } else {
+            let active = self.current.clone().unwrap();
+            let context = match active.context {
+                Some(c) => c,
+                None => self.resolve_context(&active.word, None, None, books, generation, tokenizer),
+            };
+            let badge = match active.kind {
+                CardOrigin::Relearning => "Relearning".to_string(),
+                CardOrigin::Due => "Review".to_string(),
+                CardOrigin::New { .. } => {
+                    if context.chapter_label.is_empty() || !context.sentence.is_empty() {
+                        "New".to_string()
+                    } else {
+                        format!("New · {}", context.chapter_label)
+                    }
+                }
+            };
+            (active.word, badge, None, context)
+        };
+
+        let revealed = if history_info.is_some() { self.history_revealed } else { self.current_revealed };
+        let body = reader::popup_body(font_size);
+
+        // Keyboard shortcuts (ignored when settings open or a widget owns keyboard input)
+        if !show_settings && !ctx.egui_wants_keyboard_input() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.kanji_popup = None;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter)) {
+                if history_info.is_some() {
+                    self.history_revealed = !self.history_revealed;
+                } else {
+                    self.current_revealed = !self.current_revealed;
+                }
+            }
+            if self.kanji_popup.is_none() {
+                let (left, right) = ctx.input(|i| (i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight)));
+                if left != right {
+                    let grade = if left { GRADE_AGAIN } else { GRADE_GOOD };
+                    action = Some(make_action(&word_key, grade, &word_ctx, &history_info));
+                }
+            }
+        }
+
+        // Card layout: centered column up to CARD_MAX_WIDTH, filling available height cleanly on phones
+        let area = ui.available_rect_before_wrap();
+        let card_width = (area.width() - 8.0).clamp(240.0, CARD_MAX_WIDTH);
+        let side_margin = ((area.width() - card_width) / 2.0).max(0.0);
+        let buttons_h = 42.0;
+        let gap = 10.0;
+        let bottom_pad = 4.0;
+        let card_outer_h = (area.height() - buttons_h - gap - bottom_pad).max(180.0);
+
+        let mut card_rect = Rect::NOTHING;
+        let mut clicked_kanji: Option<char> = None;
+        let mut flip_requested = false;
+        let mut swipe_grade: Option<u8> = None;
+        let mut button_grade: Option<u8> = None;
+
+        // Current visual drag offset if locked into a horizontal swipe (only the card moves; buttons stay fixed)
+        let drag_dx = self
+            .drag
+            .filter(|d| d.locked == Some(true))
+            .map_or(0.0, |d| d.delta.x.clamp(-70.0, 70.0));
+        let base_left = area.left() + side_margin;
+        let card_left = base_left + drag_dx;
+        let card_col_rect = Rect::from_min_size(pos2(card_left, area.top()), vec2(card_width, card_outer_h));
+        let buttons_rect = Rect::from_min_size(pos2(base_left, area.bottom() - buttons_h - bottom_pad), vec2(card_width, buttons_h));
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(card_col_rect), |ui| {
+            ui.set_clip_rect(area.expand(2.0));
+            ui.set_width(card_width);
+            let mut frame = theme::card(palette);
+            if let Some(d) = self.drag.filter(|d| d.locked == Some(true)) {
+                let color = if d.delta.x < 0.0 {
+                    Color32::from_rgb(0xE0, 0x4F, 0x5F)
+                } else {
+                    palette.green
+                };
+                frame = frame.stroke(Stroke::new(2.0, color));
+            }
+            let inner_w = (card_width - 24.0).max(180.0);
+            let inner_h = (card_outer_h - 26.0).max(140.0);
+            let card_resp = frame.show(ui, |ui| {
+                ui.set_width(inner_w);
+                ui.set_min_height(inner_h);
+                if !revealed {
+                    // Front of card
+                    let (front_rect, resp) = ui.allocate_exact_size(vec2(inner_w, inner_h), Sense::click_and_drag());
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(front_rect), |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(8.0);
+                            ui.label(RichText::new(&badge_text).small().color(palette.secondary_text));
+                            ui.add_space(((inner_h - 110.0) * 0.45).max(16.0));
+                            ui.label(RichText::new(&word_ctx.display_word).size((font_size * 2.4).clamp(36.0, 64.0)));
+                            if !self.hint_dismissed {
+                                ui.add_space(18.0);
+                                ui.label(RichText::new("Tap or Space to reveal · Swipe or ← / → to grade").small().color(palette.secondary_text));
+                            }
+                        });
+                    });
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+                        && self.drag.is_none_or(|d| d.locked != Some(true))
+                    {
+                        flip_requested = true;
+                    }
+                } else {
+                    // Back of card: optional history banner, dictionary window, then first sentence at bottom
+                    let card_inner_bottom = ui.cursor().top() + inner_h;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(&badge_text).small().color(palette.secondary_text));
+                        if let Some((_, ref entry)) = history_info {
+                            let label = if entry.grade == GRADE_AGAIN {
+                                RichText::new("Swipe or ← / → to overwrite").small().color(palette.orange)
+                            } else {
+                                RichText::new("Swipe or ← / → to overwrite").small().color(palette.secondary_text)
+                            };
+                            ui.label(label);
+                        }
+                    });
+                    ui.separator();
+
+                    let has_sentence = !word_ctx.sentence.is_empty();
+                    let sent_inner_w = (inner_w - 20.0).max(100.0);
+                    let (sent_job, sent_text_h, chapter_h, sent_box_h, reserve) = if has_sentence {
+                        let job = sentence_job(ui, &word_ctx.sentence, &word_ctx.highlight, body * 1.05, sent_inner_w, palette);
+                        let text_h = ui.painter().layout_job(job.clone()).size().y;
+                        let ch_h = if word_ctx.chapter_label.is_empty() { 0.0 } else { 20.0 };
+                        let natural_h = text_h + ch_h + 28.0;
+                        let box_h = natural_h.min((inner_h * 0.38).max(70.0));
+                        (Some(job), text_h, ch_h, box_h, box_h + 32.0)
+                    } else {
+                        (None, 0.0, 0.0, 0.0, 0.0)
+                    };
+
+                    let scroll_source = if self.drag.is_some_and(|d| d.locked == Some(true)) {
+                        egui::scroll_area::ScrollSource { drag: egui::scroll_area::DragScroll::Never, ..Default::default() }
+                    } else {
+                        egui::scroll_area::ScrollSource::default()
+                    };
+                    let dict_h = (card_inner_bottom - ui.cursor().top() - reserve).max(100.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt(("flashcard-dict", &word_key, self.history_cursor))
+                        .max_height(dict_h)
+                        .auto_shrink([false, false])
+                        .scroll_source(scroll_source)
+                        .show(ui, |ui| {
+                            let used = lookup.map(|l| usage(&l.words, &word_ctx.parsed, word_ctx.next));
+                            let surface = if word_ctx.surface.is_empty() {
+                                word_ctx.display_word.as_str()
+                            } else {
+                                word_ctx.surface.as_str()
+                            };
+                            clicked_kanji = reader::word_ui(ui, &word_ctx.parsed, surface, lookup, used.as_ref(), body, palette);
+                        });
+
+                    if let Some(job) = sent_job {
+                        ui.separator();
+                        let needs_scroll = sent_text_h + chapter_h + 28.0 > sent_box_h;
+                        egui::Frame::new()
+                            .fill(palette.sidebar)
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_width(sent_inner_w);
+                                if !word_ctx.chapter_label.is_empty() {
+                                    ui.label(RichText::new(&word_ctx.chapter_label).small().color(palette.secondary_text));
+                                }
+                                if needs_scroll {
+                                    let max_text_h = (sent_box_h - chapter_h - 28.0).max(36.0);
+                                    egui::ScrollArea::vertical()
+                                        .id_salt(("flashcard-sent", &word_key, self.history_cursor))
+                                        .max_height(max_text_h)
+                                        .auto_shrink([false, true])
+                                        .show(ui, |ui| {
+                                            ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Wrap));
+                                        });
+                                } else {
+                                    ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Wrap));
+                                }
+                            });
+                    }
+                }
+            });
+            card_rect = card_resp.response.rect;
+
+            // Drag feedback banner when actively swiping left/right
+            if let Some(d) = self.drag.filter(|d| d.locked == Some(true)) {
+                let threshold = (card_rect.width() * 0.18).clamp(48.0, 110.0);
+                let ready = d.delta.x.abs() >= threshold;
+                let (label, color) = if d.delta.x < 0.0 {
+                    (if ready { "← Release for Wrong" } else { "← Wrong" }, Color32::from_rgb(0xE0, 0x4F, 0x5F))
+                } else {
+                    (if ready { "Release for Correct →" } else { "Correct →" }, palette.green)
+                };
+                let banner = Rect::from_center_size(pos2(card_rect.center().x, card_rect.top() + 20.0), vec2(180.0, 26.0));
+                ui.painter().rect_filled(banner, CornerRadius::same(6), color);
+                ui.painter().text(banner.center(), Align2::CENTER_CENTER, label, FontId::proportional(13.0), Color32::WHITE);
+            }
+        });
+
+        // Action buttons pinned cleanly above the bottom edge of the viewport
+        ui.scope_builder(egui::UiBuilder::new().max_rect(buttons_rect), |ui| {
+            ui.horizontal(|ui| {
+                if !revealed {
+                    if ui.add_sized([card_width, buttons_h], theme::primary_button("Show answer (Space)", palette)).clicked() {
+                        flip_requested = true;
+                    }
+                } else {
+                    let card_state = self.states.get(&word_key);
+                    let good_hint = srs::preview_next_interval(card_state, &word_key, GRADE_GOOD, now_ms, srs_settings);
+                    let again_hint = srs::preview_next_interval(card_state, &word_key, GRADE_AGAIN, now_ms, srs_settings);
+                    let half = ((card_width - 8.0) / 2.0).max(100.0);
+                    let wrong_btn = egui::Button::new(format!("← Wrong ({again_hint})"))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(0xE0, 0x4F, 0x5F)));
+                    if ui.add_sized([half, buttons_h], wrong_btn).clicked() {
+                        button_grade = Some(GRADE_AGAIN);
+                    }
+                    let right_btn = egui::Button::new(
+                        RichText::new(format!("Correct ({good_hint}) →")).color(Color32::WHITE),
+                    )
+                    .fill(palette.green)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(6));
+                    if ui.add_sized([half, buttons_h], right_btn).clicked() {
+                        button_grade = Some(GRADE_GOOD);
+                    }
+                }
+            });
+        });
+        ui.advance_cursor_after_rect(area);
+
+        if flip_requested {
+            if history_info.is_some() {
+                self.history_revealed = true;
+            } else {
+                self.current_revealed = true;
+            }
+        }
+
+        // Swipe & click gesture tracking on the card body (front or back)
+        if self.kanji_popup.is_none() {
+            let (pressed, down, clicked, origin, pos, release_pos) = ctx.input(|i| {
+                (
+                    i.pointer.primary_pressed(),
+                    i.pointer.primary_down(),
+                    i.pointer.primary_clicked(),
+                    i.pointer.press_origin(),
+                    i.pointer.latest_pos(),
+                    i.pointer.interact_pos().or(i.pointer.latest_pos()),
+                )
+            });
+            if pressed && !show_settings {
+                if let Some(orig) = origin.filter(|o| card_rect.contains(*o) && ctx.layer_id_at(*o) == Some(ui.layer_id())) {
+                    self.drag = Some(SwipeDrag { origin: orig, delta: egui::Vec2::ZERO, locked: None });
+                }
+            } else if down {
+                if let (Some(mut drag), Some(pos)) = (self.drag, pos) {
+                    drag.delta = pos - drag.origin;
+                    if drag.locked.is_none() {
+                        if drag.delta.x.abs() > SWIPE_LOCK_PX && drag.delta.x.abs() > drag.delta.y.abs() * 1.3 {
+                            drag.locked = Some(true);
+                        } else if drag.delta.y.abs() > 12.0 {
+                            drag.locked = Some(false);
+                        }
+                    }
+                    self.drag = Some(drag);
+                    if drag.locked == Some(true) {
+                        ctx.request_repaint();
+                    }
+                }
+            } else if let Some(drag) = self.drag.take() {
+                if drag.locked == Some(true) {
+                    let threshold = (card_rect.width() * 0.18).clamp(48.0, 110.0);
+                    if drag.delta.x <= -threshold {
+                        swipe_grade = Some(GRADE_AGAIN);
+                    } else if drag.delta.x >= threshold {
+                        swipe_grade = Some(GRADE_GOOD);
+                    }
+                } else if drag.locked.is_none()
+                    && revealed
+                    && !show_settings
+                    && clicked_kanji.is_none()
+                    && action.is_none()
+                    && button_grade.is_none()
+                {
+                    let same_spot = release_pos.is_some_and(|p| p.distance(drag.origin) <= 6.0);
+                    if (clicked || same_spot)
+                        && release_pos.is_some_and(|p| card_rect.contains(p) && ctx.layer_id_at(p) == Some(ui.layer_id()))
+                    {
+                        if history_info.is_some() {
+                            self.history_revealed = false;
+                        } else {
+                            self.current_revealed = false;
+                        }
+                    }
+                }
+            }
+        } else {
+            self.drag = None;
+            if !show_settings && clicked_kanji.is_none() {
+                let clicked_card = ctx.input(|i| {
+                    i.pointer
+                        .primary_clicked()
+                        .then(|| i.pointer.interact_pos())
+                        .flatten()
+                });
+                if let Some(pos) = clicked_card {
+                    if ctx.layer_id_at(pos) == Some(ui.layer_id()) {
+                        self.kanji_popup = None;
+                    }
+                }
+            }
+        }
+
+        if let Some(grade) = swipe_grade.or(button_grade) {
+            action = Some(make_action(&word_key, grade, &word_ctx, &history_info));
+        }
+
+        // Kanji popup handling (same KANJIDIC window as the reader)
+        if let Some(kanji) = clicked_kanji {
+            self.popups += 1;
+            let width = reader::popup_width(&ctx, font_size, reader::KANJI_POPUP_WIDTH);
+            let screen = ctx.content_rect();
+            let (anchor, pivot) = if card_rect.right() + 8.0 + width <= screen.right() {
+                (card_rect.right_top() + vec2(8.0, 0.0), Align2::LEFT_TOP)
+            } else if card_rect.left() - 8.0 - width >= screen.left() {
+                (card_rect.left_top() - vec2(8.0, 0.0), Align2::RIGHT_TOP)
+            } else {
+                (pos2(screen.center().x, card_rect.center().y), Align2::CENTER_CENTER)
+            };
+            self.kanji_popup = Some(KanjiPopup { kanji, anchor, pivot, id: self.popups });
+        }
+
+        if let (Some(popup), Some(lookup)) = (&self.kanji_popup, lookup) {
+            let max_width = (ctx.content_rect().width() - 24.0).max(200.0);
+            let max_height = ctx.content_rect().height() * 0.7;
+            let mut open = true;
+            egui::Window::new("Kanji")
+                .id(egui::Id::unique(("flashcard-kanji", popup.id)))
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .pivot(popup.pivot)
+                .default_pos(popup.anchor)
+                .default_width(reader::popup_width(&ctx, font_size, reader::KANJI_POPUP_WIDTH))
+                .max_width(max_width)
+                .show(&ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(max_height)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| reader::kanji_ui(ui, popup.kanji, &lookup.kanji, body, palette));
+                });
+            if !open {
+                self.kanji_popup = None;
+            }
+        }
+
+        action
+    }
+
+    fn empty_state_ui(&mut self, ui: &mut Ui, books: &[Book], dictionary_ready: bool, palette: Palette) {
+        ui.vertical_centered(|ui| {
+            ui.add_space(48.0);
+            if !dictionary_ready {
+                ui.spinner();
+                ui.add_space(8.0);
+                ui.label(RichText::new("Loading dictionary…").color(palette.secondary_text));
+                return;
+            }
+            if books.is_empty() {
+                ui.label(RichText::new("No books open").heading());
+                ui.label(RichText::new("Open an EPUB or PDF book first to study its vocabulary.").color(palette.secondary_text));
+                return;
+            }
+            ui.label(RichText::new("All caught up for today!").heading());
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("No due reviews or new words left under today's pacing limit.")
+                    .color(palette.secondary_text),
+            );
+            ui.add_space(12.0);
+            if ui.add(theme::primary_button("Study 5 more new words", palette)).clicked() {
+                self.extra_new_today += 5;
+                self.current = None;
+            }
+        });
+    }
+}
+
+fn make_action(word: &str, grade: u8, ctx: &WordContext, history_info: &Option<(usize, HistoryEntry)>) -> FlashcardAction {
+    match history_info {
+        Some((history_index, entry)) => FlashcardAction::Overwrite {
+            t: entry.t,
+            word: entry.word.clone(),
+            grade,
+            history_index: *history_index,
+        },
+        None => FlashcardAction::GradeNew {
+            word: word.to_string(),
+            grade,
+            book_hash: ctx.book_hash.clone(),
+            chapter: Some(ctx.chapter),
+        },
+    }
+}
+
+fn sentence_job(ui: &Ui, sentence: &str, highlight: &Range<usize>, size: f32, max_width: f32, palette: Palette) -> egui::text::LayoutJob {
+    let text_color = ui.visuals().text_color();
+    let mut job = egui::text::LayoutJob::default();
+    let font = FontId::proportional(size);
+    let hl_start = highlight.start.min(sentence.len());
+    let hl_end = highlight.end.clamp(hl_start, sentence.len());
+    if hl_start < hl_end && sentence.is_char_boundary(hl_start) && sentence.is_char_boundary(hl_end) {
+        if hl_start > 0 {
+            job.append(&sentence[..hl_start], 0.0, egui::TextFormat { font_id: font.clone(), color: text_color, ..Default::default() });
+        }
+        job.append(
+            &sentence[hl_start..hl_end],
+            0.0,
+            egui::TextFormat {
+                font_id: font.clone(),
+                color: palette.accent,
+                background: palette.accent.gamma_multiply(0.14),
+                ..Default::default()
+            },
+        );
+        if hl_end < sentence.len() {
+            job.append(&sentence[hl_end..], 0.0, egui::TextFormat { font_id: font, color: text_color, ..Default::default() });
+        }
+    } else {
+        job.append(sentence, 0.0, egui::TextFormat { font_id: font, color: text_color, ..Default::default() });
+    }
+    job.wrap.max_width = max_width;
+    job
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::book::{PendingBook, SavedBook, Settings};
+    use jpfe::models::Chapter;
+
+    fn tokenizer() -> JapaneseTokenizer {
+        JapaneseTokenizer::new(None, true).unwrap()
+    }
+
+    fn make_book(chapters: &[(&str, &str)], learned: Option<usize>) -> Book {
+        let mut tok = tokenizer();
+        let chs: Vec<Chapter> = chapters
+            .iter()
+            .enumerate()
+            .map(|(i, (title, text))| Chapter { index: i, title: (*title).into(), text: (*text).into() })
+            .collect();
+        let saved = SavedBook { id: 0, name: "Test".into(), file_name: "test.epub".into(), learned, hash: Some("h0".into()), modified: 1 };
+        let mut pending = PendingBook::parse_chapters_for_test(saved, chs);
+        while !pending.step(&mut tok, false, web_time::Instant::now() + web_time::Duration::from_secs(10)).unwrap() {}
+        pending.finish(&Settings { target_percentage: 100.0, min_book_count: 1, min_chapters: 1, ..Settings::default() })
+    }
+
+    #[test]
+    fn chapter_words_are_ordered_by_first_appearance_not_frequency() {
+        // "犬" appears once at the start; "猫" appears 4 times later.
+        let mut tok = tokenizer();
+        let book = make_book(&[("第1話", "犬が走る。猫は寝る。猫は食べる。猫は歩く。猫は見る。")], None);
+        // Book frequency order puts 猫 before 犬:
+        assert!(book.words[0].iter().position(|w| w == "猫") < book.words[0].iter().position(|w| w == "犬"));
+        // Flashcards order puts 犬 before 猫:
+        let mut cache = ChapterCache::default();
+        let ordered = cache.chapter_words(&book, 0, &mut tok, 1);
+        let keys: Vec<&str> = ordered.iter().map(|c| c.key.as_str()).collect();
+        let dog_pos = keys.iter().position(|&k| k == "犬").unwrap();
+        let cat_pos = keys.iter().position(|&k| k == "猫").unwrap();
+        assert!(dog_pos < cat_pos, "expected 犬 before 猫 in first-appearance order: {keys:?}");
+        // Verify first sentence is extracted for 犬
+        assert_eq!(ordered[dog_pos].sentence, "犬が走る。");
+    }
+
+    #[test]
+    fn starts_from_chapter_after_learned_up_to() {
+        let mut tok = tokenizer();
+        let book = make_book(
+            &[
+                ("第0話", "犬がいる。"),
+                ("第1話", "猫がいる。"),
+                ("第2話", "鳥がいる。"),
+            ],
+            Some(1),
+        );
+        let mut fc = Flashcards::new(book.id);
+        let settings = SrsSettings::default();
+        let now_ms = 1_800_000_000_000;
+        let next = fc.pick_next_card(&[book], 1, Some(&mut tok), &settings, now_ms).unwrap();
+        assert_eq!(next.word, "鳥");
+        assert_eq!(next.kind, CardOrigin::New { chapter: 2 });
+    }
+
+    #[test]
+    fn history_navigation_and_overwrite_recomputes_state() {
+        let mut log = vec![
+            ReviewEvent { t: 1_800_000_000_000, w: "猫".into(), g: GRADE_AGAIN, m: None, b: Some("h0".into()), c: Some(0) },
+            ReviewEvent { t: 1_800_000_010_000, w: "犬".into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0) },
+        ];
+        let settings = SrsSettings::default();
+        let mut fc = Flashcards::new(0);
+        fc.sync_events(&log, 1, &settings);
+        assert!(fc.states["猫"].relearning);
+        assert_eq!(fc.history.len(), 2);
+
+        // Step back to "猫" (index 0) and overwrite Again -> Good
+        assert!(srs::overwrite_review(&mut log, 1_800_000_000_000, "猫", GRADE_GOOD, 1_800_000_050_000));
+        fc.on_overwritten(0, GRADE_GOOD);
+        fc.sync_events(&log, 2, &settings);
+        assert!(!fc.states["猫"].relearning);
+        assert_eq!(fc.history[0].grade, GRADE_GOOD);
+        assert_eq!(fc.history_cursor, Some(1));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn clicking_back_of_card_flips_to_front_and_front_click_flips_back() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+
+        let mut tok = tokenizer();
+        let lookup = Lookup::embedded();
+        let book = make_book(&[("第1話", "犬が走る。")], None);
+        let books = [book];
+        let mut fc = Flashcards::new(books[0].id);
+        let settings = SrsSettings::default();
+        let now_ms = 1_800_000_000_000;
+        let palette = Palette::of(&egui::Visuals::light());
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+
+        let mut run = |time: f64, events: Vec<Event>| -> bool {
+            let input = RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 700.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    fc.ui(ui, &books, 1, Some(&mut tok), Some(&lookup), &settings, now_ms, 20.0, palette, false);
+                });
+            });
+            output.textures_delta.clear();
+            fc.current_revealed
+        };
+
+        // Initial render on front, then hover mid before clicking
+        assert!(!run(1.0, vec![]));
+        let mid = pos2(200.0, 300.0);
+        assert!(!run(1.05, vec![Event::PointerMoved(mid)]));
+
+        // Click on the middle of the front card -> flips to back
+        run(1.1, vec![
+            Event::PointerButton { pos: mid, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        ]);
+        assert!(run(1.2, vec![
+            Event::PointerButton { pos: mid, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ]));
+
+        // Hover and click on a non-clickable spot on the back card -> flips back to front
+        let back_spot = pos2(200.0, 420.0);
+        assert!(run(1.25, vec![Event::PointerMoved(back_spot)]));
+        run(1.3, vec![
+            Event::PointerButton { pos: back_spot, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        ]);
+        assert!(!run(1.4, vec![
+            Event::PointerButton { pos: back_spot, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ]));
+    }
+}

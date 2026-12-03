@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 
 use crate::book::Settings;
 use crate::reader::BookReaderState;
+use crate::srs::SrsSettings;
 use crate::state::{SavedState, ViewState, DEFAULT_LOG_SCALES};
 
 /// Version of the synced document's format; a device refuses to write over a newer one.
@@ -61,6 +62,7 @@ pub struct SettingsRecord {
     pub reader_vertical: bool,
     pub reader_paginate: bool,
     pub reader_highlight: bool,
+    pub srs: SrsSettings,
 }
 
 impl Default for SettingsRecord {
@@ -79,6 +81,7 @@ impl SettingsRecord {
             reader_vertical: state.reader_vertical,
             reader_paginate: state.reader_paginate,
             reader_highlight: state.reader_highlight,
+            srs: state.srs,
         }
     }
 
@@ -91,6 +94,7 @@ impl SettingsRecord {
         state.reader_vertical = self.reader_vertical;
         state.reader_paginate = self.reader_paginate;
         state.reader_highlight = self.reader_highlight;
+        state.srs = self.srs;
     }
 }
 
@@ -130,8 +134,10 @@ pub fn book_path(hash: &str, file_name: &str) -> String {
 #[serde(default)]
 pub struct ViewRecord {
     pub modified: u64,
-    /// The book shown in the reader, by hash; `None` for the statistics
+    /// The book shown in the reader (or active in flashcards), by hash; `None` for the statistics
     pub reading: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flashcards: bool,
 }
 
 /// A record that merges by keeping the newest copy.
@@ -244,8 +250,8 @@ pub fn local_doc(state: &SavedState) -> SyncDoc {
     // A view never changed, or on a book not hashed yet, is not synced
     let view = match state.view.reading {
         _ if state.view.modified == 0 => None,
-        None => Some(ViewRecord { modified: state.view.modified, reading: None }),
-        Some(id) => hashes.get(&id).map(|hash| ViewRecord { modified: state.view.modified, reading: Some(hash.to_string()) }),
+        None => Some(ViewRecord { modified: state.view.modified, reading: None, flashcards: state.view.flashcards }),
+        Some(id) => hashes.get(&id).map(|hash| ViewRecord { modified: state.view.modified, reading: Some(hash.to_string()), flashcards: state.view.flashcards }),
     };
     let settings = (state.settings_modified > 0).then(|| SettingsRecord::of(state));
     SyncDoc { format: FORMAT, settings, books, places, view }
@@ -335,7 +341,7 @@ pub fn adopt(state: &mut SavedState, remote: &SyncDoc, open: Option<u64>, take_v
         // Not when the book is not here (yet)
         if let Some(reading) = reading {
             if local.view.as_ref().is_none_or(|mine| newer(view, mine)) {
-                state.view = ViewState { reading, modified: view.modified };
+                state.view = ViewState { reading, flashcards: view.flashcards, modified: view.modified };
                 adopted.view = true;
             }
         }

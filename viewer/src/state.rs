@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::book::{SavedBook, Settings};
 use crate::reader::{self, BookReaderState};
+use crate::srs::SrsSettings;
 
 /// Log scale of each plot by default, in storage order: new words, characters, density, words learned so far.
 pub const DEFAULT_LOG_SCALES: [bool; 4] = [true; 4];
@@ -30,6 +31,8 @@ pub struct SavedState {
     pub reader_paginate: bool,
     /// Every word in the reader on a fill colored by its parts
     pub reader_highlight: bool,
+    /// Spaced repetition flashcard settings (retention target, daily review budget, new cap, adapted alpha)
+    pub srs: SrsSettings,
     /// When the synced settings (the word-list settings, the plots' scales and the reader's settings) last
     /// changed, in milliseconds since 1970-01-01 UTC; 0 if they never changed since sync came
     pub settings_modified: u64,
@@ -48,8 +51,11 @@ pub struct SavedState {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ViewState {
-    /// The book shown in the reader; `None` for the statistics
+    /// The book shown in the reader (or active in flashcards); `None` for the statistics
     pub reading: Option<u64>,
+    /// Whether the flashcards view is showing
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flashcards: bool,
     /// When the view last changed, in milliseconds since 1970-01-01 UTC
     pub modified: u64,
 }
@@ -67,6 +73,7 @@ impl Default for SavedState {
             reader_vertical: reader::DEFAULT_VERTICAL,
             reader_paginate: reader::DEFAULT_PAGINATE,
             reader_highlight: reader::DEFAULT_HIGHLIGHT,
+            srs: SrsSettings::default(),
             settings_modified: 0,
             reader_books: BTreeMap::new(),
             view: ViewState::default(),
@@ -93,8 +100,8 @@ impl SavedState {
     /// Whether the synced settings are all at their defaults.
     pub fn has_default_settings(&self) -> bool {
         let default = SavedState::default();
-        (self.settings, &self.log_scales, self.reader_font_size, self.reader_vertical, self.reader_paginate, self.reader_highlight)
-            == (default.settings, &default.log_scales, default.reader_font_size, default.reader_vertical, default.reader_paginate, default.reader_highlight)
+        (self.settings, &self.log_scales, self.reader_font_size, self.reader_vertical, self.reader_paginate, self.reader_highlight, self.srs)
+            == (default.settings, &default.log_scales, default.reader_font_size, default.reader_vertical, default.reader_paginate, default.reader_highlight, default.srs)
     }
 }
 
@@ -138,11 +145,13 @@ mod tests {
         let mut state = SavedState::default();
         let place = BookReaderState { chapter: 3, offset: 120, text: "探す文".into(), modified: 1_800_000_000_000 };
         state.reader_books.insert(7, place.clone());
-        state.view = ViewState { reading: Some(7), modified: 1_800_000_000_001 };
+        state.view = ViewState { reading: Some(7), flashcards: false, modified: 1_800_000_000_001 };
         let json = serde_json::to_string(&state).unwrap();
         let back: SavedState = serde_json::from_str(&json).unwrap();
         assert_eq!(back.reader_books.get(&7), Some(&place));
         assert_eq!(back.view, state.view);
+        assert_eq!(back.srs, SrsSettings::default());
+        assert!(!back.view.flashcards);
     }
 
     #[test]

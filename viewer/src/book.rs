@@ -273,6 +273,11 @@ impl Book {
         self.analyzer.words.get(word).and_then(|w| w.usual_spelling()).map_or(word, |s| s.spelling.as_str())
     }
 
+    /// Position of the first chapter containing `key` (`None` if the book lacks the word).
+    pub fn first_chapter_of(&self, key: &str) -> Option<usize> {
+        self.analyzer.words.get(key).map(|w| w.first_chapter)
+    }
+
     pub fn chapter_label(&self, pos: usize) -> String {
         let c = &self.chapters[pos];
         format!("{}: {}", c.index, c.title)
@@ -370,6 +375,11 @@ impl PendingBook {
 
     fn new(saved: SavedBook, chapters: Vec<Chapter>) -> Self {
         Self { saved, chapters, analyzer: FrequencyAnalyzer::default(), counts: Vec::new() }
+    }
+
+    #[cfg(test)]
+    pub fn parse_chapters_for_test(saved: SavedBook, chapters: Vec<Chapter>) -> Self {
+        Self::new(saved, chapters)
     }
 
     /// Tokenize again from the first chapter (after a tokenizer setting changed).

@@ -46,7 +46,7 @@ fn newest_wins_record_by_record() {
     settings.modified = 6;
     settings.reader_font_size = 30.0;
     b.settings = Some(settings);
-    a.view = Some(ViewRecord { modified: 50, reading: Some("x".into()) });
+    a.view = Some(ViewRecord { modified: 50, reading: Some("x".into()), flashcards: false });
 
     let merged = merge(&a, &b);
     assert_eq!(merged.books["x"].learned, Some(2));
@@ -98,7 +98,7 @@ fn local_ids_map_to_hashes_and_back() {
     phone.books.push(SavedBook { id: 2, name: "C".into(), file_name: "c.pdf".into(), ..SavedBook::default() });
     phone.reader_books.insert(1, place(4, 50));
     phone.reader_books.insert(2, place(9, 50));
-    phone.view = crate::state::ViewState { reading: Some(1), modified: 60 };
+    phone.view = crate::state::ViewState { reading: Some(1), flashcards: false, modified: 60 };
     let doc = local_doc(&phone);
     assert_eq!(doc.books.keys().collect::<Vec<_>>(), ["aa", "bb"]);
     assert_eq!(doc.places.keys().collect::<Vec<_>>(), ["bb"]);
@@ -159,7 +159,7 @@ fn the_book_being_read_never_jumps() {
     remote.places.insert("aa".into(), place(5, 20));
     remote.places.insert("bb".into(), place(6, 20));
     remote.books.insert("aa".into(), BookRecord::removal(30));
-    remote.view = Some(ViewRecord { modified: 40, reading: Some("bb".into()) });
+    remote.view = Some(ViewRecord { modified: 40, reading: Some("bb".into()), flashcards: false });
 
     // Book 0 is open in the reader: its newer place is offered, not applied, and its removal waits
     let adopted = adopt(&mut local, &remote, Some(0), false);
@@ -270,6 +270,7 @@ impl Provider for FakeCloud {
 #[derive(Default)]
 struct Device {
     state: SavedState,
+    reviews: Vec<crate::srs::ReviewEvent>,
     files: HashMap<u64, Vec<u8>>,
     /// The book open in the reader
     open: Option<u64>,
@@ -330,6 +331,14 @@ impl Host for Device {
             self.files.remove(&id);
         }
         self.offered = adopted.offered;
+    }
+
+    fn local_reviews(&self) -> Vec<crate::srs::ReviewEvent> {
+        self.reviews.clone()
+    }
+
+    fn adopt_reviews(&mut self, merged: Vec<crate::srs::ReviewEvent>) {
+        self.reviews = merged;
     }
 
     fn local_files(&self) -> Vec<String> {
@@ -595,4 +604,30 @@ fn a_cheap_check_finds_other_devices_changes() {
     pair.time += engine::CHECK_EVERY + 1.0;
     Pair::settle(&mut pair.computer, pair.time);
     assert!(pair.computer.0.state.reader_highlight);
+}
+
+#[test]
+fn offline_reviews_on_two_devices_merge_without_loss_and_overwrites_propagate() {
+    use crate::srs::{overwrite_review, ReviewEvent, GRADE_AGAIN, GRADE_GOOD};
+    let mut pair = Pair::new();
+    pair.phone.0.reviews.push(ReviewEvent { t: 1000, w: "猫".into(), g: GRADE_AGAIN, m: None, b: Some("aa".into()), c: Some(0) });
+    pair.computer.0.reviews.push(ReviewEvent { t: 2000, w: "犬".into(), g: GRADE_GOOD, m: None, b: Some("bb".into()), c: Some(1) });
+    pair.sync_both();
+    for device in [&pair.phone.0, &pair.computer.0] {
+        assert_eq!(device.reviews.len(), 2);
+        assert_eq!(device.reviews[0].w, "猫");
+        assert_eq!(device.reviews[0].g, GRADE_AGAIN);
+        assert_eq!(device.reviews[1].w, "犬");
+    }
+
+    // Phone overwrites its earlier review from Again -> Good
+    assert!(overwrite_review(&mut pair.phone.0.reviews, 1000, "猫", GRADE_GOOD, 5000));
+    pair.time += 10.0;
+    let reviews = pair.phone.0.local_reviews();
+    pair.phone.1.touch_reviews(pair.time, reviews);
+    pair.time += 10.0;
+    Pair::settle(&mut pair.phone, pair.time);
+    pair.sync(false);
+    assert_eq!(pair.computer.0.reviews[0].g, GRADE_GOOD);
+    assert_eq!(pair.computer.0.reviews[0].m, Some(5000));
 }

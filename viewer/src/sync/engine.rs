@@ -10,9 +10,12 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use super::{book_path, merge, BookRecord, SyncDoc, FORMAT};
+use crate::srs::{decode_jsonl, encode_jsonl, merge_reviews, ReviewEvent};
 
 /// The state file in the synced folder.
 pub const STATE_PATH: &str = "/state.json";
+/// The SRS flashcard review log in the synced folder.
+pub const REVIEWS_PATH: &str = "/reviews.jsonl";
 /// Seconds after a local change before it is pushed, so that several changes go together.
 pub const DEBOUNCE: f64 = 3.0;
 /// Seconds between cheap checks for changes made by other devices.
@@ -98,6 +101,12 @@ pub trait Host {
     fn local(&self) -> SyncDoc;
     /// Take what is newer in `remote`.
     fn adopt(&mut self, remote: &SyncDoc);
+    /// This device's SRS review history.
+    fn local_reviews(&self) -> Vec<ReviewEvent> {
+        Vec::new()
+    }
+    /// Take the merged SRS review history after a sync.
+    fn adopt_reviews(&mut self, _merged: Vec<ReviewEvent>) {}
     /// Hashes of the books whose file is stored on this device, which can be uploaded.
     fn local_files(&self) -> Vec<String>;
     /// Whether every local book is named by its hash yet: until then, a book to download may be one this
@@ -143,6 +152,8 @@ pub struct Status {
 enum Reply {
     State(Result<Option<Fetched>, ProviderError>),
     Wrote(SyncDoc, Result<String, ProviderError>),
+    Reviews(Result<Option<Fetched>, ProviderError>),
+    WroteReviews(Vec<ReviewEvent>, Result<String, ProviderError>),
     Listed(Result<Listing, ProviderError>),
     Changes(Result<Listing, ProviderError>),
     Book(String, BookRecord, Result<Option<Fetched>, ProviderError>),
@@ -166,6 +177,10 @@ enum Phase {
     Reading,
     /// Uploading the merged records
     Writing,
+    /// Downloading the SRS review history
+    ReadingReviews,
+    /// Uploading the merged SRS review history
+    WritingReviews,
     /// Listing the folder: before the books' transfers, or after them for the cursor (`last`)
     Listing { last: bool },
     /// Waiting for the app to read a book's file
@@ -185,6 +200,8 @@ pub struct Engine {
     now: f64,
     /// The state file as of the last sync, and its revision
     remote: Option<(SyncDoc, String)>,
+    /// The SRS review history as of the last sync, and its revision (empty if missing remotely)
+    remote_reviews: Option<(Vec<ReviewEvent>, String)>,
     cursor: Option<String>,
     /// Files of the folder as last listed
     files: HashSet<String>,
@@ -194,6 +211,9 @@ pub struct Engine {
     /// When a local change waits to be pushed, and the local records then (to push them without the app)
     dirty_since: Option<f64>,
     pending: Option<SyncDoc>,
+    /// When local SRS reviews wait to be pushed
+    reviews_dirty_since: Option<f64>,
+    pending_reviews: Option<Vec<ReviewEvent>>,
     next_check: f64,
     next_pull: f64,
     retry_at: Option<f64>,
@@ -215,12 +235,15 @@ impl Engine {
             phase: Phase::Idle,
             now: 0.0,
             remote: None,
+            remote_reviews: None,
             cursor: None,
             files: HashSet::new(),
             transfers: VecDeque::new(),
             files_changed: false,
             dirty_since: None,
             pending: None,
+            reviews_dirty_since: None,
+            pending_reviews: None,
             next_check: 0.0,
             next_pull: 0.0,
             retry_at: None,
@@ -251,12 +274,26 @@ impl Engine {
         self.pending = Some(local);
     }
 
+    /// Local SRS review history changed: push it a few seconds from now.
+    pub fn touch_reviews(&mut self, now: f64, reviews: Vec<ReviewEvent>) {
+        self.reviews_dirty_since.get_or_insert(now);
+        self.pending_reviews = Some(reviews);
+    }
+
     /// Push a waiting change right away, with the records given to [`Engine::touch`] (the page is being hidden
     /// or closed, and may not draw another frame).
     pub fn flush_now(&mut self) {
-        if self.phase == Phase::Idle && !self.status.signed_out && self.dirty_since.is_some() {
-            if let Some(local) = self.pending.take() {
-                self.push(local);
+        if self.phase == Phase::Idle && !self.status.signed_out {
+            if self.reviews_dirty_since.is_some() {
+                if let Some(reviews) = self.pending_reviews.take() {
+                    self.push_reviews(reviews);
+                    return;
+                }
+            }
+            if self.dirty_since.is_some() {
+                if let Some(local) = self.pending.take() {
+                    self.push(local);
+                }
             }
         }
     }
@@ -284,6 +321,8 @@ impl Engine {
                 self.start_pull();
             } else if self.dirty_since.is_some_and(|since| now - since >= DEBOUNCE) {
                 self.push(host.local());
+            } else if self.reviews_dirty_since.is_some_and(|since| now - since >= DEBOUNCE) {
+                self.push_reviews(host.local_reviews());
             } else if now >= self.next_pull {
                 self.start_pull();
             } else if now >= self.next_check && self.cursor.is_some() {
@@ -296,6 +335,9 @@ impl Engine {
         }
         let mut next = self.next_pull.min(self.next_check);
         if let Some(since) = self.dirty_since {
+            next = next.min(since + DEBOUNCE);
+        }
+        if let Some(since) = self.reviews_dirty_since {
             next = next.min(since + DEBOUNCE);
         }
         Some((next - now).max(0.0))
@@ -384,6 +426,38 @@ impl Engine {
         self.provider.write(STATE_PATH, bytes, mode, reply);
     }
 
+    fn start_pull_reviews(&mut self) {
+        self.phase = Phase::ReadingReviews;
+        self.conflicts = 0;
+        let reply = self.replier(Reply::Reviews);
+        self.provider.read(REVIEWS_PATH, reply);
+    }
+
+    fn push_reviews(&mut self, local: Vec<ReviewEvent>) {
+        let Some((remote, rev)) = &self.remote_reviews else {
+            self.start_pull_reviews();
+            return;
+        };
+        if rev.is_empty() {
+            self.start_pull_reviews();
+            return;
+        }
+        self.reviews_dirty_since = None;
+        self.pending_reviews = None;
+        let merged = merge_reviews(&local, remote);
+        if &merged == remote {
+            return;
+        }
+        self.write_reviews(merged, WriteMode::Update(rev.clone()));
+    }
+
+    fn write_reviews(&mut self, merged: Vec<ReviewEvent>, mode: WriteMode) {
+        self.phase = Phase::WritingReviews;
+        let bytes = encode_jsonl(&merged);
+        let reply = self.replier(move |result| Reply::WroteReviews(merged, result));
+        self.provider.write(REVIEWS_PATH, bytes, mode, reply);
+    }
+
     fn list(&mut self, last: bool) {
         self.phase = Phase::Listing { last };
         let reply = self.replier(Reply::Listed);
@@ -439,7 +513,7 @@ impl Engine {
                 match (remote, rev) {
                     (Some(remote), Some(rev)) if remote == doc => {
                         self.remote = Some((remote, rev));
-                        self.list(false);
+                        self.start_pull_reviews();
                     }
                     (_, Some(rev)) => self.write_state(doc, WriteMode::Update(rev)),
                     (_, None) => self.write_state(doc, WriteMode::Add),
@@ -447,7 +521,7 @@ impl Engine {
             }
             Reply::Wrote(doc, Ok(rev)) if self.phase == Phase::Writing => {
                 self.remote = Some((doc, rev));
-                self.list(false);
+                self.start_pull_reviews();
             }
             Reply::Wrote(_, Err(ProviderError::Conflict)) if self.phase == Phase::Writing => {
                 self.conflicts += 1;
@@ -456,6 +530,46 @@ impl Engine {
                 } else {
                     let conflicts = self.conflicts;
                     self.start_pull();
+                    self.conflicts = conflicts;
+                }
+            }
+            Reply::Reviews(Ok(found)) if self.phase == Phase::ReadingReviews => {
+                let (remote, rev) = match found {
+                    Some(Fetched { bytes, rev, .. }) => (Some(decode_jsonl(&bytes)), Some(rev)),
+                    None => (None, None),
+                };
+                let local = host.local_reviews();
+                let local_norm = merge_reviews(&local, &[]);
+                let merged = merge_reviews(&local, remote.as_deref().unwrap_or(&[]));
+                if remote.is_some() && merged != local_norm {
+                    host.adopt_reviews(merged.clone());
+                }
+                self.reviews_dirty_since = None;
+                self.pending_reviews = None;
+                match (remote, rev) {
+                    (None, None) if merged.is_empty() => {
+                        self.remote_reviews = Some((Vec::new(), String::new()));
+                        self.list(false);
+                    }
+                    (Some(remote_vec), Some(rev)) if remote_vec == merged => {
+                        self.remote_reviews = Some((remote_vec, rev));
+                        self.list(false);
+                    }
+                    (_, Some(rev)) => self.write_reviews(merged, WriteMode::Update(rev)),
+                    (_, None) => self.write_reviews(merged, WriteMode::Add),
+                }
+            }
+            Reply::WroteReviews(merged, Ok(rev)) if self.phase == Phase::WritingReviews => {
+                self.remote_reviews = Some((merged, rev));
+                self.list(false);
+            }
+            Reply::WroteReviews(_, Err(ProviderError::Conflict)) if self.phase == Phase::WritingReviews => {
+                self.conflicts += 1;
+                if self.conflicts > 5 {
+                    self.fail(ProviderError::Other("the synced reviews keep changing".into()));
+                } else {
+                    let conflicts = self.conflicts;
+                    self.start_pull_reviews();
                     self.conflicts = conflicts;
                 }
             }
@@ -521,6 +635,8 @@ impl Engine {
             },
             Reply::State(Err(e))
             | Reply::Wrote(_, Err(e))
+            | Reply::Reviews(Err(e))
+            | Reply::WroteReviews(_, Err(e))
             | Reply::Listed(Err(e))
             | Reply::Changes(Err(e))
             | Reply::Book(_, _, Err(e)) => self.fail(e),

@@ -7,8 +7,10 @@ use jpfe::tokenizer::JapaneseTokenizer;
 use web_time::{Duration, Instant};
 
 use crate::book::{Book, BookStats, CacheKey, PendingBook, RestoringBook, SavedBook, Settings};
+use crate::flashcards::{FlashcardAction, Flashcards};
 use crate::platform::{self, Inbox, Incoming, WEB_DICTIONARY_FILES};
 use crate::reader::{self, BookReaderState, Lookup, Reader};
+use crate::srs::{self, ReviewEvent, SrsSettings};
 use crate::state::{stamp, SavedState, ViewState, DEFAULT_LOG_SCALES};
 use crate::storage::{self, Key};
 use crate::sync::{self, account::Account, BookRecord, SettingsRecord, SyncDoc};
@@ -149,6 +151,7 @@ fn per_100(count: usize, total: usize) -> f64 {
 enum View {
     Statistics,
     Reader,
+    Flashcards,
 }
 
 pub struct ViewerApp {
@@ -167,6 +170,8 @@ pub struct ViewerApp {
     /// Settings the word lists are built with, and the ones being edited in the settings window
     settings: Settings,
     edited_settings: Settings,
+    srs_settings: SrsSettings,
+    edited_srs_settings: SrsSettings,
     show_settings: bool,
     /// Show load times and storage errors in the sidebar
     debug: bool,
@@ -176,6 +181,12 @@ pub struct ViewerApp {
     view: View,
     /// The chapter being read, kept when going back to the statistics
     reader: Option<Reader>,
+    flashcards: Option<Flashcards>,
+    reviews: Vec<ReviewEvent>,
+    reviews_version: u64,
+    reviews_loaded: bool,
+    saved_reviews: Option<Vec<ReviewEvent>>,
+    alpha_checked: bool,
     reader_font_size: f32,
     reader_vertical: bool,
     reader_paginate: bool,
@@ -208,8 +219,9 @@ pub struct ViewerApp {
     first_sync: bool,
     view_touched: bool,
     ctx: egui::Context,
-    /// The book the reader showed when the app was last closed, reopened once it is ready
+    /// The book the reader (or flashcards) showed when the app was last closed, reopened once it is ready
     wanted_reader: Option<u64>,
+    wanted_flashcards: Option<u64>,
     /// The book selected last (being read, or else shown in the statistics), restored before the others
     first_book: Option<u64>,
     /// Definitions and kanji for the reader (web: once the dictionary is loaded)
@@ -282,6 +294,7 @@ impl ViewerApp {
         platform::watch_app_update(&inbox, ctx);
         let account = Account::new(&inbox, ctx);
         storage::read(&inbox, ctx, Key::State);
+        storage::read(&inbox, ctx, Key::Reviews);
         storage::list_books(&inbox, ctx);
         let dictionary = match platform::embedded_tokenizer() {
             Some(Ok(tokenizer)) => DictionaryState::Ready { tokenizer: Box::new(tokenizer), version: "embedded".into() },
@@ -303,11 +316,19 @@ impl ViewerApp {
             log_scales: DEFAULT_LOG_SCALES,
             settings: Settings::default(),
             edited_settings: Settings::default(),
+            srs_settings: SrsSettings::default(),
+            edited_srs_settings: SrsSettings::default(),
             show_settings: false,
             debug: false,
             remaining: None,
             view: View::Statistics,
             reader: None,
+            flashcards: None,
+            reviews: Vec::new(),
+            reviews_version: 0,
+            reviews_loaded: false,
+            saved_reviews: None,
+            alpha_checked: false,
             reader_font_size: reader::DEFAULT_FONT_SIZE,
             reader_vertical: reader::DEFAULT_VERTICAL,
             reader_paginate: reader::DEFAULT_PAGINATE,
@@ -328,6 +349,7 @@ impl ViewerApp {
             view_touched: false,
             ctx: ctx.clone(),
             wanted_reader: None,
+            wanted_flashcards: None,
             first_book: None,
             lookup: platform::embedded_lookup(),
             state_loaded: false,
@@ -521,6 +543,8 @@ impl ViewerApp {
                 let state = SavedState::load(bytes.as_deref());
                 self.settings = state.settings;
                 self.edited_settings = state.settings;
+                self.srs_settings = state.srs.clamped();
+                self.edited_srs_settings = self.srs_settings;
                 self.log_scales = std::array::from_fn(|i| state.log_scales.get(i).copied().unwrap_or(DEFAULT_LOG_SCALES[i]));
                 self.debug = state.debug;
                 self.reader_font_size = state.reader_font_size.clamp(*reader::FONT_SIZES.start(), *reader::FONT_SIZES.end());
@@ -531,7 +555,8 @@ impl ViewerApp {
                 self.settings_modified = state.settings_modified;
                 self.stamped_settings = Some(SettingsRecord::of(&state));
                 self.removed = state.removed.clone();
-                self.wanted_reader = state.view.reading;
+                self.wanted_reader = if state.view.flashcards { None } else { state.view.reading };
+                self.wanted_flashcards = if state.view.flashcards { state.view.reading } else { None };
                 self.view_state = state.view.clone();
                 self.wanted_shown = state.shown;
                 self.first_book = state.view.reading.or(state.shown);
@@ -544,6 +569,13 @@ impl ViewerApp {
                 self.saved = Some(state);
                 self.state_loaded = true;
                 self.books_known();
+            }
+            Key::Reviews => {
+                let loaded = bytes.as_deref().map(srs::decode_jsonl).unwrap_or_default();
+                self.reviews = loaded.clone();
+                self.reviews_version += 1;
+                self.saved_reviews = Some(loaded);
+                self.reviews_loaded = true;
             }
             Key::DictionaryVersion => {
                 if let DictionaryState::Checking { stored_missing } = &mut self.dictionary {
@@ -919,6 +951,7 @@ impl ViewerApp {
             reader_vertical: self.reader_vertical,
             reader_paginate: self.reader_paginate,
             reader_highlight: self.reader_highlight,
+            srs: self.srs_settings,
             settings_modified: self.settings_modified,
             reader_books: self.reader_books.clone(),
             view: self.view_state.clone(),
@@ -930,7 +963,7 @@ impl ViewerApp {
     }
 
     fn save_state(&mut self, ctx: &egui::Context) {
-        if !self.state_loaded {
+        if !self.state_loaded || !self.reviews_loaded {
             return;
         }
         self.stamp_settings(ctx);
@@ -941,6 +974,20 @@ impl ViewerApp {
             }
             self.saved = Some(state);
             self.touch_sync(ctx);
+        }
+    }
+
+    fn save_reviews(&mut self, ctx: &egui::Context) {
+        if !self.state_loaded || !self.reviews_loaded {
+            return;
+        }
+        if self.saved_reviews.as_ref() != Some(&self.reviews) {
+            let bytes = srs::encode_jsonl(&self.reviews);
+            storage::write(&self.inbox, ctx, Key::Reviews, &bytes);
+            self.saved_reviews = Some(self.reviews.clone());
+            if let Some(engine) = self.account.engine() {
+                engine.borrow_mut().touch_reviews(ctx.input(|i| i.time), self.reviews.clone());
+            }
         }
     }
 
@@ -955,6 +1002,7 @@ impl ViewerApp {
             reader_vertical: self.reader_vertical,
             reader_paginate: self.reader_paginate,
             reader_highlight: self.reader_highlight,
+            srs: self.edited_srs_settings,
         }
     }
 
@@ -977,6 +1025,7 @@ impl ViewerApp {
     fn local_records(&self) -> SyncDoc {
         let mut state = self.current_state();
         state.settings = self.edited_settings;
+        state.srs = self.edited_srs_settings;
         sync::local_doc(&state)
     }
 
@@ -1057,12 +1106,18 @@ impl ViewerApp {
     fn adopt_records(&mut self, remote: &SyncDoc) {
         let mut state = self.current_state();
         state.settings = self.edited_settings;
+        state.srs = self.edited_srs_settings;
         let open = self.reader.as_ref().filter(|_| self.view == View::Reader).map(|r| r.book);
-        let take_view = std::mem::replace(&mut self.first_sync, false) && !self.view_touched && open.is_none();
+        let take_view = std::mem::replace(&mut self.first_sync, false)
+            && !self.view_touched
+            && open.is_none()
+            && self.view != View::Flashcards;
         let adopted = sync::adopt(&mut state, remote, open, take_view);
         if adopted.settings {
             // The word lists are rebuilt next frame, as after editing the settings
             self.edited_settings = state.settings;
+            self.edited_srs_settings = state.srs.clamped();
+            self.srs_settings = self.edited_srs_settings;
             self.log_scales = std::array::from_fn(|i| state.log_scales.get(i).copied().unwrap_or(DEFAULT_LOG_SCALES[i]));
             self.reader_font_size = state.reader_font_size.clamp(*reader::FONT_SIZES.start(), *reader::FONT_SIZES.end());
             self.reader_vertical = state.reader_vertical;
@@ -1088,8 +1143,9 @@ impl ViewerApp {
         self.place_offer = adopted.offered;
         if adopted.view {
             self.view_state = state.view.clone();
-            self.wanted_reader = state.view.reading;
-            if state.view.reading.is_none() {
+            self.wanted_reader = if state.view.flashcards { None } else { state.view.reading };
+            self.wanted_flashcards = if state.view.flashcards { state.view.reading } else { None };
+            if state.view.reading.is_none() && !state.view.flashcards {
                 self.view = View::Statistics;
             }
         }
@@ -1169,7 +1225,15 @@ impl ViewerApp {
 
     /// Rebuild the word lists once the edited settings differ, but not while a slider is dragged.
     fn apply_settings(&mut self, ctx: &egui::Context) {
-        if self.edited_settings == self.settings || ctx.input(|i| i.pointer.any_down()) {
+        if ctx.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        let clamped_srs = self.edited_srs_settings.clamped();
+        if clamped_srs != self.srs_settings {
+            self.srs_settings = clamped_srs;
+            self.edited_srs_settings = clamped_srs;
+        }
+        if self.edited_settings == self.settings {
             return;
         }
         let retokenize = self.edited_settings.include_particles != self.settings.include_particles;
@@ -1219,6 +1283,7 @@ impl ViewerApp {
                 ui.horizontal(|ui| {
                     if ui.button("Restore defaults").clicked() {
                         self.edited_settings = Settings::default();
+                        self.edited_srs_settings = SrsSettings::default();
                         self.reader_font_size = reader::DEFAULT_FONT_SIZE;
                         self.reader_vertical = reader::DEFAULT_VERTICAL;
                         self.reader_paginate = reader::DEFAULT_PAGINATE;
@@ -1278,6 +1343,32 @@ impl ViewerApp {
         note(ui, "Changing this analyzes the books again.");
 
         ui.separator();
+        ui.label("SRS Flashcards");
+        let mut retention_pct = self.edited_srs_settings.target_retention * 100.0;
+        if ui
+            .add(egui::Slider::new(&mut retention_pct, 70.0..=95.0).suffix(" %").fixed_decimals(0))
+            .changed()
+        {
+            self.edited_srs_settings.target_retention = (retention_pct / 100.0).clamp(0.70, 0.95);
+        }
+        note(ui, "Target recall probability (80–85% keeps reviews light while reading reinforces words).");
+
+        ui.label("Daily review budget");
+        ui.add(egui::Slider::new(&mut self.edited_srs_settings.daily_budget, 50..=500));
+        note(ui, "Target total reviews per day used by the damped new-word pacing controller.");
+
+        ui.label("Max new words per day");
+        ui.add(egui::Slider::new(&mut self.edited_srs_settings.max_new_per_day, 5..=100));
+        let now_ms = crate::state::now_millis();
+        let today = srs::study_day(now_ms);
+        let preview_states = srs::replay(&self.reviews, &self.edited_srs_settings);
+        let quota = srs::daily_new_quota(&preview_states, today, &self.edited_srs_settings);
+        note(
+            ui,
+            &format!("Live damping α: {:.2} · Today's new-word limit: {}", self.edited_srs_settings.alpha, quota),
+        );
+
+        ui.separator();
         self.account.ui(ui, palette, &self.inbox);
 
         ui.separator();
@@ -1299,12 +1390,14 @@ impl ViewerApp {
 
         ui.separator();
         reader_help(ui, self.reader_vertical, self.reader_paginate, palette);
+        ui.separator();
+        flashcards_help(ui, palette);
     }
 
     /// The small button at the top left that switches between the statistics and the reader.
     fn view_toggle(&mut self, ui: &mut Ui) {
         let (icon, hint) = match self.view {
-            View::Statistics => ("📖", "Read the selected book, where you left it"),
+            View::Statistics | View::Flashcards => ("📖", "Read the selected book, where you left it"),
             View::Reader => ("📊", "Back to the statistics"),
         };
         let button = egui::Button::new(RichText::new(icon).size(15.0)).min_size(egui::vec2(28.0, 24.0));
@@ -1316,24 +1409,29 @@ impl ViewerApp {
     /// Switch between the statistics and the reader on the selected book.
     fn toggle_view(&mut self) {
         if self.view == View::Reader {
-            match self.place_offer.take() {
-                // A newer place from another device, not taken while the book was read: it opens there next time
-                Some((id, place)) if self.reader.as_ref().is_some_and(|r| r.book == id) => {
-                    self.reader_books.insert(id, place);
-                    self.reader = None;
-                }
-                offer => {
-                    self.place_offer = offer;
-                    self.remember_place();
-                }
-            }
+            self.leave_reader();
             self.view = View::Statistics;
             // What waited while the book was read (a removal)
             self.adopt_again();
             return;
         }
         self.wanted_reader = None;
+        self.wanted_flashcards = None;
         self.open_reader(self.shown);
+    }
+
+    fn leave_reader(&mut self) {
+        match self.place_offer.take() {
+            // A newer place from another device, not taken while the book was read: it opens there next time
+            Some((id, place)) if self.reader.as_ref().is_some_and(|r| r.book == id) => {
+                self.reader_books.insert(id, place);
+                self.reader = None;
+            }
+            offer => {
+                self.place_offer = offer;
+                self.remember_place();
+            }
+        }
     }
 
     /// Show the reader on the book at `pos`, where it was left (in memory, or saved), or else at its first
@@ -1354,9 +1452,35 @@ impl ViewerApp {
         self.view = View::Reader;
     }
 
-    /// Reopen the reader on the book it showed when the app was closed, once that book is ready; then keep
-    /// the saved view up to date.
+    /// Show the SRS flashcards view feeding new words from the book at `pos`.
+    fn open_flashcards(&mut self, pos: usize) {
+        if self.view == View::Reader {
+            self.leave_reader();
+        }
+        let Some(book) = self.books.get(pos) else { return };
+        self.shown = pos;
+        self.wanted_shown = None;
+        self.wanted_reader = None;
+        self.wanted_flashcards = None;
+        match &mut self.flashcards {
+            Some(fc) => fc.set_book(book.id),
+            None => self.flashcards = Some(Flashcards::new(book.id)),
+        }
+        self.view = View::Flashcards;
+    }
+
+    /// Reopen the reader (or flashcards) on the book it showed when the app was closed, once that book is ready;
+    /// then keep the saved view up to date.
     fn restore_view(&mut self) {
+        if let Some(id) = self.wanted_flashcards {
+            if let Some(pos) = self.books.iter().position(|b| b.id == id) {
+                self.wanted_flashcards = None;
+                self.open_flashcards(pos);
+            } else if self.saved_book_name(id).is_none() || matches!(self.dictionary, DictionaryState::Failed(_)) {
+                self.wanted_flashcards = None;
+            }
+            return;
+        }
         if let Some(id) = self.wanted_reader {
             if let Some(pos) = self.books.iter().position(|b| b.id == id) {
                 self.wanted_reader = None;
@@ -1367,9 +1491,13 @@ impl ViewerApp {
             }
             return;
         }
-        let reading = self.reader.as_ref().filter(|_| self.view == View::Reader).map(|r| r.book);
-        if reading != self.view_state.reading {
-            self.view_state = ViewState { reading, modified: stamp(self.view_state.modified) };
+        let (reading, flashcards) = match self.view {
+            View::Reader => (self.reader.as_ref().map(|r| r.book), false),
+            View::Flashcards => (self.flashcards.as_ref().map(|f| f.book), true),
+            View::Statistics => (None, false),
+        };
+        if (reading, flashcards) != (self.view_state.reading, self.view_state.flashcards) {
+            self.view_state = ViewState { reading, flashcards, modified: stamp(self.view_state.modified) };
             self.view_touched = true;
         }
     }
@@ -1401,6 +1529,134 @@ impl ViewerApp {
     fn saved_book_name(&self, id: u64) -> Option<&str> {
         let saved = self.restoring.iter().chain(&self.to_restore).find(|b| b.id == id);
         saved.or_else(|| self.pending.iter().map(|b| &b.saved).find(|b| b.id == id)).map(|b| b.name.as_str())
+    }
+
+    /// The flashcards view, while the book it showed when the app was closed is not ready yet.
+    fn opening_flashcards_view(&mut self, ui: &mut Ui, palette: Palette) {
+        let name = self.wanted_flashcards.and_then(|id| self.saved_book_name(id)).unwrap_or_default().to_string();
+        ui.horizontal(|ui| {
+            let button = egui::Button::new(RichText::new("📊").size(15.0)).min_size(egui::vec2(28.0, 24.0));
+            if ui.add(button).on_hover_text("Back to the statistics").clicked() {
+                self.wanted_flashcards = None;
+                self.view = View::Statistics;
+            }
+            ui.add(egui::Label::new(RichText::new(name).strong()).truncate());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(egui::Button::new("⚙").min_size(egui::vec2(0.0, BAR_HEIGHT)).selected(self.show_settings)).clicked() {
+                    self.show_settings = !self.show_settings;
+                }
+            });
+        });
+        ui.add_space(8.0);
+        ui.label(RichText::new("Opening the book…").color(palette.secondary_text));
+    }
+
+    /// The SRS flashcards view, full screen, under a top bar to switch views and books.
+    fn flashcards_view(&mut self, ui: &mut Ui, palette: Palette) {
+        if self.books.is_empty() {
+            self.view = View::Statistics;
+            return;
+        }
+        let Some(fc) = self.flashcards.as_mut() else {
+            self.view = View::Statistics;
+            return;
+        };
+        if !self.books.iter().any(|b| b.id == fc.book) {
+            fc.set_book(self.books[0].id);
+        }
+        let mut active_id = fc.book;
+        let mut go_stats = false;
+        let mut go_reader = false;
+
+        ui.horizontal(|ui| {
+            let stats_btn = egui::Button::new(RichText::new("📊").size(15.0)).min_size(egui::vec2(28.0, BAR_HEIGHT));
+            if ui.add(stats_btn).on_hover_text("Back to the statistics").clicked() {
+                go_stats = true;
+            }
+            let reader_btn = egui::Button::new(RichText::new("📖").size(15.0)).min_size(egui::vec2(28.0, BAR_HEIGHT));
+            if ui.add(reader_btn).on_hover_text("Read the selected book").clicked() {
+                go_reader = true;
+            }
+            let selected_name = self.books.iter().find(|b| b.id == active_id).map_or("", |b| b.name.as_str());
+            let list_width = (ui.available_width() - 44.0).clamp(80.0, 280.0);
+            egui::ComboBox::from_id_salt("flashcards-book")
+                .width(list_width)
+                .truncate()
+                .selected_text(selected_name)
+                .show_ui(ui, |ui| {
+                    list_rows(ui, |ui| {
+                        for b in &self.books {
+                            ui.selectable_value(&mut active_id, b.id, &b.name);
+                        }
+                    });
+                });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(egui::Button::new("⚙").min_size(egui::vec2(0.0, BAR_HEIGHT)).selected(self.show_settings))
+                    .on_hover_text("Settings")
+                    .clicked()
+                {
+                    self.show_settings = !self.show_settings;
+                }
+            });
+        });
+
+        if active_id != fc.book {
+            fc.set_book(active_id);
+            if let Some(pos) = self.books.iter().position(|b| b.id == active_id) {
+                self.shown = pos;
+                self.wanted_shown = None;
+            }
+        }
+        show_update_banner(ui, palette, self.update_available, &mut self.update_dismissed);
+        ui.add_space(4.0);
+
+        let now_ms = crate::state::now_millis();
+        fc.sync_events(&self.reviews, self.reviews_version, &self.srs_settings);
+        let tokenizer = match &mut self.dictionary {
+            DictionaryState::Ready { tokenizer, .. } => Some(&mut **tokenizer),
+            _ => None,
+        };
+        if let Some(action) = fc.ui(
+            ui,
+            &self.books,
+            self.generation,
+            tokenizer,
+            self.lookup.as_ref(),
+            &self.srs_settings,
+            now_ms,
+            self.reader_font_size,
+            palette,
+            self.show_settings,
+        ) {
+            match action {
+                FlashcardAction::GradeNew { word, grade, book_hash, chapter } => {
+                    let max_t = self.reviews.iter().map(|e| e.t).max().unwrap_or(0);
+                    let t = now_ms.max(max_t.saturating_add(1));
+                    let event = ReviewEvent { t, w: word, g: grade, m: None, b: book_hash, c: chapter };
+                    self.reviews.push(event.clone());
+                    self.reviews_version += 1;
+                    fc.on_graded_new(&event);
+                }
+                FlashcardAction::Overwrite { t, word, grade, history_index } => {
+                    if srs::overwrite_review(&mut self.reviews, t, &word, grade, now_ms) {
+                        self.reviews_version += 1;
+                        fc.on_overwritten(history_index, grade);
+                    }
+                }
+            }
+        }
+
+        if go_stats {
+            self.view = View::Statistics;
+            self.adopt_again();
+        } else if go_reader {
+            if let Some(pos) = self.books.iter().position(|b| b.id == active_id) {
+                self.shown = pos;
+                self.wanted_shown = None;
+                self.open_reader(pos);
+            }
+        }
     }
 
     /// The reader, while the book it showed when the app was closed is not ready yet: its bar, and a note in
@@ -1604,6 +1860,10 @@ impl ViewerApp {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             self.view_toggle(ui);
+            let fc_btn = egui::Button::new(RichText::new("🃏").size(15.0)).min_size(egui::vec2(28.0, 24.0));
+            if ui.add_enabled(!self.books.is_empty(), fc_btn).on_hover_text("Study SRS flashcards for the selected book").clicked() {
+                self.open_flashcards(self.shown);
+            }
             ui.label(RichText::new("Books").heading());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let button = ui.add(egui::Button::new("⚙ Settings").selected(self.show_settings));
@@ -1828,6 +2088,21 @@ impl ViewerApp {
         if self.wanted_reader == Some(id) {
             self.wanted_reader = None;
         }
+        if self.wanted_flashcards == Some(id) {
+            self.wanted_flashcards = None;
+        }
+        if self.flashcards.as_ref().is_some_and(|f| f.book == id) {
+            if let Some(next) = self.books.first() {
+                if let Some(fc) = &mut self.flashcards {
+                    fc.set_book(next.id);
+                }
+            } else {
+                self.flashcards = None;
+                if self.view == View::Flashcards {
+                    self.view = View::Statistics;
+                }
+            }
+        }
         if self.place_offer.as_ref().is_some_and(|(book, _)| *book == id) {
             self.place_offer = None;
         }
@@ -2004,6 +2279,23 @@ fn reader_help(ui: &mut Ui, vertical: bool, paginate: bool, palette: Palette) {
     let (next_button, previous_button) = if vertical { ("‹", "›") } else { ("›", "‹") };
     items.push(format!("Beside the chapter list, {next_button} opens the next chapter and {previous_button} the previous one."));
     items.push(format!("{HIGHLIGHT_ICON} in the bar turns word highlighting on and off."));
+    for item in items {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(RichText::new("•").small().color(palette.secondary_text));
+            ui.add(egui::Label::new(RichText::new(item).small().color(palette.secondary_text)).wrap());
+        });
+    }
+}
+
+fn flashcards_help(ui: &mut Ui, palette: Palette) {
+    ui.label(RichText::new("How to use flashcards").strong());
+    let items = [
+        "Tap the card or press Space/Enter to reveal the first sentence and dictionary.",
+        "Click any kanji in the dictionary to look it up; press Escape to close it.",
+        "Swipe left (or press ←) for Wrong; swipe right (or press →) for Correct.",
+        "Use ‹ › and Current above the card to revisit reviewed words and swipe again to overwrite.",
+    ];
     for item in items {
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -2263,7 +2555,16 @@ impl eframe::App for ViewerApp {
         let ctx = ui.ctx().clone();
         timeline::step("storage replies", || self.handle_incoming(&ctx));
         timeline::step("settings", || self.apply_settings(&ctx));
-        if self.state_loaded {
+        if self.state_loaded && self.reviews_loaded {
+            if !self.alpha_checked {
+                self.alpha_checked = true;
+                let today = srs::study_day(crate::state::now_millis());
+                let mut adapted = self.edited_srs_settings;
+                if srs::adapt_alpha_if_due(&self.reviews, today, &mut adapted) {
+                    self.edited_srs_settings = adapted;
+                    self.srs_settings = adapted;
+                }
+            }
             self.restore_view();
         }
         if let Some(wait) = ctx.input(|i| self.inspecting.update(i, &self.plot_rects)) {
@@ -2280,16 +2581,22 @@ impl eframe::App for ViewerApp {
 
         let content = egui::Frame::new().fill(palette.content).inner_margin(egui::Margin::same(18));
         let reader_frame = egui::Frame::new().fill(palette.content).inner_margin(egui::Margin::symmetric(16, 8));
-        if !self.state_loaded {
+        if !self.state_loaded || !self.reviews_loaded {
             // Nothing until the saved state is read (on the web, from storage, a few frames later): it says
-            // whether to show the reader or the statistics
+            // whether to show the reader, flashcards or the statistics
             egui::CentralPanel::default().frame(egui::Frame::new().fill(palette.content)).show(ui, |_| {});
         } else if self.view == View::Reader && self.reader.is_some() {
             self.plot_rects.clear();
             egui::CentralPanel::default().frame(reader_frame).show(ui, |ui| self.reader_view(ui, palette));
+        } else if self.view == View::Flashcards && self.flashcards.is_some() {
+            self.plot_rects.clear();
+            egui::CentralPanel::default().frame(reader_frame).show(ui, |ui| self.flashcards_view(ui, palette));
         } else if self.wanted_reader.is_some() {
             self.plot_rects.clear();
             egui::CentralPanel::default().frame(reader_frame).show(ui, |ui| self.opening_reader_view(ui, palette));
+        } else if self.wanted_flashcards.is_some() {
+            self.plot_rects.clear();
+            egui::CentralPanel::default().frame(reader_frame).show(ui, |ui| self.opening_flashcards_view(ui, palette));
         } else if ui.available_width() < STACK_BELOW_WIDTH {
             // Phones and narrow windows: the books, then the charts, in one scrolling column
             egui::CentralPanel::default().frame(content).show(ui, |ui| {
@@ -2325,7 +2632,9 @@ impl eframe::App for ViewerApp {
         self.do_work(&ctx);
         timeline::step("sync", || self.sync_step(&ctx));
         timeline::step("saving the state", || self.save_state(&ctx));
+        timeline::step("saving the reviews", || self.save_reviews(&ctx));
         let loading = !self.state_loaded
+            || !self.reviews_loaded
             || !self.to_restore.is_empty()
             || !self.restoring.is_empty()
             || !self.pending.is_empty()
@@ -2348,6 +2657,21 @@ impl sync::engine::Host for ViewerApp {
 
     fn adopt(&mut self, remote: &SyncDoc) {
         self.adopt_records(remote);
+    }
+
+    fn local_reviews(&self) -> Vec<ReviewEvent> {
+        self.reviews.clone()
+    }
+
+    fn adopt_reviews(&mut self, merged: Vec<ReviewEvent>) {
+        let merged = srs::merge_reviews(&self.reviews, &merged);
+        if self.reviews != merged {
+            self.reviews = merged;
+            self.reviews_version += 1;
+            let bytes = srs::encode_jsonl(&self.reviews);
+            storage::write(&self.inbox, &self.ctx, Key::Reviews, &bytes);
+            self.saved_reviews = Some(self.reviews.clone());
+        }
     }
 
     fn local_files(&self) -> Vec<String> {

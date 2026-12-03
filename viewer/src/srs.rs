@@ -1,0 +1,587 @@
+//! FSRS-6 spaced repetition scheduler, event-sourced review log, conflict-free sync merge,
+//! and damped adaptive daily new-card controller.
+
+use std::collections::{BTreeMap, HashMap};
+
+use serde::{Deserialize, Serialize};
+
+/// Official FSRS-6 default parameters (21 weights).
+pub const DEFAULT_WEIGHTS: [f64; 21] = [
+    0.212, 1.2931, 2.3065, 8.2956, 6.4133, 0.8334, 3.0194, 0.001, 1.8722, 0.1666, 0.796,
+    1.4835, 0.0614, 0.2629, 1.6483, 0.6014, 1.8729, 0.5425, 0.0912, 0.0658, 0.1542,
+];
+
+/// Binary grading grades matching FSRS (1 = Again/Wrong, 3 = Good/Correct).
+pub const GRADE_AGAIN: u8 = 1;
+pub const GRADE_GOOD: u8 = 3;
+
+pub const MS_PER_DAY: u64 = 86_400_000;
+/// Study day rolls over at 03:00 UTC (04:00 CET / 05:00 CEST), so late-night study stays on the same day.
+pub const DAY_ROLLOVER_MS: u64 = 3 * 3_600_000;
+/// Short delay (ms) before a failed card is eligible to reappear within the same session.
+pub const RELEARN_DELAY_MS: u64 = 60_000;
+
+/// Study day index for a UTC timestamp in milliseconds.
+pub fn study_day(ms: u64) -> u64 {
+    ms.saturating_sub(DAY_ROLLOVER_MS) / MS_PER_DAY
+}
+
+/// Synced SRS settings (retention target, daily review budget, hard new cap, and adapted damping).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SrsSettings {
+    /// Target recall probability when scheduling reviews (default 0.85 for reading reinforcement).
+    pub target_retention: f64,
+    /// Target daily total review budget (default 250).
+    pub daily_budget: usize,
+    /// Hard upper bound on new cards introduced in a single day (default 40).
+    pub max_new_per_day: usize,
+    /// Damping factor (approximate near-term reviews generated per new card, adapted weekly).
+    pub alpha: f64,
+    /// Last study day when live `alpha` adaptation ran (0 before the first adaptation).
+    pub alpha_day: u64,
+}
+
+impl Default for SrsSettings {
+    fn default() -> Self {
+        Self {
+            target_retention: 0.85,
+            daily_budget: 250,
+            max_new_per_day: 40,
+            alpha: 6.5,
+            alpha_day: 0,
+        }
+    }
+}
+
+impl SrsSettings {
+    pub fn clamped(self) -> Self {
+        Self {
+            target_retention: self.target_retention.clamp(0.70, 0.95),
+            daily_budget: self.daily_budget.clamp(50, 500),
+            max_new_per_day: self.max_new_per_day.clamp(5, 100),
+            alpha: self.alpha.clamp(3.0, 12.0),
+            alpha_day: self.alpha_day,
+        }
+    }
+}
+
+/// One review event in the append-only / overwritable time series (`reviews.jsonl`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewEvent {
+    /// Original review timestamp in milliseconds since 1970-01-01 UTC.
+    /// Together with `w`, uniquely identifies the event.
+    pub t: u64,
+    /// Canonical word key (`ParsedWord::key()`).
+    pub w: String,
+    /// Grade (`1` = Again/Wrong, `3` = Good/Correct).
+    pub g: u8,
+    /// Modification timestamp (ms) when overwritten via history navigation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub m: Option<u64>,
+    /// Source book SHA-256 hash when first reviewed (for context lookup).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b: Option<String>,
+    /// Source chapter position (0-based) when first reviewed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c: Option<usize>,
+}
+
+impl ReviewEvent {
+    pub fn effective_modified(&self) -> u64 {
+        self.m.unwrap_or(self.t)
+    }
+
+    /// Deterministic tie-breaker when two versions of `(t, w)` share the same `effective_modified`.
+    fn wins_tie_over(&self, other: &Self) -> bool {
+        (self.g, &self.b, self.c) > (other.g, &other.b, other.c)
+    }
+}
+
+/// Encode events as newline-delimited JSON, sorted by `(t, w)`.
+pub fn encode_jsonl(events: &[ReviewEvent]) -> Vec<u8> {
+    let normalized = merge_reviews(events, &[]);
+    let mut out = String::new();
+    for event in &normalized {
+        if let Ok(line) = serde_json::to_string(event) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    out.into_bytes()
+}
+
+/// Decode newline-delimited JSON, skipping blank or malformed lines and normalizing via `merge_reviews`.
+pub fn decode_jsonl(bytes: &[u8]) -> Vec<ReviewEvent> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut parsed = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(event) = serde_json::from_str::<ReviewEvent>(trimmed) {
+            parsed.push(event);
+        }
+    }
+    merge_reviews(&parsed, &[])
+}
+
+/// Conflict-free merge of two review logs: deduplicates by `(t, w)`, keeping the event with the
+/// newest `effective_modified()` (with a deterministic tie-breaker), and sorts by `(t, w)`.
+pub fn merge_reviews(a: &[ReviewEvent], b: &[ReviewEvent]) -> Vec<ReviewEvent> {
+    let mut map: BTreeMap<(u64, String), ReviewEvent> = BTreeMap::new();
+    for event in a.iter().chain(b.iter()) {
+        let key = (event.t, event.w.clone());
+        match map.get_mut(&key) {
+            Some(existing) => {
+                let cmp = event.effective_modified().cmp(&existing.effective_modified());
+                if cmp.is_gt() || (cmp.is_eq() && event.wins_tie_over(existing)) {
+                    *existing = event.clone();
+                }
+            }
+            None => {
+                map.insert(key, event.clone());
+            }
+        }
+    }
+    map.into_values().collect()
+}
+
+/// Overwrite the grade of an existing review event identified by `(t, word)`, stamping `m` so the
+/// update wins across synced devices. Returns `true` if the event was found and modified.
+pub fn overwrite_review(log: &mut [ReviewEvent], t: u64, word: &str, new_grade: u8, now_ms: u64) -> bool {
+    let Some(event) = log.iter_mut().find(|e| e.t == t && e.w == word) else {
+        return false;
+    };
+    let prev = event.effective_modified();
+    event.g = new_grade;
+    event.m = Some(crate::state::stamp_at(now_ms, prev));
+    true
+}
+
+/// Reconstructed FSRS-6 state of one vocabulary item.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CardState {
+    pub s: f64,
+    pub d: f64,
+    pub reps: u32,
+    pub first_day: u64,
+    pub last_review_ms: u64,
+    pub last_day: u64,
+    pub interval_days: f64,
+    pub due_day: u64,
+    pub relearning: bool,
+    pub relearn_due_ms: u64,
+    pub source_book: Option<String>,
+    pub source_chapter: Option<usize>,
+}
+
+fn decay_factor(w20: f64) -> f64 {
+    0.9_f64.powf(-1.0 / w20) - 1.0
+}
+
+fn retrievability(elapsed_days: f64, stability: f64, w20: f64) -> f64 {
+    let factor = decay_factor(w20);
+    (1.0 + factor * (elapsed_days / stability.max(0.01))).powf(-w20)
+}
+
+fn next_interval(r_target: f64, stability: f64, w20: f64) -> f64 {
+    let factor = decay_factor(w20);
+    (stability / factor) * (r_target.powf(-1.0 / w20) - 1.0)
+}
+
+fn init_stability(grade: u8, w: &[f64; 21]) -> f64 {
+    let idx = (grade as usize).saturating_sub(1).min(3);
+    w[idx].max(0.01)
+}
+
+fn init_difficulty(grade: u8, w: &[f64; 21]) -> f64 {
+    (w[4] - (w[5] * (f64::from(grade) - 1.0)).exp() + 1.0).clamp(1.0, 10.0)
+}
+
+fn next_difficulty(d: f64, grade: u8, w: &[f64; 21]) -> f64 {
+    let delta_d = -w[6] * (f64::from(grade) - 3.0);
+    let d_prime = d + delta_d * ((10.0 - d) / 9.0);
+    (w[7] * init_difficulty(4, w) + (1.0 - w[7]) * d_prime).clamp(1.0, 10.0)
+}
+
+fn same_day_stability(s: f64, grade: u8, w: &[f64; 21]) -> f64 {
+    let s_new = s * (w[17] * (f64::from(grade) - 3.0 + w[18])).exp() * s.powf(-w[19]);
+    if grade >= 3 {
+        s_new.max(s).max(0.01)
+    } else {
+        s_new.max(0.01)
+    }
+}
+
+fn lapse_stability(d: f64, s: f64, r: f64, w: &[f64; 21]) -> f64 {
+    let s_lapse = w[11] * d.powf(-w[12]) * ((s + 1.0).powf(w[13]) - 1.0) * (w[14] * (1.0 - r)).exp();
+    s_lapse.min(s * (w[17] * w[18]).exp()).max(0.01)
+}
+
+fn recall_stability(d: f64, s: f64, r: f64, grade: u8, w: &[f64; 21]) -> f64 {
+    let h = if grade == 2 { w[15] } else { 1.0 };
+    let b = if grade == 4 { w[16] } else { 1.0 };
+    let mult = 1.0 + w[8].exp() * (11.0 - d) * s.powf(-w[9]) * ((w[10] * (1.0 - r)).exp() - 1.0) * h * b;
+    (s * mult).max(0.01)
+}
+
+/// Deterministic ±5% fuzz seeded from `(word, timestamp_ms)` via FNV-1a so replays always agree.
+fn fuzz_interval(days: f64, word: &str, t_ms: u64) -> f64 {
+    if days < 3.0 {
+        return days;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in word.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    for byte in t_ms.to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    // Map to [-1.0, 1.0]
+    let unit = ((hash >> 11) as f64) / ((1u64 << 53) as f64);
+    let factor = 0.95 + 0.10 * unit;
+    (days * factor).round().max(2.0)
+}
+
+fn step_card(prev: Option<&CardState>, word: &str, grade: u8, event_ms: u64, r_target: f64, book: Option<&str>, chapter: Option<usize>) -> CardState {
+    let w = &DEFAULT_WEIGHTS;
+    let grade = grade.clamp(1, 4);
+    let event_day = study_day(event_ms);
+    let (s, d, reps, first_day, source_book, source_chapter) = match prev {
+        None => (
+            init_stability(grade, w),
+            init_difficulty(grade, w),
+            1,
+            event_day,
+            book.map(str::to_string),
+            chapter,
+        ),
+        Some(state) => {
+            let delta_days = event_day.saturating_sub(state.last_day);
+            let d_new = next_difficulty(state.d, grade, w);
+            let s_new = if delta_days == 0 {
+                same_day_stability(state.s, grade, w)
+            } else {
+                let r = retrievability(delta_days as f64, state.s, w[20]);
+                if grade == 1 {
+                    lapse_stability(d_new, state.s, r, w)
+                } else {
+                    recall_stability(d_new, state.s, r, grade, w)
+                }
+            };
+            let source_book = state.source_book.clone().or_else(|| book.map(str::to_string));
+            let source_chapter = state.source_chapter.or(chapter);
+            (s_new, d_new, state.reps + 1, state.first_day, source_book, source_chapter)
+        }
+    };
+
+    if grade == GRADE_AGAIN {
+        CardState {
+            s,
+            d,
+            reps,
+            first_day,
+            last_review_ms: event_ms,
+            last_day: event_day,
+            interval_days: 1.0,
+            due_day: event_day,
+            relearning: true,
+            relearn_due_ms: event_ms.saturating_add(RELEARN_DELAY_MS),
+            source_book,
+            source_chapter,
+        }
+    } else {
+        let raw = next_interval(r_target, s, w[20]).round().max(1.0);
+        let days = fuzz_interval(raw, word, event_ms);
+        CardState {
+            s,
+            d,
+            reps,
+            first_day,
+            last_review_ms: event_ms,
+            last_day: event_day,
+            interval_days: days,
+            due_day: event_day + days as u64,
+            relearning: false,
+            relearn_due_ms: 0,
+            source_book,
+            source_chapter,
+        }
+    }
+}
+
+/// Replay a review log (sorted by `(t, w)`) to compute the current FSRS-6 state of every word.
+pub fn replay(events: &[ReviewEvent], settings: &SrsSettings) -> HashMap<String, CardState> {
+    let settings = settings.clamped();
+    let mut ordered: Vec<&ReviewEvent> = events.iter().collect();
+    ordered.sort_by(|a, b| a.t.cmp(&b.t).then_with(|| a.w.cmp(&b.w)));
+    let mut states: HashMap<String, CardState> = HashMap::new();
+    for event in ordered {
+        let next = step_card(
+            states.get(&event.w),
+            &event.w,
+            event.g,
+            event.t,
+            settings.target_retention,
+            event.b.as_deref(),
+            event.c,
+        );
+        states.insert(event.w.clone(), next);
+    }
+    states
+}
+
+/// Human-readable preview of the next scheduled interval if `card` is graded `grade` right now.
+pub fn preview_next_interval(card: Option<&CardState>, word: &str, grade: u8, now_ms: u64, settings: &SrsSettings) -> String {
+    if grade == GRADE_AGAIN {
+        return "again soon".to_string();
+    }
+    let settings = settings.clamped();
+    let next = step_card(card, word, grade, now_ms, settings.target_retention, None, None);
+    let days = next.interval_days.round() as u64;
+    if days <= 1 {
+        "1 day".to_string()
+    } else if days < 30 {
+        format!("{days} days")
+    } else if days < 365 {
+        let months = days as f64 / 30.0;
+        format!("{months:.1} mo")
+    } else {
+        let years = days as f64 / 365.0;
+        format!("{years:.1} yr")
+    }
+}
+
+/// Instantaneous projected daily review load from cards introduced before `today`,
+/// keeping today's new-card quota stable mid-session.
+pub fn start_of_day_load(states: &HashMap<String, CardState>, today: u64, r_target: f64) -> f64 {
+    let lapse_mult = 1.0 + (1.0 - r_target.clamp(0.70, 0.95));
+    let sum: f64 = states
+        .values()
+        .filter(|c| c.first_day < today)
+        .map(|c| 1.0 / c.interval_days.max(1.0))
+        .sum();
+    lapse_mult * sum
+}
+
+/// Total new cards allowed for `today` under the damped feedback controller.
+pub fn daily_new_quota(states: &HashMap<String, CardState>, today: u64, settings: &SrsSettings) -> usize {
+    let settings = settings.clamped();
+    let load = start_of_day_load(states, today, settings.target_retention);
+    let raw = ((settings.daily_budget as f64 - load) / settings.alpha).floor();
+    raw.clamp(0.0, settings.max_new_per_day as f64) as usize
+}
+
+/// Number of words whose first review occurred on `today`.
+pub fn new_introduced_today(states: &HashMap<String, CardState>, today: u64) -> usize {
+    states.values().filter(|c| c.first_day == today).count()
+}
+
+/// Weekly live adaptation of `settings.alpha` using rolling 7-day actual review counts.
+/// Returns `true` if `settings` changed.
+pub fn adapt_alpha_if_due(events: &[ReviewEvent], today: u64, settings: &mut SrsSettings) -> bool {
+    let Some(earliest) = events.iter().map(|e| study_day(e.t)).min() else {
+        return false;
+    };
+    if today < earliest.saturating_add(7) {
+        return false;
+    }
+    if settings.alpha_day > 0 && today < settings.alpha_day.saturating_add(7) {
+        return false;
+    }
+    let window_start = today - 7;
+    let count = events
+        .iter()
+        .filter(|e| {
+            let d = study_day(e.t);
+            d >= window_start && d < today
+        })
+        .count();
+    // Skip inactive weeks so taking a break does not artificially deflate alpha
+    if count == 0 {
+        return false;
+    }
+    let avg_7d = count as f64 / 7.0;
+    let budget = settings.daily_budget.max(1) as f64;
+    let eta = 0.15;
+    *settings = settings.clamped();
+    settings.alpha = (settings.alpha * (1.0 + eta * (avg_7d - budget) / budget)).clamp(3.0, 12.0);
+    settings.alpha_day = today;
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn day_ms(day: u64, hour_utc: u64) -> u64 {
+        day * MS_PER_DAY + hour_utc * 3_600_000
+    }
+
+    #[test]
+    fn study_day_rolls_over_at_3am_utc() {
+        // Day 10 at 23:00 UTC and Day 11 at 02:30 UTC belong to the same study day
+        let late = day_ms(10, 23);
+        let after_midnight = day_ms(11, 2);
+        assert_eq!(study_day(late), study_day(after_midnight));
+        // 04:00 UTC on Day 11 is the next study day
+        let morning = day_ms(11, 4);
+        assert_eq!(study_day(morning), study_day(late) + 1);
+    }
+
+    #[test]
+    fn fsrs_first_recall_lapse_and_same_day_update() {
+        let settings = SrsSettings::default();
+        let t0 = day_ms(100, 10);
+        let t1 = day_ms(102, 10);
+        let t1_same = day_ms(102, 11);
+        let t2 = day_ms(108, 10);
+
+        // First review Good
+        let log = vec![ReviewEvent { t: t0, w: "猫".into(), g: GRADE_GOOD, m: None, b: None, c: None }];
+        let states = replay(&log, &settings);
+        let c0 = &states["猫"];
+        assert!((c0.s - DEFAULT_WEIGHTS[2]).abs() < 1e-9);
+        assert!(!c0.relearning);
+        assert!(c0.interval_days >= 1.0);
+
+        // Multi-day recall grows stability
+        let mut log2 = log.clone();
+        log2.push(ReviewEvent { t: t1, w: "猫".into(), g: GRADE_GOOD, m: None, b: None, c: None });
+        let c1 = &replay(&log2, &settings)["猫"];
+        assert!(c1.s > c0.s, "stability should grow on recall: {} vs {}", c1.s, c0.s);
+        assert!(!c1.relearning);
+
+        // Same-day Good keeps stability >= previous
+        let mut log_same = log2.clone();
+        log_same.push(ReviewEvent { t: t1_same, w: "猫".into(), g: GRADE_GOOD, m: None, b: None, c: None });
+        let c_same = &replay(&log_same, &settings)["猫"];
+        assert!(c_same.s >= c1.s);
+
+        // Multi-day lapse sets relearning and reduces stability
+        let mut log_lapse = log2;
+        log_lapse.push(ReviewEvent { t: t2, w: "猫".into(), g: GRADE_AGAIN, m: None, b: None, c: None });
+        let c_lapse = &replay(&log_lapse, &settings)["猫"];
+        assert!(c_lapse.relearning);
+        assert!(c_lapse.s < c1.s);
+        assert_eq!(c_lapse.due_day, study_day(t2));
+        assert_eq!(c_lapse.relearn_due_ms, t2 + RELEARN_DELAY_MS);
+    }
+
+    #[test]
+    fn jsonl_roundtrip_and_conflict_free_merge_with_overwrite() {
+        let a = vec![
+            ReviewEvent { t: 1000, w: "猫".into(), g: GRADE_AGAIN, m: None, b: Some("hash1".into()), c: Some(0) },
+            ReviewEvent { t: 2000, w: "犬".into(), g: GRADE_GOOD, m: None, b: None, c: None },
+        ];
+        let b = vec![
+            ReviewEvent { t: 1000, w: "猫".into(), g: GRADE_GOOD, m: Some(5000), b: Some("hash1".into()), c: Some(0) },
+            ReviewEvent { t: 3000, w: "鳥".into(), g: GRADE_GOOD, m: None, b: None, c: None },
+        ];
+        let ab = merge_reviews(&a, &b);
+        let ba = merge_reviews(&b, &a);
+        assert_eq!(ab, ba);
+        assert_eq!(ab.len(), 3);
+        assert_eq!(ab[0].g, GRADE_GOOD);
+        assert_eq!(ab[0].m, Some(5000));
+
+        let encoded = encode_jsonl(&ab);
+        let decoded = decode_jsonl(&encoded);
+        assert_eq!(decoded, ab);
+
+        let mut log = a;
+        assert!(overwrite_review(&mut log, 1000, "猫", GRADE_GOOD, 4000));
+        assert_eq!(log[0].g, GRADE_GOOD);
+        assert_eq!(log[0].m, Some(4000));
+        assert!(!overwrite_review(&mut log, 9999, "猫", GRADE_GOOD, 4000));
+    }
+
+    #[test]
+    fn damped_quota_is_stable_today_and_adapts_to_deck_load() {
+        let settings = SrsSettings::default();
+        let today = 200;
+        let mut states = HashMap::new();
+        // Empty deck gives max_new_per_day (floor(250/6.5) = 38 <= 40)
+        assert_eq!(daily_new_quota(&states, today, &settings), 38);
+
+        // Introducing cards today does not change today's quota mid-session
+        states.insert(
+            "今日".into(),
+            CardState {
+                s: 2.3,
+                d: 5.0,
+                reps: 1,
+                first_day: today,
+                last_review_ms: day_ms(today, 10),
+                last_day: today,
+                interval_days: 1.0,
+                due_day: today + 1,
+                relearning: false,
+                relearn_due_ms: 0,
+                source_book: None,
+                source_chapter: None,
+            },
+        );
+        assert_eq!(daily_new_quota(&states, today, &settings), 38);
+        assert_eq!(new_introduced_today(&states, today), 1);
+
+        // Active deck from prior days with high instantaneous load reduces quota
+        for i in 0..100 {
+            states.insert(
+                format!("w{i}"),
+                CardState {
+                    s: 2.3,
+                    d: 5.0,
+                    reps: 1,
+                    first_day: today - 1,
+                    last_review_ms: day_ms(today - 1, 10),
+                    last_day: today - 1,
+                    interval_days: 1.0,
+                    due_day: today,
+                    relearning: false,
+                    relearn_due_ms: 0,
+                    source_book: None,
+                    source_chapter: None,
+                },
+            );
+        }
+        assert!(daily_new_quota(&states, today, &settings) < 38);
+    }
+
+    #[test]
+    fn weekly_alpha_adaptation_adjusts_and_skips_inactive_weeks() {
+        let mut settings = SrsSettings::default();
+        let start_day = 100;
+        // Inactive week: nothing in [100..107)
+        let early = vec![ReviewEvent { t: day_ms(start_day, 10), w: "猫".into(), g: GRADE_GOOD, m: None, b: None, c: None }];
+        assert!(!adapt_alpha_if_due(&early, start_day + 14, &mut settings));
+
+        // Heavy week (> 250/day average): alpha increases
+        let mut heavy = Vec::new();
+        for d in 0..7 {
+            for i in 0..300 {
+                heavy.push(ReviewEvent { t: day_ms(start_day + d, 10) + i, w: format!("w{i}"), g: GRADE_GOOD, m: None, b: None, c: None });
+            }
+        }
+        let before = settings.alpha;
+        assert!(adapt_alpha_if_due(&heavy, start_day + 7, &mut settings));
+        assert!(settings.alpha > before);
+        // Does not run again before another 7 days pass
+        assert!(!adapt_alpha_if_due(&heavy, start_day + 8, &mut settings));
+
+        // Light week (< 250/day): alpha decreases
+        let mut light_settings = SrsSettings { alpha: 8.0, alpha_day: 0, ..SrsSettings::default() };
+        let mut light = Vec::new();
+        for d in 0..7 {
+            for i in 0..100 {
+                light.push(ReviewEvent { t: day_ms(start_day + d, 10) + i, w: format!("w{i}"), g: GRADE_GOOD, m: None, b: None, c: None });
+            }
+        }
+        assert!(adapt_alpha_if_due(&light, start_day + 7, &mut light_settings));
+        assert!(light_settings.alpha < 8.0);
+    }
+}

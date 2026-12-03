@@ -9,6 +9,8 @@ use crate::platform::{Inbox, Incoming};
 pub enum Key {
     /// Book list, reading progress and settings (JSON)
     State,
+    /// SRS flashcard review history (newline-delimited JSON)
+    Reviews,
     /// Version of the stored dictionary files (web only)
     DictionaryVersion,
     /// One zstd-compressed dictionary file, as downloaded (web only; unpacked on each load,
@@ -25,6 +27,7 @@ impl Key {
     fn path(&self) -> String {
         match self {
             Key::State => "state.json".into(),
+            Key::Reviews => "reviews.jsonl".into(),
             Key::DictionaryVersion => "dict/version.txt".into(),
             Key::DictionaryFile { version, name } => format!("dict/{version}/{name}.zst"),
             Key::Source(id) => format!("books/{id}/source"),
