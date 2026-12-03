@@ -75,6 +75,7 @@ A new app is in **Development** status. Its owner can use it right away. For oth
 `Apps/<app name>/` in the Dropbox holds:
 
 - `state.json`: the synced records (settings, each book's entry or the record of its removal, each book's place, the view), readable JSON;
+- `reviews.jsonl`: the SRS flashcard review time series (newline-delimited JSON, merged by `(t, w)` keeping newest overwrite);
 - `books/<sha256>.<epub|pdf>`: each book's original file, named by the SHA-256 of its contents.
 
 Deleting the folder's contents starts over: the next sync uploads each device's books and records again.
