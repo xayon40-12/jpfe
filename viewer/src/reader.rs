@@ -1283,7 +1283,7 @@ impl Reader {
                     // scrolling always takes the maximum height)
                     egui::ScrollArea::vertical().max_height(max_height).auto_shrink([false, true]).show(ui, |ui| {
                         let used = lookup.map(|l| self.usage_of(popup.word, l));
-                        kanji = word_ui(ui, &word.parsed, surface, lookup, used.as_ref(), body, palette);
+                        kanji = word_ui(ui, &word.parsed, surface, lookup, used.as_ref(), WordDisplay::InContext, body, palette);
                     });
                 });
             self.word_popup_rect = shown.map(|s| s.response.rect);
@@ -1408,7 +1408,7 @@ pub(crate) fn colored(ui: &Ui, parts: &[(&str, Color32)], size: f32, italics: bo
 }
 
 /// `readings` in the reading color, between 【】 and separated by ・.
-fn readings_parts<'a>(readings: &[&'a str], palette: Palette) -> Vec<(&'a str, Color32)> {
+pub(crate) fn readings_parts<'a>(readings: &[&'a str], palette: Palette) -> Vec<(&'a str, Color32)> {
     let mut parts = vec![("【", palette.secondary_text)];
     for (i, &reading) in readings.iter().enumerate() {
         if i > 0 {
@@ -1420,25 +1420,66 @@ fn readings_parts<'a>(readings: &[&'a str], palette: Palette) -> Vec<(&'a str, C
     parts
 }
 
-/// The word with its other spellings and its readings, the number it counts with its reading (一つ【ひとつ】),
-/// what its conjugation means, then its definitions; returns a kanji of the word that was clicked.
-/// The dictionary window of a word: its entries as `used` orders them, the one it is used as first, with the
-/// sense it is used in first and marked "as used here", in the color the word is highlighted with.
+/// How [`word_ui`] presents a word's dictionary entry: in the context of a sentence (reader popup)
+/// or as a standalone dictionary entry (SRS flashcards, in dictionary order).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WordDisplay {
+    /// Reader popup: text's reading first, counter surface reading, conjugation forms, and the
+    /// sense used in the sentence hoisted first with its "as used here" marker.
+    InContext,
+    /// Standalone dictionary (SRS): dictionary reading order and dictionary sense order, without
+    /// sentence-specific conjugation or "as used here" markers (shown below the example sentence).
+    Dictionary,
+}
+
+/// Renders the `"as used here: ..."` badge in the color the word is highlighted with.
+/// Uses `Sense::hover()` so clicking it on an SRS card still flips the card cleanly.
+pub(crate) fn usage_marker_ui(ui: &mut Ui, used: &Usage, body: f32, palette: Palette) {
+    let note = match used.sense {
+        Some(n) if n > 0 => format!(" (sense {})", n + 1),
+        _ => String::new(),
+    };
+    let text = RichText::new(format!("as used here: {}{note}", used.label())).size(body * 0.75).color(ui.visuals().text_color());
+    let fill = used.part.fill(&palette.words);
+    ui.add(egui::Button::new(text).fill(fill).stroke(egui::Stroke::NONE).corner_radius(4).sense(Sense::hover()));
+}
+
+/// The word with its other spellings, its readings on a new line, optional sentence-context details
+/// (`InContext`: counter reading, conjugation forms, and `"as used here"` marker), then its definitions;
+/// returns a kanji of the word that was clicked.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn word_ui(ui: &mut Ui, word: &ParsedWord, surface: &str, lookup: Option<&Lookup>, used: Option<&Usage>, body: f32, palette: Palette) -> Option<char> {
+pub(crate) fn word_ui(
+    ui: &mut Ui,
+    word: &ParsedWord,
+    surface: &str,
+    lookup: Option<&Lookup>,
+    used: Option<&Usage>,
+    display: WordDisplay,
+    body: f32,
+    palette: Palette,
+) -> Option<char> {
     let mut clicked = None;
     let text_color = ui.visuals().text_color();
     let note = |ui: &mut Ui, text: &str| ui.label(RichText::new(text).size(body * 0.8).color(palette.secondary_text));
     ui.spacing_mut().item_spacing.y = body * 0.35;
 
-    // The entry the word is used as first (see `usage`): its readings go on the first line, with the word
     let no_entries = Vec::new();
     let entries = used.map_or(&no_entries, |u| &u.entries);
     let mut readings: Vec<&str> = entries.first().map(|e| e.readings.clone()).unwrap_or_default();
-    // The reading in the text first; none that only repeats a word written in kana (の【の】)
-    if word.pronunciation != word.base_word {
-        readings.retain(|r| *r != word.pronunciation);
-        readings.insert(0, &word.pronunciation);
+    match display {
+        WordDisplay::InContext => {
+            // The reading in the text first; none that only repeats a word written in kana (の【の】)
+            if !word.pronunciation.is_empty() && word.pronunciation != word.base_word {
+                readings.retain(|r| *r != word.pronunciation);
+                readings.insert(0, &word.pronunciation);
+            }
+        }
+        WordDisplay::Dictionary => {
+            // Keep JMdict's dictionary reading order; fall back to the word's pronunciation only when absent
+            if readings.is_empty() && !word.pronunciation.is_empty() && word.pronunciation != word.base_word {
+                readings.push(&word.pronunciation);
+            }
+        }
     }
     readings.retain(|r| *r != word.base_word);
 
@@ -1451,36 +1492,38 @@ pub(crate) fn word_ui(ui: &mut Ui, word: &ParsedWord, surface: &str, lookup: Opt
             ui.label(RichText::new(", ").size(body * 1.1).color(palette.secondary_text));
             clicked = kanji_links(ui, other, body * 1.1, lookup, palette).or(clicked);
         }
-        // Each reading stays whole: a reading that does not fit moves to the next line
-        let parts = readings_parts(&readings, palette);
-        let mut i = 0;
-        while i < parts.len() && !readings.is_empty() {
-            // A reading with the bracket or separator before it, and the closing bracket after the last one
-            let end = if i + 3 == parts.len() { parts.len() } else { (i + 2).min(parts.len()) };
-            let job = colored(ui, &parts[i..end], body * 1.1, false);
-            ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend));
-            i = end;
-        }
     });
-    // A counter: the number it counts as the text writes it, read as a whole (一つ【ひとつ】)
-    if let Some(reading) = &word.written_reading {
-        let mut parts = vec![(surface, ui.visuals().text_color())];
-        parts.extend(readings_parts(&[reading.as_str()], palette));
-        ui.label(colored(ui, &parts, body * 1.1, false));
+    // Readings start on a new line; each reading stays whole
+    if !readings.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let parts = readings_parts(&readings, palette);
+            let mut i = 0;
+            while i < parts.len() {
+                // A reading with the bracket or separator before it, and the closing bracket after the last one
+                let end = if i + 3 == parts.len() { parts.len() } else { (i + 2).min(parts.len()) };
+                let job = colored(ui, &parts[i..end], body * 1.1, false);
+                ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend));
+                i = end;
+            }
+        });
     }
-    // What the conjugation means (passive or potential (られる), past (た)), in the color of grammar
-    if !word.forms.is_empty() {
-        ui.label(colored(ui, &[(&word.forms.join(", "), palette.grammar)], body * 0.9, false));
-    }
-    // How the word is used here, in the color it is highlighted with; on the sense it is used in when one fits,
-    // else under the word
-    let marker = |ui: &mut Ui, used: &Usage, note: &str| {
-        let text = RichText::new(format!("as used here: {}{note}", used.label())).size(body * 0.75).color(ui.visuals().text_color());
-        let fill = used.part.fill(&palette.words);
-        ui.add(egui::Button::new(text).fill(fill).stroke(egui::Stroke::NONE).corner_radius(4).sense(Sense::hover()));
-    };
-    if let Some(used) = used.filter(|u| u.sense.is_none() && u.part != Part::Faint) {
-        marker(ui, used, "");
+    if display == WordDisplay::InContext {
+        // A counter: the number it counts as the text writes it, read as a whole (一つ【ひとつ】)
+        if let Some(reading) = &word.written_reading {
+            let mut parts = vec![(surface, ui.visuals().text_color())];
+            parts.extend(readings_parts(&[reading.as_str()], palette));
+            ui.label(colored(ui, &parts, body * 1.1, false));
+        }
+        // What the conjugation means (passive or potential (られる), past (た)), in the color of grammar
+        if !word.forms.is_empty() {
+            ui.label(colored(ui, &[(&word.forms.join(", "), palette.grammar)], body * 0.9, false));
+        }
+        // How the word is used here, in the color it is highlighted with; on the sense it is used in when one fits,
+        // else under the word
+        if let Some(used) = used.filter(|u| u.sense.is_none() && u.part != Part::Faint) {
+            usage_marker_ui(ui, used, body, palette);
+        }
     }
     let Some(lookup) = lookup else {
         note(ui, "The dictionary is still loading.");
@@ -1505,14 +1548,18 @@ pub(crate) fn word_ui(ui: &mut Ui, word: &ParsedWord, surface: &str, lookup: Opt
         }
         let numbered = entry.senses.len() > 1;
         let mut previous_tags = None;
-        // The sense the word is used in goes first, with its own number, so a later one shows out of order
-        let used_sense = used.and_then(|u| u.sense).filter(|_| i == 0);
+        // In context, the sense the word is used in goes first, with its own number, so a later one shows out of order.
+        // In dictionary mode, keep dictionary sense order.
+        let used_sense = if display == WordDisplay::InContext {
+            used.and_then(|u| u.sense).filter(|_| i == 0)
+        } else {
+            None
+        };
         let order = used_sense.into_iter().chain((0..entry.senses.len()).filter(|&n| Some(n) != used_sense));
         for n in order {
             let sense = &entry.senses[n];
             if let (Some(used), true) = (used, Some(n) == used_sense) {
-                let note = if n > 0 { format!(" (sense {})", n + 1) } else { String::new() };
-                marker(ui, used, &note);
+                usage_marker_ui(ui, used, body, palette);
                 previous_tags = None;
             }
             // Senses often share their tags: shown again only when they change
@@ -2109,5 +2156,84 @@ mod tests {
         let (sent, hl) = extract_sentence(text, at_cat..at_cat + "猫".len());
         assert_eq!(sent, "二段落目の猫。");
         assert_eq!(&sent[hl], "猫");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn collect_text_positions(shape: &egui::epaint::Shape, out: &mut Vec<(String, f32)>) {
+        match shape {
+            egui::epaint::Shape::Text(text) => out.push((text.galley.text().to_string(), text.pos.y)),
+            egui::epaint::Shape::Vec(shapes) => {
+                for s in shapes {
+                    collect_text_positions(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn word_ui_puts_pronunciation_on_new_line_and_keeps_dictionary_order_when_requested() {
+        let mut tokenizer = JapaneseTokenizer::new(None, true).unwrap();
+        let lookup = Lookup::embedded();
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let palette = Palette::of(&egui::Visuals::light());
+
+        let render = |word: &ParsedWord, surface: &str, next: Next, display: WordDisplay| -> Vec<(String, f32)> {
+            let used = usage(&lookup.words, word, next);
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 600.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    word_ui(ui, word, surface, Some(&lookup), Some(&used), display, 17.0, palette);
+                });
+            });
+            output.textures_delta.clear();
+            let mut items = Vec::new();
+            for clipped in &output.shapes {
+                collect_text_positions(&clipped.shape, &mut items);
+            }
+            items
+        };
+
+        // 1. 大丈夫 before 負けない: usage picks sense 2 (adverb).
+        let text = "大丈夫負けない";
+        let mut words = tokenizer.tokenize(text).unwrap();
+        words.sort_by_key(|w| w.span.start);
+        let daijoubu = &words[0];
+        let following = words.get(1).filter(|w| w.span.start == daijoubu.span.end);
+        let next = Next::after(daijoubu, following);
+
+        for display in [WordDisplay::InContext, WordDisplay::Dictionary] {
+            let items = render(daijoubu, "大丈夫", next, display);
+            let head_y = items.iter().find(|(t, _)| t == "大").map(|(_, y)| *y).unwrap();
+            let reading_y = items.iter().find(|(t, _)| t.contains("だいじょうぶ")).map(|(_, y)| *y).unwrap();
+            assert!(reading_y > head_y, "reading must start on a new line below headword: {items:?}");
+
+            let s1_y = items.iter().find(|(t, _)| t.starts_with("1. ")).map(|(_, y)| *y).unwrap();
+            let s2_y = items.iter().find(|(t, _)| t.starts_with("2. ")).map(|(_, y)| *y).unwrap();
+            if display == WordDisplay::Dictionary {
+                assert!(s1_y < s2_y, "Dictionary mode must keep 1. before 2.: {items:?}");
+                assert!(!items.iter().any(|(t, _)| t.contains("as used here")), "no 'as used here' in Dictionary mode: {items:?}");
+            } else {
+                assert!(s2_y < s1_y, "InContext mode must hoist used sense 2. before 1.: {items:?}");
+                assert!(items.iter().any(|(t, _)| t.contains("as used here")), "expected 'as used here' in InContext mode: {items:?}");
+            }
+        }
+
+        // 2. 食べられた: conjugation forms shown in InContext, hidden in Dictionary mode.
+        let mut verb_words = tokenizer.tokenize("食べられた").unwrap();
+        verb_words.sort_by_key(|w| w.span.start);
+        let taberu = &verb_words[0];
+        assert!(!taberu.forms.is_empty());
+
+        let in_ctx = render(taberu, "食べられた", Next::after(taberu, None), WordDisplay::InContext);
+        assert!(in_ctx.iter().any(|(t, _)| t.contains("passive") || t.contains("past")), "expected conjugation in InContext: {in_ctx:?}");
+
+        let dict_only = render(taberu, "食べられた", Next::after(taberu, None), WordDisplay::Dictionary);
+        assert!(!dict_only.iter().any(|(t, _)| t.contains("passive") || t.contains("past")), "no conjugation in Dictionary mode: {dict_only:?}");
     }
 }

@@ -81,7 +81,7 @@ This **replaced the hand-written `KANA_LEMMAS` table** (する, いる, なる, 
 - **Wrapping:** readings are kept whole (a reading that does not fit moves to the next line); kanji window rows wrap within the window.
 - **Placement:** a window opens beside the word (on its left in vertical text) or beside the dictionary window, and below when there is no room there (phones). The next chapter button fits beside short vertical chapters.
 
-The window was later compacted further by the word-grouping work (commit `332188a`): titled with the word as the text writes it, other spellings on the first line, and the meaning of the conjugation instead of the "Also written" notes.
+The window was later compacted further by the word-grouping work (commit `332188a`): titled with the word as the text writes it, other spellings on the first line, and the meaning of the conjugation instead of the "Also written" notes. On 5 December 2026, readings (`【...】`) were moved onto their own line below the word and alternate spellings (shared with SRS flashcards).
 
 ### 5. The tokenizer reports every word; word lists choose (commit `ba86485`)
 

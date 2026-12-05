@@ -9,12 +9,12 @@ use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichTe
 use jpfe::tokenizer::{JapaneseTokenizer, ParsedWord, WordKind};
 
 use crate::book::Book;
-use crate::reader::{self, Lookup};
+use crate::reader::{self, Lookup, WordDisplay};
 use crate::srs::{
     self, CardState, ReviewEvent, SrsSettings, GRADE_AGAIN, GRADE_GOOD,
 };
 use crate::theme::{self, Palette};
-use crate::usage::{usage, Next};
+use crate::usage::{usage, Next, Part};
 
 /// Maximum number of recent reviewed cards kept in the session history buffer.
 const MAX_HISTORY: usize = 200;
@@ -806,15 +806,65 @@ impl Flashcards {
                     });
                     ui.separator();
 
+                    let used = lookup.map(|l| usage(&l.words, &word_ctx.parsed, word_ctx.next));
+                    let surface = if word_ctx.surface.is_empty() {
+                        word_ctx.display_word.as_str()
+                    } else {
+                        word_ctx.surface.as_str()
+                    };
                     let has_sentence = !word_ctx.sentence.is_empty();
                     let sent_inner_w = (inner_w - 20.0).max(100.0);
-                    let (sent_job, sent_text_h, chapter_h, sent_box_h, reserve) = if has_sentence {
+                    let item_gap = body * 0.35;
+                    let text_color = ui.visuals().text_color();
+
+                    let (wr_job, wr_h) = if has_sentence {
+                        if let Some(reading) = &word_ctx.parsed.written_reading {
+                            let mut parts = vec![(surface, text_color)];
+                            parts.extend(reader::readings_parts(&[reading.as_str()], palette));
+                            let mut job = reader::colored(ui, &parts, body * 0.95, false);
+                            job.wrap.max_width = sent_inner_w;
+                            let h = ui.painter().layout_job(job.clone()).size().y + item_gap;
+                            (Some(job), h)
+                        } else {
+                            (None, 0.0)
+                        }
+                    } else {
+                        (None, 0.0)
+                    };
+                    let (forms_job, forms_h) = if has_sentence && !word_ctx.parsed.forms.is_empty() {
+                        let forms_text = word_ctx.parsed.forms.join(", ");
+                        let mut job = reader::colored(ui, &[(&forms_text, palette.grammar)], body * 0.9, false);
+                        job.wrap.max_width = sent_inner_w;
+                        let h = ui.painter().layout_job(job.clone()).size().y + item_gap;
+                        (Some(job), h)
+                    } else {
+                        (None, 0.0)
+                    };
+                    let usage_badge = if has_sentence {
+                        used.as_ref().filter(|u| u.part != Part::Faint)
+                    } else {
+                        None
+                    };
+                    let badge_h = if usage_badge.is_some() {
+                        (body * 0.75 * 1.35 + 8.0).max(ui.spacing().interact_size.y) + item_gap
+                    } else {
+                        0.0
+                    };
+                    let has_meta = wr_job.is_some() || forms_job.is_some() || usage_badge.is_some();
+
+                    let (sent_job, sent_text_h, chrome_h, box_h, reserve) = if has_sentence {
                         let job = sentence_job(ui, &word_ctx.sentence, &word_ctx.highlight, body * 1.05, sent_inner_w, palette);
                         let text_h = ui.painter().layout_job(job.clone()).size().y;
-                        let ch_h = if word_ctx.chapter_label.is_empty() { 0.0 } else { 20.0 };
-                        let natural_h = text_h + ch_h + 28.0;
-                        let box_h = natural_h.min((inner_h * 0.38).max(70.0));
-                        (Some(job), text_h, ch_h, box_h, box_h + 32.0)
+                        let ch_h = if word_ctx.chapter_label.is_empty() { 0.0 } else { 15.0 + item_gap };
+                        let meta_h = (if has_meta { 2.0 } else { 0.0 }) + wr_h + forms_h + badge_h;
+                        let chrome_h = 20.0 + ch_h + meta_h + 4.0;
+                        let natural_h = text_h + chrome_h;
+                        let avail_h = (card_inner_bottom - ui.cursor().top()).max(140.0);
+                        let max_box_h = (inner_h * 0.48)
+                            .max(chrome_h + 44.0)
+                            .min((avail_h - 100.0 - 24.0).max(chrome_h + 36.0));
+                        let box_h = natural_h.min(max_box_h);
+                        (Some(job), text_h, chrome_h, box_h, box_h + 24.0)
                     } else {
                         (None, 0.0, 0.0, 0.0, 0.0)
                     };
@@ -831,29 +881,33 @@ impl Flashcards {
                         .auto_shrink([false, false])
                         .scroll_source(scroll_source)
                         .show(ui, |ui| {
-                            let used = lookup.map(|l| usage(&l.words, &word_ctx.parsed, word_ctx.next));
-                            let surface = if word_ctx.surface.is_empty() {
-                                word_ctx.display_word.as_str()
-                            } else {
-                                word_ctx.surface.as_str()
-                            };
-                            clicked_kanji = reader::word_ui(ui, &word_ctx.parsed, surface, lookup, used.as_ref(), body, palette);
+                            clicked_kanji = reader::word_ui(
+                                ui,
+                                &word_ctx.parsed,
+                                surface,
+                                lookup,
+                                used.as_ref(),
+                                WordDisplay::Dictionary,
+                                body,
+                                palette,
+                            );
                         });
 
                     if let Some(job) = sent_job {
                         ui.separator();
-                        let needs_scroll = sent_text_h + chapter_h + 28.0 > sent_box_h;
+                        let needs_scroll = sent_text_h + chrome_h > box_h;
                         egui::Frame::new()
                             .fill(palette.sidebar)
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(egui::Margin::same(10))
                             .show(ui, |ui| {
                                 ui.set_width(sent_inner_w);
+                                ui.spacing_mut().item_spacing.y = item_gap;
                                 if !word_ctx.chapter_label.is_empty() {
                                     ui.label(RichText::new(&word_ctx.chapter_label).small().color(palette.secondary_text));
                                 }
                                 if needs_scroll {
-                                    let max_text_h = (sent_box_h - chapter_h - 28.0).max(36.0);
+                                    let max_text_h = (box_h - chrome_h).max(36.0);
                                     egui::ScrollArea::vertical()
                                         .id_salt(("flashcard-sent", &word_key, self.history_cursor))
                                         .max_height(max_text_h)
@@ -863,6 +917,18 @@ impl Flashcards {
                                         });
                                 } else {
                                     ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Wrap));
+                                }
+                                if has_meta {
+                                    ui.add_space(2.0);
+                                }
+                                if let Some(job) = wr_job {
+                                    ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Wrap));
+                                }
+                                if let Some(job) = forms_job {
+                                    ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Wrap));
+                                }
+                                if let Some(u) = usage_badge {
+                                    reader::usage_marker_ui(ui, u, body, palette);
                                 }
                             });
                     }
@@ -1256,5 +1322,85 @@ mod tests {
         assert!(!run(1.4, vec![
             Event::PointerButton { pos: back_spot, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
         ]));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn collect_text_positions(shape: &egui::epaint::Shape, out: &mut Vec<(String, f32)>) {
+        match shape {
+            egui::epaint::Shape::Text(text) => out.push((text.galley.text().to_string(), text.pos.y)),
+            egui::epaint::Shape::Vec(shapes) => {
+                for s in shapes {
+                    collect_text_positions(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn card_back_keeps_dictionary_order_and_puts_conjugation_and_usage_below_sentence() {
+        let mut tok = tokenizer();
+        let lookup = Lookup::embedded();
+        let book = make_book(&[("第1話", "犬が走った。大丈夫負けない。")], None);
+        let books = [book];
+        let settings = SrsSettings::default();
+        let now_ms = 1_800_000_000_000;
+        let palette = Palette::of(&egui::Visuals::light());
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+
+        let mut render_back = |target_key: &str| -> Vec<(String, f32)> {
+            let mut fc = Flashcards::new(books[0].id);
+            let word_ctx = fc.cache.find_word(&books[0], 0, target_key, &mut tok, 1).unwrap();
+            fc.current = Some(ActiveCard {
+                word: target_key.to_string(),
+                kind: CardOrigin::New { chapter: 0 },
+                context: Some(word_ctx),
+            });
+            fc.current_revealed = true;
+            let input = egui::RawInput {
+                time: Some(1.0),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 760.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    fc.ui(ui, &books, 1, Some(&mut tok), Some(&lookup), &settings, now_ms, 20.0, palette, false);
+                });
+            });
+            output.textures_delta.clear();
+            let mut items = Vec::new();
+            for clipped in &output.shapes {
+                collect_text_positions(&clipped.shape, &mut items);
+            }
+            items
+        };
+
+        // 1. Conjugated verb "走る" in "犬が走った。" -> conjugation & "as used here" appear below sentence
+        let run_items = render_back("走る");
+        let sent_y = run_items.iter().find(|(t, _)| t.contains("走った")).map(|(_, y)| *y).unwrap();
+        let form_y = run_items.iter().find(|(t, _)| t.contains("past (た)")).map(|(_, y)| *y).unwrap();
+        let used_y = run_items.iter().find(|(t, _)| t.contains("as used here:")).map(|(_, y)| *y).unwrap();
+        assert!(form_y > sent_y, "conjugation must appear below example sentence: {run_items:?}");
+        assert!(used_y > sent_y, "'as used here' must appear below example sentence: {run_items:?}");
+        assert_eq!(run_items.iter().filter(|(t, _)| t.contains("as used here:")).count(), 1);
+        assert_eq!(run_items.iter().filter(|(t, _)| t.contains("past (た)")).count(), 1);
+
+        // 2. "大丈夫" in "大丈夫負けない。" -> dictionary senses stay 1. then 2., and "as used here: adverb (sense 2)" sits below sentence
+        let dj_items = render_back("大丈夫");
+        let head_y = dj_items.iter().find(|(t, _)| t == "大").map(|(_, y)| *y).unwrap();
+        let read_y = dj_items.iter().find(|(t, _)| t.contains("だいじょうぶ")).map(|(_, y)| *y).unwrap();
+        assert!(read_y > head_y, "pronunciation must start on a new line: {dj_items:?}");
+        let s1_y = dj_items.iter().find(|(t, _)| t.starts_with("1. ")).map(|(_, y)| *y).unwrap();
+        let s2_y = dj_items.iter().find(|(t, _)| t.starts_with("2. ")).map(|(_, y)| *y).unwrap();
+        assert!(s1_y < s2_y, "SRS dictionary must keep sense 1. before 2.: {dj_items:?}");
+        let dj_sent_y = dj_items.iter().find(|(t, _)| t.contains("負けない")).map(|(_, y)| *y).unwrap();
+        let dj_used_y = dj_items
+            .iter()
+            .find(|(t, _)| t.contains("as used here: adverb (sense 2)"))
+            .map(|(_, y)| *y)
+            .unwrap();
+        assert!(dj_used_y > dj_sent_y, "'as used here' must appear below example sentence: {dj_items:?}");
     }
 }
