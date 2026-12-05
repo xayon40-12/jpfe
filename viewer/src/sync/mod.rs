@@ -62,6 +62,7 @@ pub struct SettingsRecord {
     pub reader_vertical: bool,
     pub reader_paginate: bool,
     pub reader_highlight: bool,
+    pub reader_pitch_gap: f32,
     pub srs: SrsSettings,
 }
 
@@ -81,6 +82,7 @@ impl SettingsRecord {
             reader_vertical: state.reader_vertical,
             reader_paginate: state.reader_paginate,
             reader_highlight: state.reader_highlight,
+            reader_pitch_gap: state.reader_pitch_gap,
             srs: state.srs,
         }
     }
@@ -94,6 +96,7 @@ impl SettingsRecord {
         state.reader_vertical = self.reader_vertical;
         state.reader_paginate = self.reader_paginate;
         state.reader_highlight = self.reader_highlight;
+        state.reader_pitch_gap = self.reader_pitch_gap;
         state.srs = self.srs;
     }
 }

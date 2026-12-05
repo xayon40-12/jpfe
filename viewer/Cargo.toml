@@ -33,6 +33,7 @@ rfd = "0.18"
 wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = [
     "Blob", "BlobPropertyBag", "Url", "HtmlAnchorElement", "Document", "Window", "Element", "HtmlCanvasElement",
+    "HtmlElement", "HtmlInputElement", "FocusOptions", "DomRect", "TouchEvent", "TouchList", "Touch",
     # Origin private file system, for the cache
     "Navigator", "StorageManager", "File", "FileSystemHandle", "FileSystemDirectoryHandle", "FileSystemFileHandle",
     "FileSystemGetDirectoryOptions", "FileSystemGetFileOptions", "FileSystemRemoveOptions",

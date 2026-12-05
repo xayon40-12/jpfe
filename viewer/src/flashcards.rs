@@ -237,13 +237,6 @@ struct SwipeDrag {
     locked: Option<bool>,
 }
 
-struct KanjiPopup {
-    kanji: char,
-    anchor: Pos2,
-    pivot: Align2,
-    id: u64,
-}
-
 /// Action requested by the flashcard view for `ViewerApp` to persist and sync.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FlashcardAction {
@@ -276,7 +269,7 @@ pub struct Flashcards {
     extra_new_today: usize,
     relearn_cooldown: HashMap<String, u32>,
     drag: Option<SwipeDrag>,
-    kanji_popup: Option<KanjiPopup>,
+    kanji_popup: Option<reader::KanjiPopup>,
     popups: u64,
     hint_dismissed: bool,
 }
@@ -601,6 +594,7 @@ impl Flashcards {
         srs_settings: &SrsSettings,
         now_ms: u64,
         font_size: f32,
+        pitch_gap: f32,
         palette: Palette,
         show_settings: bool,
     ) -> Option<FlashcardAction> {
@@ -889,6 +883,7 @@ impl Flashcards {
                                 used.as_ref(),
                                 WordDisplay::Dictionary,
                                 body,
+                                pitch_gap,
                                 palette,
                             );
                         });
@@ -1081,9 +1076,10 @@ impl Flashcards {
             } else {
                 (pos2(screen.center().x, card_rect.center().y), Align2::CENTER_CENTER)
             };
-            self.kanji_popup = Some(KanjiPopup { kanji, anchor, pivot, id: self.popups });
+            self.kanji_popup = Some(reader::KanjiPopup::new(kanji, anchor, pivot, self.popups));
         }
 
+        let mut kanji_action = None;
         if let (Some(popup), Some(lookup)) = (&self.kanji_popup, lookup) {
             let max_width = (ctx.content_rect().width() - 24.0).max(200.0);
             let max_height = ctx.content_rect().height() * 0.7;
@@ -1099,12 +1095,21 @@ impl Flashcards {
                 .max_width(max_width)
                 .show(&ctx, |ui| {
                     egui::ScrollArea::vertical()
+                        .id_salt(("flashcard-kanji-scroll", popup.id, popup.kanji))
                         .max_height(max_height)
                         .auto_shrink([false, true])
-                        .show(ui, |ui| reader::kanji_ui(ui, popup.kanji, &lookup.kanji, body, palette));
+                        .show(ui, |ui| {
+                            kanji_action = reader::kanji_ui(ui, popup.kanji, popup.previous(), &lookup.kanji, body, palette);
+                        });
                 });
             if !open {
                 self.kanji_popup = None;
+            }
+        }
+        if let (Some(popup), Some(act)) = (&mut self.kanji_popup, kanji_action) {
+            match act {
+                reader::KanjiAction::Open(c) => popup.push(c),
+                reader::KanjiAction::Back => popup.back(),
             }
         }
 
@@ -1293,7 +1298,7 @@ mod tests {
             };
             let mut output = ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    fc.ui(ui, &books, 1, Some(&mut tok), Some(&lookup), &settings, now_ms, 20.0, palette, false);
+                    fc.ui(ui, &books, 1, Some(&mut tok), Some(&lookup), &settings, now_ms, 20.0, reader::DEFAULT_PITCH_GAP, palette, false);
                 });
             });
             output.textures_delta.clear();
@@ -1366,7 +1371,7 @@ mod tests {
             };
             let mut output = ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    fc.ui(ui, &books, 1, Some(&mut tok), Some(&lookup), &settings, now_ms, 20.0, palette, false);
+                    fc.ui(ui, &books, 1, Some(&mut tok), Some(&lookup), &settings, now_ms, 20.0, reader::DEFAULT_PITCH_GAP, palette, false);
                 });
             });
             output.textures_delta.clear();

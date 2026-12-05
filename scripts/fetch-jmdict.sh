@@ -34,45 +34,58 @@ if [ "${1:-}" = "--update" ]; then
 version=$version
 sha256=$(sha256 "$out/jmdict-eng-$version.json.tgz")
 kanjidic_sha256=$(sha256 "$out/kanjidic2-en-$version.json.tgz")
+kanjium_commit=$(lock_value kanjium_commit)
+kanjium_sha256=$(lock_value kanjium_sha256)
+kanjivg_version=$(lock_value kanjivg_version)
+kanjivg_asset=$(lock_value kanjivg_asset)
+kanjivg_sha256=$(lock_value kanjivg_sha256)
 EOF
   echo "jmdict.lock: ${previous:-none} -> $version"
 fi
 
 version=$(lock_value version)
-# Extracted files are only made again for another release, or when the script making them changed
-up_to_date() { [ -f "$1" ] && [ "$(head -1 "$1")" = "# $2 $version" ] && [ "$1" -nt "$root/scripts/$3" ]; }
+# Extracted files are only made again for another release, or when the script making them or jmdict.lock changed
+up_to_date() { [ -f "$1" ] && [ "$(head -1 "$1")" = "# $2 $version" ] && [ "$1" -nt "$root/scripts/$3" ] && [ "$1" -nt "$lock" ]; }
 if up_to_date "$out/headwords.tsv" JMdict jmdict-headwords.py && up_to_date "$out/definitions.tsv" JMdict jmdict-definitions.py \
   && up_to_date "$out/kanji.tsv" KANJIDIC2 kanjidic.py; then
   exit 0
 fi
 
-# fetch <file prefix> <expected SHA-256>: the archive's path, downloaded and checked
-fetch() {
-  local archive="$out/$1-$version.json.tgz"
-  if [ ! -f "$archive" ] || [ "$(sha256 "$archive")" != "$2" ]; then
-    echo "Downloading $1 $version" >&2
-    curl -fsSL -o "$archive.part" "$(url "$version" "$1")"
+# fetch_file <filename> <url> <expected SHA-256> <cleanup glob>: path, downloaded and checked
+fetch_file() {
+  local dest="$out/$1"
+  if [ ! -f "$dest" ] || [ "$(sha256 "$dest")" != "$3" ]; then
+    echo "Downloading $1" >&2
+    curl -fsSL -o "$dest.part" "$2"
     local actual
-    actual=$(sha256 "$archive.part")
-    if [ "$actual" != "$2" ]; then
-      rm -f "$archive.part"
-      echo "$1 $version: SHA-256 is $actual, jmdict.lock expects $2" >&2
+    actual=$(sha256 "$dest.part")
+    if [ "$actual" != "$3" ]; then
+      rm -f "$dest.part"
+      echo "$1: SHA-256 is $actual, jmdict.lock expects $3" >&2
       exit 1
     fi
-    mv "$archive.part" "$archive"
+    mv "$dest.part" "$dest"
   fi
-  # Keep only the pinned archive
-  find "$out" -name "$1-*.json.tgz" ! -name "$(basename "$archive")" -delete
-  echo "$archive"
+  find "$out" -name "$4" ! -name "$(basename "$dest")" -delete
+  echo "$dest"
 }
-# extract <archive> <script> <output>
+# extract <archive> <script> <output> [extra args...]
 extract() {
-  tar -xzOf "$1" | python3 -I "$root/scripts/$2" "$version" > "$out/$3.part"
-  mv "$out/$3.part" "$out/$3"
+  local archive="$1" script="$2" output="$3"
+  shift 3
+  tar -xzOf "$archive" | python3 -I "$root/scripts/$script" "$version" "$@" > "$out/$output.part"
+  mv "$out/$output.part" "$out/$output"
 }
 
-jmdict=$(fetch jmdict-eng "$(lock_value sha256)")
-kanjidic=$(fetch kanjidic2-en "$(lock_value kanjidic_sha256)")
+kanjium_commit=$(lock_value kanjium_commit)
+kanjivg_version=$(lock_value kanjivg_version)
+kanjivg_asset=$(lock_value kanjivg_asset)
+
+jmdict=$(fetch_file "jmdict-eng-$version.json.tgz" "$(url "$version" jmdict-eng)" "$(lock_value sha256)" "jmdict-eng-*.json.tgz")
+kanjidic=$(fetch_file "kanjidic2-en-$version.json.tgz" "$(url "$version" kanjidic2-en)" "$(lock_value kanjidic_sha256)" "kanjidic2-en-*.json.tgz")
+kanjium=$(fetch_file "accents-$kanjium_commit.txt" "https://raw.githubusercontent.com/mifunetoshiro/kanjium/$kanjium_commit/data/source_files/raw/accents.txt" "$(lock_value kanjium_sha256)" "accents-*.txt")
+kanjivg=$(fetch_file "kanjivg-$kanjivg_version.zip" "https://github.com/KanjiVG/kanjivg/releases/download/$kanjivg_version/$kanjivg_asset" "$(lock_value kanjivg_sha256)" "kanjivg-*.zip")
+
 extract "$jmdict" jmdict-headwords.py headwords.tsv
-extract "$jmdict" jmdict-definitions.py definitions.tsv
-extract "$kanjidic" kanjidic.py kanji.tsv
+extract "$jmdict" jmdict-definitions.py definitions.tsv --accents "$kanjium"
+extract "$kanjidic" kanjidic.py kanji.tsv --kanjivg "$kanjivg"

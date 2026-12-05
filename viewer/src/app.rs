@@ -191,6 +191,7 @@ pub struct ViewerApp {
     reader_vertical: bool,
     reader_paginate: bool,
     reader_highlight: bool,
+    reader_pitch_gap: f32,
     /// Where the reader was left in each book, by book id
     reader_books: BTreeMap<u64, BookReaderState>,
     /// The view showing, as saved
@@ -333,6 +334,7 @@ impl ViewerApp {
             reader_vertical: reader::DEFAULT_VERTICAL,
             reader_paginate: reader::DEFAULT_PAGINATE,
             reader_highlight: reader::DEFAULT_HIGHLIGHT,
+            reader_pitch_gap: reader::DEFAULT_PITCH_GAP,
             reader_books: BTreeMap::new(),
             view_state: ViewState::default(),
             settings_modified: 0,
@@ -551,6 +553,7 @@ impl ViewerApp {
                 self.reader_vertical = state.reader_vertical;
                 self.reader_paginate = state.reader_paginate;
                 self.reader_highlight = state.reader_highlight;
+                self.reader_pitch_gap = state.reader_pitch_gap.clamp(*reader::PITCH_GAPS.start(), *reader::PITCH_GAPS.end());
                 self.reader_books = state.reader_books.clone();
                 self.settings_modified = state.settings_modified;
                 self.stamped_settings = Some(SettingsRecord::of(&state));
@@ -951,6 +954,7 @@ impl ViewerApp {
             reader_vertical: self.reader_vertical,
             reader_paginate: self.reader_paginate,
             reader_highlight: self.reader_highlight,
+            reader_pitch_gap: self.reader_pitch_gap,
             srs: self.srs_settings,
             settings_modified: self.settings_modified,
             reader_books: self.reader_books.clone(),
@@ -1002,6 +1006,7 @@ impl ViewerApp {
             reader_vertical: self.reader_vertical,
             reader_paginate: self.reader_paginate,
             reader_highlight: self.reader_highlight,
+            reader_pitch_gap: self.reader_pitch_gap,
             srs: self.edited_srs_settings,
         }
     }
@@ -1123,6 +1128,7 @@ impl ViewerApp {
             self.reader_vertical = state.reader_vertical;
             self.reader_paginate = state.reader_paginate;
             self.reader_highlight = state.reader_highlight;
+            self.reader_pitch_gap = state.reader_pitch_gap.clamp(*reader::PITCH_GAPS.start(), *reader::PITCH_GAPS.end());
             self.settings_modified = state.settings_modified;
             self.stamped_settings = Some(self.synced_settings());
         }
@@ -1262,6 +1268,7 @@ impl ViewerApp {
     }
 
     fn settings_window(&mut self, ctx: &egui::Context, palette: Palette) {
+        let mut numeric_rects = Vec::new();
         let mut open = self.show_settings;
         egui::Window::new("Settings")
             .open(&mut open)
@@ -1273,12 +1280,15 @@ impl ViewerApp {
             .show(ctx, |ui| {
                 // Slider tracks use the control fill, which is white on the white window
                 ui.visuals_mut().widgets.inactive.bg_fill = palette.separator;
-                ui.spacing_mut().slider_width = (ui.available_width() - 90.0).clamp(120.0, 240.0);
+                ui.spacing_mut().slider_width = (ui.available_width() - 105.0).clamp(110.0, 230.0);
                 // The settings scroll when the screen is too short for them (phones), under the title and above the
                 // buttons, which stay in view. egui's own window scrolling left the end of the settings out of reach
                 // on phones.
                 let max_height = (ctx.content_rect().height() - 170.0).max(120.0);
-                egui::ScrollArea::vertical().max_height(max_height).auto_shrink([false, true]).show(ui, |ui| self.settings_ui(ui, palette));
+                egui::ScrollArea::vertical()
+                    .max_height(max_height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| self.settings_ui(ui, palette, &mut numeric_rects));
                 ui.separator();
                 ui.horizontal(|ui| {
                     if ui.button("Restore defaults").clicked() {
@@ -1288,6 +1298,7 @@ impl ViewerApp {
                         self.reader_vertical = reader::DEFAULT_VERTICAL;
                         self.reader_paginate = reader::DEFAULT_PAGINATE;
                         self.reader_highlight = reader::DEFAULT_HIGHLIGHT;
+                        self.reader_pitch_gap = reader::DEFAULT_PITCH_GAP;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(theme::primary_button("Done", palette)).clicked() {
@@ -1297,18 +1308,53 @@ impl ViewerApp {
                 });
             });
         self.show_settings &= open;
+        if !self.show_settings {
+            numeric_rects.clear();
+        }
+        platform::set_numeric_input_rects(&numeric_rects, ctx.zoom_factor());
     }
 
     /// The settings, in the settings window.
-    fn settings_ui(&mut self, ui: &mut Ui, palette: Palette) {
+    fn settings_ui(&mut self, ui: &mut Ui, palette: Palette, numeric_rects: &mut Vec<(egui::Rect, bool)>) {
         let s = &mut self.edited_settings;
         let note = |ui: &mut Ui, text: &str| {
             ui.label(RichText::new(text).small().color(palette.secondary_text));
             ui.add_space(4.0);
         };
         ui.label("Reader font size");
-        ui.add(egui::Slider::new(&mut self.reader_font_size, reader::FONT_SIZES).suffix(" pt").fixed_decimals(0));
+        let mut font_size = round_decimals(f64::from(self.reader_font_size), 0);
+        if numeric_slider(
+            ui,
+            "reader-font-size",
+            &mut font_size,
+            f64::from(*reader::FONT_SIZES.start())..=f64::from(*reader::FONT_SIZES.end()),
+            1.0,
+            0,
+            "pt",
+            palette,
+            numeric_rects,
+        ) {
+            self.reader_font_size = font_size as f32;
+        }
         note(ui, "In the reader, you can also pinch, or scroll with Shift held down.");
+
+        ui.label("Intonation gap");
+        let mut pitch_gap = round_decimals(f64::from(self.reader_pitch_gap), 2);
+        if numeric_slider(
+            ui,
+            "reader-pitch-gap",
+            &mut pitch_gap,
+            f64::from(*reader::PITCH_GAPS.start())..=f64::from(*reader::PITCH_GAPS.end()),
+            0.01,
+            2,
+            "×",
+            palette,
+            numeric_rects,
+        ) {
+            self.reader_pitch_gap = pitch_gap as f32;
+        }
+        note(ui, "Space above kana before pitch-accent lines, as a share of the font size.");
+
         ui.label("Reader text direction");
         ui.horizontal(|ui| {
             ui.radio_value(&mut self.reader_vertical, true, "Vertical (縦書き)");
@@ -1322,15 +1368,21 @@ impl ViewerApp {
         ui.separator();
 
         ui.label("Coverage target");
-        ui.add(egui::Slider::new(&mut s.target_percentage, 50.0..=100.0).suffix(" %").fixed_decimals(1));
+        numeric_slider(ui, "coverage-target", &mut s.target_percentage, 50.0..=100.0, 0.1, 1, "%", palette, numeric_rects);
         note(ui, "Each chapter's list stops once its words cover this share of the chapter's words.");
 
         ui.label("Minimum occurrences in the book");
-        ui.add(egui::Slider::new(&mut s.min_book_count, 1..=20));
+        let mut min_count = s.min_book_count as f64;
+        if numeric_slider(ui, "min-book-count", &mut min_count, 1.0..=20.0, 1.0, 0, "", palette, numeric_rects) {
+            s.min_book_count = min_count.round() as usize;
+        }
         note(ui, "Words that appear fewer times in the whole book are left out.");
 
         ui.label("Minimum chapters in the book");
-        ui.add(egui::Slider::new(&mut s.min_chapters, 1..=20));
+        let mut min_chapters = s.min_chapters as f64;
+        if numeric_slider(ui, "min-chapters", &mut min_chapters, 1.0..=20.0, 1.0, 0, "", palette, numeric_rects) {
+            s.min_chapters = min_chapters.round() as usize;
+        }
         note(ui, "Words found in fewer chapters are left out, so that a word repeated in a single scene is not listed.");
 
         ui.checkbox(&mut s.hide_previous_words, "Only words new to the book");
@@ -1344,21 +1396,24 @@ impl ViewerApp {
 
         ui.separator();
         ui.label("SRS Flashcards");
-        let mut retention_pct = self.edited_srs_settings.target_retention * 100.0;
-        if ui
-            .add(egui::Slider::new(&mut retention_pct, 70.0..=95.0).suffix(" %").fixed_decimals(0))
-            .changed()
-        {
+        let mut retention_pct = (self.edited_srs_settings.target_retention * 100.0).round();
+        if numeric_slider(ui, "srs-retention", &mut retention_pct, 70.0..=95.0, 1.0, 0, "%", palette, numeric_rects) {
             self.edited_srs_settings.target_retention = (retention_pct / 100.0).clamp(0.70, 0.95);
         }
         note(ui, "Target recall probability (80–85% keeps reviews light while reading reinforces words).");
 
         ui.label("Daily review budget");
-        ui.add(egui::Slider::new(&mut self.edited_srs_settings.daily_budget, 50..=500));
+        let mut daily_budget = self.edited_srs_settings.daily_budget as f64;
+        if numeric_slider(ui, "srs-daily-budget", &mut daily_budget, 50.0..=500.0, 1.0, 0, "", palette, numeric_rects) {
+            self.edited_srs_settings.daily_budget = daily_budget.round() as usize;
+        }
         note(ui, "Target total reviews per day used by the damped new-word pacing controller.");
 
         ui.label("Max new words per day");
-        ui.add(egui::Slider::new(&mut self.edited_srs_settings.max_new_per_day, 5..=100));
+        let mut max_new = self.edited_srs_settings.max_new_per_day as f64;
+        if numeric_slider(ui, "srs-max-new", &mut max_new, 5.0..=100.0, 1.0, 0, "", palette, numeric_rects) {
+            self.edited_srs_settings.max_new_per_day = max_new.round() as usize;
+        }
         let now_ms = crate::state::now_millis();
         let today = srs::study_day(now_ms);
         let preview_states = srs::replay(&self.reviews, &self.edited_srs_settings);
@@ -1626,6 +1681,7 @@ impl ViewerApp {
             &self.srs_settings,
             now_ms,
             self.reader_font_size,
+            self.reader_pitch_gap,
             palette,
             self.show_settings,
         ) {
@@ -1797,7 +1853,16 @@ impl ViewerApp {
                 timeline::note(format!("reader: chapter tokenized in {:.0} ms", timeline::since(started)));
             }
         }
-        let response = reader.ui(ui, self.lookup.as_ref(), &mut self.reader_font_size, self.reader_vertical, self.reader_paginate, self.reader_highlight, palette);
+        let response = reader.ui(
+            ui,
+            self.lookup.as_ref(),
+            &mut self.reader_font_size,
+            self.reader_vertical,
+            self.reader_paginate,
+            self.reader_highlight,
+            self.reader_pitch_gap,
+            palette,
+        );
         let chapter = response.chapter.unwrap_or(chapter);
         let settled = reader.settled_place(ui.ctx()).map(|place| (reader.book, place));
         if let Some(book) = book.filter(|_| chapter != reader.chapter) {
@@ -2312,6 +2377,98 @@ fn button_width(ui: &Ui, text: &str, size: Option<f32>, min: f32) -> f32 {
     (text + 2.0 * ui.spacing().button_padding.x).max(min)
 }
 
+fn round_decimals(value: f64, decimals: usize) -> f64 {
+    let scale = 10f64.powi(decimals as i32);
+    (value * scale).round() / scale
+}
+
+/// A slider paired with a direct `TextEdit` numeric box so tapping the value on mobile touchscreens
+/// focuses `eframe`'s `text_agent` immediately and opens the numeric/decimal virtual keyboard.
+#[allow(clippy::too_many_arguments)]
+fn numeric_slider(
+    ui: &mut Ui,
+    id_salt: &str,
+    value: &mut f64,
+    range: std::ops::RangeInclusive<f64>,
+    step: f64,
+    decimals: usize,
+    suffix: &str,
+    palette: Palette,
+    numeric_rects: &mut Vec<(egui::Rect, bool)>,
+) -> bool {
+    let initial = round_decimals(*value, decimals);
+    *value = initial;
+    let edit_id = ui.make_persistent_id(("num-edit", id_salt));
+    let formatted = format!("{:.*}", decimals, *value);
+    let has_focus = ui.memory(|m| m.has_focus(edit_id));
+    let mut buf = if has_focus {
+        ui.data_mut(|d| d.get_temp::<String>(edit_id)).unwrap_or_else(|| formatted.clone())
+    } else {
+        ui.data_mut(|d| d.remove::<String>(edit_id));
+        formatted
+    };
+
+    ui.horizontal(|ui| {
+        let slider_resp = ui.add(
+            egui::Slider::new(value, range.clone())
+                .show_value(false)
+                .step_by(step)
+                .clamping(egui::SliderClamping::Edits),
+        );
+        let edit_resp = ui.add(
+            egui::TextEdit::singleline(&mut buf)
+                .id(edit_id)
+                .desired_width(48.0)
+                .align(egui::Align2::RIGHT_CENTER),
+        );
+        if !suffix.is_empty() {
+            ui.label(RichText::new(suffix).color(palette.secondary_text));
+        }
+        numeric_rects.push((edit_resp.rect, decimals > 0));
+
+        if slider_resp.changed() {
+            *value = round_decimals(value.clamp(*range.start(), *range.end()), decimals);
+            ui.data_mut(|d| d.remove::<String>(edit_id));
+            if edit_resp.has_focus() {
+                edit_resp.surrender_focus();
+            }
+        } else {
+            if edit_resp.gained_focus() {
+                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), edit_id) {
+                    let ccursor_range = egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(buf.chars().count()),
+                    );
+                    state.cursor.set_char_range(Some(ccursor_range));
+                    state.store(ui.ctx(), edit_id);
+                }
+            }
+            let normalized = buf.trim().replace(',', ".");
+            if edit_resp.changed() {
+                ui.data_mut(|d| d.insert_temp(edit_id, buf.clone()));
+                if let Ok(parsed) = normalized.parse::<f64>() {
+                    if parsed.is_finite() && range.contains(&parsed) {
+                        *value = round_decimals(parsed, decimals);
+                    }
+                }
+            } else if edit_resp.has_focus() {
+                ui.data_mut(|d| d.insert_temp(edit_id, buf.clone()));
+            }
+            if edit_resp.lost_focus() {
+                ui.data_mut(|d| d.remove::<String>(edit_id));
+                if !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    if let Ok(parsed) = normalized.parse::<f64>() {
+                        if parsed.is_finite() {
+                            *value = round_decimals(parsed.clamp(*range.start(), *range.end()), decimals);
+                        }
+                    }
+                }
+            }
+        }
+    });
+    (*value - initial).abs() > 1e-9
+}
+
 /// The right end of the reader's bar, from the right: settings, then the highlight toggle.
 fn bar_buttons(ui: &mut Ui, show_settings: &mut bool, highlight: &mut bool) {
     if ui.add(egui::Button::new("⚙").min_size(egui::vec2(0.0, BAR_HEIGHT)).selected(*show_settings)).on_hover_text("Settings, with the font size and text direction").clicked() {
@@ -2783,5 +2940,66 @@ mod tests {
         assert_eq!(should_background_update("v1", Some(&Some(String::new()))), None);
         assert_eq!(should_background_update("v1", Some(&Some("v1".into()))), None);
         assert_eq!(should_background_update("v1", Some(&Some("v2".into()))), Some("v2"));
+    }
+
+    #[test]
+    fn numeric_slider_opens_ime_on_tap_and_persists_pitch_gap() {
+        let mut state = SavedState::default();
+        assert_eq!(state.reader_pitch_gap, reader::DEFAULT_PITCH_GAP);
+        state.reader_pitch_gap = 0.25;
+        let roundtrip = SavedState::load(Some(&serde_json::to_vec(&state).unwrap()));
+        assert_eq!(roundtrip.reader_pitch_gap, 0.25);
+
+        let rec = SettingsRecord::of(&state);
+        assert_eq!(rec.reader_pitch_gap, 0.25);
+
+        // Tapping the TextEdit inside numeric_slider produces platform_output.ime and keeps focus across frames
+        // even when backed by an f32 like reader_pitch_gap (0.05_f32 -> 0.05000000074505806_f64).
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let palette = Palette::of(&egui::Visuals::light());
+        let mut gap_f32: f32 = 0.05;
+        let mut run = |events: Vec<Event>| {
+            let mut rects = Vec::new();
+            let input = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(380.0, 200.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let mut val = round_decimals(f64::from(gap_f32), 2);
+                    if numeric_slider(ui, "test-gap", &mut val, 0.0..=1.0, 0.01, 2, "×", palette, &mut rects) {
+                        gap_f32 = val as f32;
+                    }
+                });
+            });
+            out.textures_delta.clear();
+            (out.platform_output.ime, rects)
+        };
+        let (ime0, rects) = run(vec![]);
+        assert!(ime0.is_none());
+        let edit_center = rects[0].0.center();
+        assert!(rects[0].1, "decimal flag should be true for 2-decimal slider");
+        // Frame 1: pointer press
+        let (ime1, _) = run(vec![
+            Event::PointerMoved(edit_center),
+            Event::PointerButton { pos: edit_center, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        ]);
+        assert!(ime1.is_some(), "pressing numeric box must emit IMEOutput");
+        // Frame 2: pointer release
+        let (ime2, _) = run(vec![
+            Event::PointerButton { pos: edit_center, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ]);
+        assert!(ime2.is_some(), "releasing numeric box must keep IMEOutput");
+        // Frames 3 & 4: idle frames must keep focus and selection intact
+        assert!(run(vec![]).0.is_some(), "frame 3 must keep IMEOutput");
+        assert!(run(vec![]).0.is_some(), "frame 4 must keep IMEOutput");
+        // Typing a value updates gap_f32
+        run(vec![
+            Event::Text("0.15".into()),
+            Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+        ]);
+        assert_eq!(gap_f32, 0.15_f32);
     }
 }

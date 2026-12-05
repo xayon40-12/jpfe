@@ -2,8 +2,9 @@
 # Prepare viewer/assets/ for the web build:
 # - the compiled UniDic dictionary, zstd-compressed (about 200 MB raw, ~35 MB compressed),
 #   with its BSD license
-# - from the JMdict and KANJIDIC2 release pinned in jmdict.lock, with their CC BY-SA 4.0 attribution:
-#   the headwords (13 MB raw, ~2 MB compressed), the reader's definitions (28 MB, ~8 MB) and kanji (0.7 MB, ~0.2 MB)
+# - from the JMdict and KANJIDIC2 release pinned in jmdict.lock, together with Kanjium pitch accent
+#   and KanjiVG kanji component trees, with their CC BY-SA attributions:
+#   the headwords (13 MB raw, ~2 MB compressed), the reader's definitions (27 MB, ~8 MB) and kanji (0.85 MB, ~0.2 MB)
 # - Noto Sans JP, since browsers do not let the page read system fonts
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -33,12 +34,21 @@ zstd -19 -q -f target/jmdict/headwords.tsv -o "$out/dict/jmdict.tsv.zst"
 zstd -19 -q -f target/jmdict/definitions.tsv -o "$out/dict/definitions.tsv.zst"
 zstd -19 -q -f target/jmdict/kanji.tsv -o "$out/dict/kanji.tsv.zst"
 jmdict_version=$(sed -n 's/^version=//p' jmdict.lock)
+kanjium_commit=$(sed -n 's/^kanjium_commit=//p' jmdict.lock)
+kanjivg_version=$(sed -n 's/^kanjivg_version=//p' jmdict.lock)
 printf '%s\n' \
   "jmdict.tsv.zst and definitions.tsv.zst are derived from JMdict, and kanji.tsv.zst from KANJIDIC2" \
   "(release $jmdict_version of https://github.com/scriptin/jmdict-simplified)," \
   "the property of the Electronic Dictionary Research and Development Group (https://www.edrdg.org/)," \
   "used in conformance with the Group's licence (https://www.edrdg.org/edrdg/licence.html):" \
   "Creative Commons Attribution-ShareAlike 4.0 International (https://creativecommons.org/licenses/by-sa/4.0/)." \
+  "" \
+  "Pitch accent data in definitions.tsv.zst is derived from Kanjium (commit $kanjium_commit of" \
+  "https://github.com/mifunetoshiro/kanjium), provided by Uros O. (CC BY-SA 4.0)." \
+  "" \
+  "Kanji component trees in kanji.tsv.zst are derived from KanjiVG (release $kanjivg_version of" \
+  "https://github.com/KanjiVG/kanjivg), copyright Ulrich Apel and contributors (http://kanjivg.tagaini.net)," \
+  "Creative Commons Attribution-ShareAlike 3.0 (https://creativecommons.org/licenses/by-sa/3.0/)." \
   > "$out/dict/JMDICT-LICENSE.txt"
 # The viewer keeps the dictionary in browser storage and downloads it again only when this changes
 cat "$out"/dict/*.zst | { command -v sha256sum >/dev/null && sha256sum || shasum -a 256; } | cut -c1-16 > "$out/dict/version.txt"

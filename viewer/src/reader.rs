@@ -12,7 +12,7 @@ use std::ops::{Range, RangeInclusive};
 use anyhow::{Context, Result};
 use egui::epaint::TextShape;
 use egui::{pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, FontId, Painter, Pos2, Rect, RichText, Sense, Ui, Vec2};
-use jpfe::dictionary::{Definitions, Kanjidic, DEFINITIONS_FILE, KANJI_FILE};
+use jpfe::dictionary::{component_meaning, Definitions, KanjiComponent, Kanjidic, DEFINITIONS_FILE, KANJI_FILE};
 use jpfe::tokenizer::{is_cjk_kanji, JapaneseTokenizer, ParsedWord, WordKind};
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +28,9 @@ pub const DEFAULT_VERTICAL: bool = true;
 pub const DEFAULT_PAGINATE: bool = true;
 /// Words are not highlighted unless the reader asks for it.
 pub const DEFAULT_HIGHLIGHT: bool = false;
+/// Space above kana before pitch-accent lines, as a share of the reading's font size.
+pub const DEFAULT_PITCH_GAP: f32 = 0.05;
+pub const PITCH_GAPS: RangeInclusive<f32> = 0.0..=1.0;
 /// Rounding of the rectangles under words (highlighted, hovered, selected), in font sizes (and in points, at
 /// least and at most).
 const WORD_RADIUS: f32 = 0.2;
@@ -287,11 +290,41 @@ struct WordPopup {
     id: u64,
 }
 
-struct KanjiPopup {
-    kanji: char,
-    anchor: Pos2,
-    pivot: Align2,
-    id: u64,
+pub(crate) struct KanjiPopup {
+    pub kanji: char,
+    pub history: Vec<char>,
+    pub anchor: Pos2,
+    pub pivot: Align2,
+    pub id: u64,
+}
+
+impl KanjiPopup {
+    pub fn new(kanji: char, anchor: Pos2, pivot: Align2, id: u64) -> Self {
+        Self { kanji, history: Vec::new(), anchor, pivot, id }
+    }
+
+    pub fn push(&mut self, kanji: char) {
+        if kanji != self.kanji {
+            self.history.push(self.kanji);
+            self.kanji = kanji;
+        }
+    }
+
+    pub fn back(&mut self) {
+        if let Some(prev) = self.history.pop() {
+            self.kanji = prev;
+        }
+    }
+
+    pub fn previous(&self) -> Option<char> {
+        self.history.last().copied()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KanjiAction {
+    Open(char),
+    Back,
 }
 
 /// What the reader asks of the app.
@@ -867,7 +900,7 @@ impl Reader {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn ui(&mut self, ui: &mut Ui, lookup: Option<&Lookup>, font_size: &mut f32, vertical: bool, paginate: bool, highlight: bool, palette: Palette) -> ReaderResponse {
+    pub fn ui(&mut self, ui: &mut Ui, lookup: Option<&Lookup>, font_size: &mut f32, vertical: bool, paginate: bool, highlight: bool, pitch_gap: f32, palette: Palette) -> ReaderResponse {
         let mut response = ReaderResponse::default();
         zoom(ui, font_size);
         let size = *font_size;
@@ -916,7 +949,7 @@ impl Reader {
             }
             None => {}
         }
-        self.popups_ui(ui.ctx(), lookup, size, palette);
+        self.popups_ui(ui.ctx(), lookup, size, pitch_gap, palette);
         response
     }
 
@@ -1258,7 +1291,7 @@ impl Reader {
         })
     }
 
-    fn popups_ui(&mut self, ctx: &egui::Context, lookup: Option<&Lookup>, size: f32, palette: Palette) {
+    fn popups_ui(&mut self, ctx: &egui::Context, lookup: Option<&Lookup>, size: f32, pitch_gap: f32, palette: Palette) {
         let body = popup_body(size);
         let max_width = (ctx.content_rect().width() - 24.0).max(200.0);
         let max_height = ctx.content_rect().height() * 0.7;
@@ -1283,7 +1316,7 @@ impl Reader {
                     // scrolling always takes the maximum height)
                     egui::ScrollArea::vertical().max_height(max_height).auto_shrink([false, true]).show(ui, |ui| {
                         let used = lookup.map(|l| self.usage_of(popup.word, l));
-                        kanji = word_ui(ui, &word.parsed, surface, lookup, used.as_ref(), WordDisplay::InContext, body, palette);
+                        kanji = word_ui(ui, &word.parsed, surface, lookup, used.as_ref(), WordDisplay::InContext, body, pitch_gap, palette);
                     });
                 });
             self.word_popup_rect = shown.map(|s| s.response.rect);
@@ -1304,9 +1337,10 @@ impl Reader {
                 } else {
                     (rect.left_bottom() + vec2(0.0, 8.0), Align2::LEFT_TOP)
                 };
-                self.kanji_popup = Some(KanjiPopup { kanji, anchor, pivot, id: self.popups });
+                self.kanji_popup = Some(KanjiPopup::new(kanji, anchor, pivot, self.popups));
             }
         }
+        let mut kanji_action = None;
         if let (Some(popup), Some(lookup)) = (&self.kanji_popup, lookup) {
             let mut open = true;
             egui::Window::new("Kanji")
@@ -1320,12 +1354,21 @@ impl Reader {
                 .max_width(max_width)
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical()
+                        .id_salt(("kanji-scroll", popup.id, popup.kanji))
                         .max_height(max_height)
                         .auto_shrink([false, true])
-                        .show(ui, |ui| kanji_ui(ui, popup.kanji, &lookup.kanji, body, palette));
+                        .show(ui, |ui| {
+                            kanji_action = kanji_ui(ui, popup.kanji, popup.previous(), &lookup.kanji, body, palette);
+                        });
                 });
             if !open {
                 self.kanji_popup = None;
+            }
+        }
+        if let (Some(popup), Some(action)) = (&mut self.kanji_popup, kanji_action) {
+            match action {
+                KanjiAction::Open(c) => popup.push(c),
+                KanjiAction::Back => popup.back(),
             }
         }
     }
@@ -1354,7 +1397,7 @@ fn kanji_links(ui: &mut Ui, word: &str, size: f32, lookup: Option<&Lookup>, pale
 
 /// Width of the word and kanji windows, in their font sizes.
 const WORD_POPUP_WIDTH: f32 = 20.0;
-pub(crate) const KANJI_POPUP_WIDTH: f32 = 16.0;
+pub(crate) const KANJI_POPUP_WIDTH: f32 = 18.5;
 
 /// Font size of the word and kanji windows, for a reader font of `size`.
 pub(crate) fn popup_body(size: f32) -> f32 {
@@ -1420,6 +1463,201 @@ pub(crate) fn readings_parts<'a>(readings: &[&'a str], palette: Palette) -> Vec<
     parts
 }
 
+const COMBINING_KANA: &str = "ゃゅょぁぃぅぇぉゎャュョァィゥェォヮヵヶ";
+
+/// Split a kana reading into mora ranges (in character indices).
+fn split_morae(reading: &str) -> Vec<Range<usize>> {
+    let mut morae: Vec<Range<usize>> = Vec::new();
+    for (idx, ch) in reading.chars().enumerate() {
+        if idx == 0 || !COMBINING_KANA.contains(ch) {
+            morae.push(idx..idx + 1);
+        } else if let Some(last) = morae.last_mut() {
+            last.end = idx + 1;
+        }
+    }
+    morae
+}
+
+fn pitch_pattern_name(pitch: u8, morae: usize) -> &'static str {
+    match pitch {
+        0 => "heiban",
+        1 => "atamadaka",
+        p if p as usize == morae => "odaka",
+        _ => "nakadaka",
+    }
+}
+
+fn pitch_tooltip(pitch: u8, morae: usize) -> String {
+    format!("Pitch accent: {pitch} ({})", pitch_pattern_name(pitch, morae))
+}
+
+/// X bounds `[left, right]` in galley-local coordinates for each mora in `morae`.
+fn mora_x_bounds(galley: &egui::Galley, reading: &str, morae: &[Range<usize>]) -> Vec<(f32, f32)> {
+    let char_count = reading.chars().count();
+    let total_w = galley.size().x;
+    if let Some(row) = galley.rows.first() {
+        if row.row.glyphs.len() == char_count {
+            return morae
+                .iter()
+                .map(|m| {
+                    let first = &row.row.glyphs[m.start];
+                    let last = &row.row.glyphs[m.end - 1];
+                    let left = row.pos.x + first.pos.x;
+                    let right = row.pos.x + last.pos.x + last.advance_width;
+                    (left, right)
+                })
+                .collect();
+        }
+    }
+    let step = if char_count == 0 { 0.0 } else { total_w / char_count as f32 };
+    morae.iter().map(|m| (m.start as f32 * step, m.end as f32 * step)).collect()
+}
+
+/// Top padding to reserve above every item in a reading row so `em_top - gap - tick` never clips.
+fn pitch_row_pad(ui: &Ui, size: f32, has_pitch_line: bool, pitch_gap: f32, color: Color32) -> f32 {
+    if !has_pitch_line {
+        return 0.0;
+    }
+    let ref_galley = ui.painter().layout_no_wrap("あ".to_string(), FontId::proportional(size), color);
+    let ref_baseline = ref_galley
+        .rows
+        .first()
+        .and_then(|row| row.row.glyphs.first().map(|g| row.pos.y + g.pos.y));
+    let em_top_offset = ref_baseline.map_or(0.0, |b| b - 0.86 * size);
+    let gap = pitch_gap.clamp(0.0, 1.0) * size;
+    let tick = (size * 0.26).max(3.0);
+    let stroke_w = (size * 0.095).clamp(1.2, 2.8);
+    let needed_above_em_top = gap + tick + stroke_w * 0.5 + 1.5;
+    (needed_above_em_top - em_top_offset.max(0.0)).max(0.0)
+}
+
+/// Draw one reading token (`prefix + reading + suffix`) with Form A pitch accent overlines.
+#[allow(clippy::too_many_arguments)]
+fn pitched_reading_ui(
+    ui: &mut Ui,
+    prefix: &str,
+    reading: &str,
+    pitch: Option<u8>,
+    suffix: &str,
+    size: f32,
+    pitch_pad: f32,
+    pitch_gap: f32,
+    reading_color: Color32,
+    palette: Palette,
+) {
+    let font = FontId::proportional(size);
+    let prefix_galley = (!prefix.is_empty()).then(|| ui.painter().layout_no_wrap(prefix.to_string(), font.clone(), palette.secondary_text));
+    let reading_galley = ui.painter().layout_no_wrap(reading.to_string(), font.clone(), reading_color);
+    let suffix_galley = (!suffix.is_empty()).then(|| ui.painter().layout_no_wrap(suffix.to_string(), font, palette.secondary_text));
+
+    let text_h = reading_galley
+        .size()
+        .y
+        .max(prefix_galley.as_ref().map_or(0.0, |g| g.size().y))
+        .max(suffix_galley.as_ref().map_or(0.0, |g| g.size().y));
+    let prefix_w = prefix_galley.as_ref().map_or(0.0, |g| g.size().x);
+    let suffix_w = suffix_galley.as_ref().map_or(0.0, |g| g.size().x);
+    let total_w = prefix_w + reading_galley.size().x + suffix_w;
+
+    let (rect, response) = ui.allocate_exact_size(vec2(total_w, pitch_pad + text_h), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let mut x = rect.left();
+        let text_top = rect.top() + pitch_pad;
+        if let Some(g) = prefix_galley {
+            let w = g.size().x;
+            painter.galley(pos2(x, text_top), g, palette.secondary_text);
+            x += w;
+        }
+        let reading_pos = pos2(x, text_top);
+        let morae = split_morae(reading);
+        let mora_x = pitch.filter(|_| !morae.is_empty()).map(|_| mora_x_bounds(&reading_galley, reading, &morae));
+        let baseline = reading_galley
+            .rows
+            .first()
+            .and_then(|row| row.row.glyphs.first().map(|g| row.pos.y + g.pos.y));
+        let rw = reading_galley.size().x;
+        painter.galley(reading_pos, reading_galley, reading_color);
+        x += rw;
+
+        if let (Some(pitch), Some(mora_x)) = (pitch, mora_x) {
+            let em_top = reading_pos.y + baseline.map_or(0.0, |b| b - 0.86 * size);
+            let gap = pitch_gap.clamp(0.0, 1.0) * size;
+            let tick = (size * 0.26).max(3.0);
+            let y_low = em_top - gap;
+            let y_high = y_low - tick;
+            let stroke = egui::Stroke::new((size * 0.095).clamp(1.2, 2.8), reading_color);
+            let p = (pitch as usize).min(mora_x.len());
+            let points = if p == 0 {
+                if mora_x.len() >= 2 {
+                    let x_start = reading_pos.x + mora_x[1].0;
+                    let x_end = reading_pos.x + mora_x.last().unwrap().1;
+                    vec![pos2(x_start, y_low), pos2(x_start, y_high), pos2(x_end, y_high)]
+                } else {
+                    let x_end = reading_pos.x + mora_x[0].1;
+                    let hook = (size * 0.22).max(3.0);
+                    vec![pos2(x_end, y_low), pos2(x_end, y_high), pos2(x_end + hook, y_high)]
+                }
+            } else if p == 1 {
+                let x_start = reading_pos.x + mora_x[0].0;
+                let x_end = reading_pos.x + mora_x[0].1;
+                vec![pos2(x_start, y_high), pos2(x_end, y_high), pos2(x_end, y_low)]
+            } else {
+                let x_start = reading_pos.x + mora_x[1].0;
+                let x_end = reading_pos.x + mora_x[p - 1].1;
+                vec![pos2(x_start, y_low), pos2(x_start, y_high), pos2(x_end, y_high), pos2(x_end, y_low)]
+            };
+            painter.add(egui::Shape::line(points, stroke));
+        }
+
+        if let Some(g) = suffix_galley {
+            painter.galley(pos2(x, text_top), g, palette.secondary_text);
+        }
+    }
+    if let Some(pitch) = pitch {
+        let morae_count = split_morae(reading).len();
+        response.on_hover_text(pitch_tooltip(pitch, morae_count));
+    }
+}
+
+/// Render an optional leading label (`surface` or secondary `spelling`) followed by `readings` with pitch overlines.
+/// Readings with multiple pitch patterns are repeated once per pattern (Form A, no numbers).
+fn reading_row_ui<'a>(
+    ui: &mut Ui,
+    lead: Option<(&str, Color32)>,
+    readings: &[&'a str],
+    pitch_of: impl Fn(&'a str) -> &'a [u8],
+    size: f32,
+    pitch_gap: f32,
+    palette: Palette,
+) {
+    let mut items: Vec<(&'a str, Option<u8>)> = Vec::new();
+    for &r in readings {
+        let pitches = pitch_of(r);
+        if pitches.is_empty() {
+            items.push((r, None));
+        } else {
+            for &p in pitches {
+                items.push((r, Some(p)));
+            }
+        }
+    }
+    let has_pitch_line = items.iter().any(|(_, p)| p.is_some());
+    let pitch_pad = pitch_row_pad(ui, size, has_pitch_line, pitch_gap, palette.reading);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        if let Some((text, color)) = lead {
+            pitched_reading_ui(ui, "", text, None, "", size, pitch_pad, pitch_gap, color, palette);
+        }
+        let last = items.len().saturating_sub(1);
+        for (i, &(r, pitch)) in items.iter().enumerate() {
+            let prefix = if i == 0 { "【" } else { "・" };
+            let suffix = if i == last { "】" } else { "" };
+            pitched_reading_ui(ui, prefix, r, pitch, suffix, size, pitch_pad, pitch_gap, palette.reading, palette);
+        }
+    });
+}
+
 /// How [`word_ui`] presents a word's dictionary entry: in the context of a sentence (reader popup)
 /// or as a standalone dictionary entry (SRS flashcards, in dictionary order).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1456,6 +1694,7 @@ pub(crate) fn word_ui(
     used: Option<&Usage>,
     display: WordDisplay,
     body: f32,
+    pitch_gap: f32,
     palette: Palette,
 ) -> Option<char> {
     let mut clicked = None;
@@ -1495,25 +1734,13 @@ pub(crate) fn word_ui(
     });
     // Readings start on a new line; each reading stays whole
     if !readings.is_empty() {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            let parts = readings_parts(&readings, palette);
-            let mut i = 0;
-            while i < parts.len() {
-                // A reading with the bracket or separator before it, and the closing bracket after the last one
-                let end = if i + 3 == parts.len() { parts.len() } else { (i + 2).min(parts.len()) };
-                let job = colored(ui, &parts[i..end], body * 1.1, false);
-                ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend));
-                i = end;
-            }
-        });
+        reading_row_ui(ui, None, &readings, |r| entries.first().map_or(&[][..], |e| e.pitch_for(r)), body * 1.1, pitch_gap, palette);
     }
     if display == WordDisplay::InContext {
         // A counter: the number it counts as the text writes it, read as a whole (一つ【ひとつ】)
         if let Some(reading) = &word.written_reading {
-            let mut parts = vec![(surface, ui.visuals().text_color())];
-            parts.extend(readings_parts(&[reading.as_str()], palette));
-            ui.label(colored(ui, &parts, body * 1.1, false));
+            let pitches = lookup.map(|l| l.words.pitch_for(surface, reading)).unwrap_or_default();
+            reading_row_ui(ui, Some((surface, text_color)), &[reading.as_str()], |_| &pitches, body * 1.1, pitch_gap, palette);
         }
         // What the conjugation means (passive or potential (られる), past (た)), in the color of grammar
         if !word.forms.is_empty() {
@@ -1537,11 +1764,23 @@ pub(crate) fn word_ui(
         // The first entry is the word above; the others are other words written the same way
         if i > 0 {
             let spelling = entry.spellings.first().or(entry.readings.first()).copied().unwrap_or_default();
-            let mut parts = vec![(spelling, text_color)];
-            if !entry.spellings.is_empty() {
-                parts.extend(readings_parts(&entry.readings, palette));
+            if entry.spellings.is_empty() {
+                let pitches = entry.pitch_for(spelling);
+                let pad = pitch_row_pad(ui, body, !pitches.is_empty(), pitch_gap, text_color);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    if pitches.is_empty() {
+                        pitched_reading_ui(ui, "", spelling, None, "", body, pad, pitch_gap, text_color, palette);
+                    } else {
+                        for (k, &p) in pitches.iter().enumerate() {
+                            let prefix = if k == 0 { "" } else { "・" };
+                            pitched_reading_ui(ui, prefix, spelling, Some(p), "", body, pad, pitch_gap, text_color, palette);
+                        }
+                    }
+                });
+            } else {
+                reading_row_ui(ui, Some((spelling, text_color)), &entry.readings, |r| entry.pitch_for(r), body, pitch_gap, palette);
             }
-            ui.label(colored(ui, &parts, body, false));
             if entry.spellings.len() > 1 {
                 note(ui, &format!("Also written {}", entry.spellings[1..].join("・")));
             }
@@ -1636,14 +1875,135 @@ fn short_tag(code: &str) -> Option<&'static str> {
     })
 }
 
-/// The kanji, its readings and its meanings.
-pub(crate) fn kanji_ui(ui: &mut Ui, kanji: char, kanjidic: &Kanjidic, body: f32, palette: Palette) {
+fn component_meaning_text(comp: &KanjiComponent, kanjidic: &Kanjidic) -> Option<(String, Option<String>)> {
+    let target = comp.original.unwrap_or(comp.element);
+    if let Some(entry) = kanjidic.lookup(target).filter(|k| !k.meanings.is_empty()) {
+        if entry.meanings.len() > 4 {
+            return Some((format!("{}…", entry.meanings[..4].join("; ")), Some(entry.meanings.join("; "))));
+        }
+        return Some((entry.meanings.join("; "), None));
+    }
+    component_meaning(comp.element)
+        .or_else(|| comp.original.and_then(component_meaning))
+        .map(|m| (m.to_string(), None))
+}
+
+fn component_row_ui(ui: &mut Ui, comp: &KanjiComponent, kanjidic: &Kanjidic, body: f32, palette: Palette) -> Option<char> {
+    let mut clicked = None;
+    let target = comp.original.unwrap_or(comp.element);
+    let clickable = kanjidic.lookup(target).is_some();
+    let text_color = ui.visuals().text_color();
+
+    let elem_text = RichText::new(comp.element.to_string()).size(body * 1.15);
+    if clickable {
+        let label = ui.add(egui::Label::new(elem_text.color(palette.accent)).sense(Sense::click()));
+        if label.hovered() {
+            ui.painter().hline(label.rect.x_range(), label.rect.bottom() - 1.0, egui::Stroke::new(1.0, palette.accent));
+        }
+        if label.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Show this kanji").clicked() {
+            clicked = Some(target);
+        }
+    } else {
+        ui.label(elem_text.color(text_color));
+    }
+
+    if let Some(orig) = comp.original.filter(|&o| o != comp.element) {
+        ui.label(RichText::new(format!("({orig})")).size(body * 0.85).color(palette.secondary_text));
+    }
+
+    if let Some((meaning, full_tooltip)) = component_meaning_text(comp, kanjidic) {
+        let mut job = colored(ui, &[(&meaning, text_color)], body * 0.88, false);
+        job.wrap.max_width = ui.available_width().max(body * 4.0);
+        let resp = ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Wrap));
+        if let Some(full) = full_tooltip {
+            resp.on_hover_text(full);
+        }
+    }
+    clicked
+}
+
+fn component_tree_ui(
+    ui: &mut Ui,
+    root: char,
+    components: &[KanjiComponent],
+    kanjidic: &Kanjidic,
+    body: f32,
+    palette: Palette,
+    path: &mut Vec<usize>,
+    depth: usize,
+) -> Option<char> {
+    if depth >= 8 {
+        return None;
+    }
+    let mut clicked = None;
+    for (idx, comp) in components.iter().enumerate() {
+        path.push(idx);
+        if comp.children.is_empty() {
+            let leaf_clicked = ui
+                .horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = body * 0.35;
+                    ui.add_space(ui.spacing().icon_width + ui.spacing().icon_spacing);
+                    component_row_ui(ui, comp, kanjidic, body, palette)
+                })
+                .inner;
+            clicked = clicked.or(leaf_clicked);
+        } else {
+            let id = ui.make_persistent_id(("kanji-comp", root, &*path));
+            let state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
+            let (_, header_inner, body_inner) = state
+                .show_header(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = body * 0.35;
+                        component_row_ui(ui, comp, kanjidic, body, palette)
+                    })
+                    .inner
+                })
+                .body_unindented(|ui| {
+                    let indent = body * 0.9;
+                    let left_x = ui.cursor().left() + indent * 0.45;
+                    let inner = ui.horizontal(|ui| {
+                        ui.add_space(indent);
+                        ui.vertical(|ui| component_tree_ui(ui, root, &comp.children, kanjidic, body, palette, path, depth + 1)).inner
+                    });
+                    if ui.is_rect_visible(inner.response.rect) {
+                        let r = inner.response.rect;
+                        ui.painter().vline(left_x, r.top()..=r.bottom(), egui::Stroke::new(1.0, palette.separator));
+                    }
+                    inner.inner
+                });
+            clicked = clicked.or(header_inner.inner).or(body_inner.and_then(|b| b.inner));
+        }
+        path.pop();
+    }
+    clicked
+}
+
+/// The kanji, its readings, meanings, and structural component tree.
+pub(crate) fn kanji_ui(
+    ui: &mut Ui,
+    kanji: char,
+    back: Option<char>,
+    kanjidic: &Kanjidic,
+    body: f32,
+    palette: Palette,
+) -> Option<KanjiAction> {
+    let mut action = None;
+    ui.spacing_mut().item_spacing.y = body * 0.35;
+    if let Some(prev) = back {
+        if ui
+            .small_button(RichText::new(format!("← {prev}")).size(body * 0.85))
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(format!("Back to {prev}"))
+            .clicked()
+        {
+            action = Some(KanjiAction::Back);
+        }
+    }
     let Some(k) = kanjidic.lookup(kanji) else {
         ui.label(RichText::new(kanji.to_string()).size(body * 3.0));
         ui.label(RichText::new("Not in the kanji dictionary.").size(body * 0.85).color(palette.secondary_text));
-        return;
+        return action;
     };
-    ui.spacing_mut().item_spacing.y = body * 0.35;
     ui.label(RichText::new(k.literal).size(body * 3.0));
     let details: Vec<String> = [
         k.strokes.map(|s| format!("{s} strokes")),
@@ -1722,6 +2082,15 @@ pub(crate) fn kanji_ui(ui: &mut Ui, kanji: char, kanjidic: &Kanjidic, body: f32,
             ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Wrap));
         });
     }
+    if !k.components.is_empty() {
+        ui.separator();
+        ui.label(RichText::new("Components").size(body * 0.8).color(palette.secondary_text));
+        let mut path = Vec::new();
+        if let Some(clicked) = component_tree_ui(ui, kanji, &k.components, kanjidic, body, palette, &mut path, 0) {
+            action = Some(KanjiAction::Open(clicked));
+        }
+    }
+    action
 }
 
 #[cfg(test)]
@@ -1928,7 +2297,7 @@ mod tests {
         let mut response = ReaderResponse::default();
         let mut output = ctx.run_ui(input, |ui| {
             let mut size = 20.0;
-            response = reader.ui(ui, None, &mut size, vertical, true, false, Palette::of(ui.visuals()));
+            response = reader.ui(ui, None, &mut size, vertical, true, false, DEFAULT_PITCH_GAP, Palette::of(ui.visuals()));
         });
         output.textures_delta.clear();
         response
@@ -2118,7 +2487,7 @@ mod tests {
         let mut size = 20.0;
         let input = RawInput { time: Some(1.6), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))), ..Default::default() };
         let mut output = ctx.run_ui(input, |ui| {
-            reader.ui(ui, None, &mut size, true, false, false, Palette::of(ui.visuals()));
+            reader.ui(ui, None, &mut size, true, false, false, DEFAULT_PITCH_GAP, Palette::of(ui.visuals()));
         });
         output.textures_delta.clear();
         assert_eq!(reader.anchor, anchor);
@@ -2188,7 +2557,7 @@ mod tests {
             };
             let mut output = ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    word_ui(ui, word, surface, Some(&lookup), Some(&used), display, 17.0, palette);
+                    word_ui(ui, word, surface, Some(&lookup), Some(&used), display, 17.0, DEFAULT_PITCH_GAP, palette);
                 });
             });
             output.textures_delta.clear();
@@ -2235,5 +2604,140 @@ mod tests {
 
         let dict_only = render(taberu, "食べられた", Next::after(taberu, None), WordDisplay::Dictionary);
         assert!(!dict_only.iter().any(|(t, _)| t.contains("passive") || t.contains("past")), "no conjugation in Dictionary mode: {dict_only:?}");
+    }
+
+    #[test]
+    fn splits_kana_into_morae_and_names_pitch_patterns() {
+        assert_eq!(split_morae("じょうず"), [0..2, 2..3, 3..4]);
+        assert_eq!(split_morae("きょう"), [0..2, 2..3]);
+        assert_eq!(split_morae("がっこう"), [0..1, 1..2, 2..3, 3..4]);
+        assert_eq!(split_morae("コーヒー"), [0..1, 1..2, 2..3, 3..4]);
+        assert_eq!(split_morae("はし"), [0..1, 1..2]);
+        assert_eq!(split_morae("き"), [0..1]);
+
+        assert_eq!(pitch_pattern_name(0, 3), "heiban");
+        assert_eq!(pitch_pattern_name(1, 3), "atamadaka");
+        assert_eq!(pitch_pattern_name(2, 3), "nakadaka");
+        assert_eq!(pitch_pattern_name(3, 3), "odaka");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn collect_pitch_lines(shape: &egui::epaint::Shape, color: Color32, out: &mut Vec<[Pos2; 2]>) {
+        match shape {
+            egui::epaint::Shape::LineSegment { points, stroke } if stroke.color == color => out.push(*points),
+            egui::epaint::Shape::Path(path) if path.stroke.color == egui::epaint::ColorMode::Solid(color) => {
+                for pair in path.points.windows(2) {
+                    out.push([pair[0], pair[1]]);
+                }
+            }
+            egui::epaint::Shape::Vec(shapes) => {
+                for s in shapes {
+                    collect_pitch_lines(s, color, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn word_ui_draws_pitch_accent_lines_for_pitched_words() {
+        let mut tokenizer = JapaneseTokenizer::new(None, true).unwrap();
+        let lookup = Lookup::embedded();
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let palette = Palette::of(&egui::Visuals::light());
+
+        let mut render_word = |surface: &str, pitch_gap: f32| -> (Vec<(String, f32)>, Vec<[Pos2; 2]>) {
+            let words = tokenizer.tokenize(surface).unwrap();
+            let word = &words[0];
+            let used = usage(&lookup.words, word, Next::after(word, None));
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 600.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    word_ui(ui, word, surface, Some(&lookup), Some(&used), WordDisplay::InContext, 17.0, pitch_gap, palette);
+                });
+            });
+            output.textures_delta.clear();
+            let mut texts = Vec::new();
+            let mut lines = Vec::new();
+            for clipped in &output.shapes {
+                collect_text_positions(&clipped.shape, &mut texts);
+                collect_pitch_lines(&clipped.shape, palette.reading, &mut lines);
+            }
+            (texts, lines)
+        };
+
+        for surface in ["食べる", "橋"] {
+            let (texts, lines) = render_word(surface, DEFAULT_PITCH_GAP);
+            assert!(
+                texts.iter().any(|(t, _)| t == "たべる" || t == "はし"),
+                "{surface}: expected reading text in {texts:?}"
+            );
+            assert!(
+                lines.len() >= 2,
+                "{surface}: expected pitch accent line segments, got {lines:?}"
+            );
+        }
+
+        // At 0.0 gap, the lowest pitch line point stays above the kana text baseline; at 0.5 gap it sits higher.
+        let (texts0, lines0) = render_word("食べる", 0.0);
+        let (texts5, lines5) = render_word("食べる", 0.5);
+        let max_line_y = |lines: &[[Pos2; 2]]| lines.iter().flat_map(|p| [p[0].y, p[1].y]).fold(f32::NEG_INFINITY, f32::max);
+        let reading_y0 = texts0.iter().find(|(t, _)| t == "たべる").map(|(_, y)| *y).unwrap();
+        let reading_y5 = texts5.iter().find(|(t, _)| t == "たべる").map(|(_, y)| *y).unwrap();
+        let y_low0 = max_line_y(&lines0);
+        let y_low5 = max_line_y(&lines5);
+        assert!(y_low0 < reading_y0 + 18.7 * 0.25, "0.0 gap must not drop into kana: y_low0={y_low0}, reading_y0={reading_y0}");
+        assert!(reading_y5 - y_low5 > reading_y0 - y_low0 + 4.0, "0.5 gap must sit higher above kana than 0.0 gap");
+
+        // Multi-pattern readings (かみて in 上手 has [0, 3]) repeat the reading without [0,3] numbers.
+        let (texts_multi, _) = render_word("上手", DEFAULT_PITCH_GAP);
+        assert_eq!(texts_multi.iter().filter(|(t, _)| t == "かみて").count(), 2, "expected かみて repeated twice: {texts_multi:?}");
+        assert!(!texts_multi.iter().any(|(t, _)| t.contains("[0,3]")), "no number badge expected: {texts_multi:?}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn kanji_ui_renders_component_tree_and_popup_navigates_with_back() {
+        let lookup = Lookup::embedded();
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let palette = Palette::of(&egui::Visuals::light());
+
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 600.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                kanji_ui(ui, '語', Some('言'), &lookup.kanji, 17.0, palette);
+            });
+        });
+        output.textures_delta.clear();
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_text_positions(&clipped.shape, &mut texts);
+        }
+        for expected in ["← 言", "Components", "言", "吾", "五", "口", "say; word", "five", "mouth"] {
+            assert!(
+                texts.iter().any(|(t, _)| t.contains(expected)),
+                "expected {expected:?} in kanji_ui output: {texts:?}"
+            );
+        }
+
+        let mut popup = KanjiPopup::new('語', Pos2::ZERO, Align2::LEFT_TOP, 1);
+        assert_eq!(popup.previous(), None);
+        popup.push('吾');
+        assert_eq!((popup.kanji, popup.previous()), ('吾', Some('語')));
+        popup.push('五');
+        assert_eq!((popup.kanji, popup.previous()), ('五', Some('吾')));
+        popup.back();
+        assert_eq!((popup.kanji, popup.previous()), ('吾', Some('語')));
+        popup.back();
+        assert_eq!((popup.kanji, popup.previous()), ('語', None));
     }
 }

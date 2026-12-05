@@ -31,6 +31,8 @@ pub struct SavedState {
     pub reader_paginate: bool,
     /// Every word in the reader on a fill colored by its parts
     pub reader_highlight: bool,
+    /// Space above kana before pitch-accent lines, as a share of the reading's font size
+    pub reader_pitch_gap: f32,
     /// Spaced repetition flashcard settings (retention target, daily review budget, new cap, adapted alpha)
     pub srs: SrsSettings,
     /// When the synced settings (the word-list settings, the plots' scales and the reader's settings) last
@@ -73,6 +75,7 @@ impl Default for SavedState {
             reader_vertical: reader::DEFAULT_VERTICAL,
             reader_paginate: reader::DEFAULT_PAGINATE,
             reader_highlight: reader::DEFAULT_HIGHLIGHT,
+            reader_pitch_gap: reader::DEFAULT_PITCH_GAP,
             srs: SrsSettings::default(),
             settings_modified: 0,
             reader_books: BTreeMap::new(),
@@ -100,8 +103,8 @@ impl SavedState {
     /// Whether the synced settings are all at their defaults.
     pub fn has_default_settings(&self) -> bool {
         let default = SavedState::default();
-        (self.settings, &self.log_scales, self.reader_font_size, self.reader_vertical, self.reader_paginate, self.reader_highlight, self.srs)
-            == (default.settings, &default.log_scales, default.reader_font_size, default.reader_vertical, default.reader_paginate, default.reader_highlight, default.srs)
+        (self.settings, &self.log_scales, self.reader_font_size, self.reader_vertical, self.reader_paginate, self.reader_highlight, self.reader_pitch_gap, self.srs)
+            == (default.settings, &default.log_scales, default.reader_font_size, default.reader_vertical, default.reader_paginate, default.reader_highlight, default.reader_pitch_gap, default.srs)
     }
 }
 
@@ -133,6 +136,7 @@ mod tests {
         assert_eq!(state.reader_font_size, 24.0);
         assert!(state.reader_paginate);
         assert!(!state.reader_highlight);
+        assert_eq!(state.reader_pitch_gap, reader::DEFAULT_PITCH_GAP);
         assert!(state.reader_books.is_empty());
         // The statistics, as before
         assert_eq!(state.view, ViewState::default());

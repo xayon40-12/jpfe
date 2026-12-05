@@ -159,6 +159,8 @@ mod native {
         }
         Ok(())
     }
+
+    pub fn set_numeric_input_rects(_rects: &[(egui::Rect, bool)], _zoom_factor: f32) {}
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -347,5 +349,91 @@ mod web {
         link.click();
         web_sys::Url::revoke_object_url(&url).map_err(fail)?;
         Ok(())
+    }
+
+    /// Record the screen rects of numeric `TextEdit` boxes `(rect, decimal)` and bridge mobile touch
+    /// taps synchronously to `eframe`'s hidden `text_agent` `<input>` so mobile browsers raise a numeric
+    /// or decimal virtual keyboard on the first tap.
+    pub fn set_numeric_input_rects(rects: &[(egui::Rect, bool)], zoom_factor: f32) {
+        use std::cell::{Cell, RefCell};
+        use wasm_bindgen::closure::Closure;
+
+        thread_local! {
+            static NUMERIC_RECTS: RefCell<(Vec<(egui::Rect, bool)>, f32)> = const { RefCell::new((Vec::new(), 1.0)) };
+            static BRIDGE_INSTALLED: Cell<bool> = const { Cell::new(false) };
+            static TOUCH_START: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+        }
+
+        NUMERIC_RECTS.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            guard.0.clear();
+            guard.0.extend_from_slice(rects);
+            guard.1 = zoom_factor;
+        });
+
+        let already = BRIDGE_INSTALLED.with(|b| {
+            let was = b.get();
+            if !was {
+                b.set(true);
+            }
+            was
+        });
+        if already {
+            return;
+        }
+
+        let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
+
+        let on_start = Closure::<dyn FnMut(web_sys::TouchEvent)>::new(|event: web_sys::TouchEvent| {
+            let touches = event.touches();
+            if touches.length() == 1 {
+                if let Some(t) = touches.item(0) {
+                    TOUCH_START.with(|s| s.set(Some((t.client_x(), t.client_y()))));
+                    return;
+                }
+            }
+            TOUCH_START.with(|s| s.set(None));
+        });
+        let _ = document.add_event_listener_with_callback("touchstart", on_start.as_ref().unchecked_ref());
+        on_start.forget();
+
+        let on_end = Closure::<dyn FnMut(web_sys::TouchEvent)>::new(|event: web_sys::TouchEvent| {
+            let start = TOUCH_START.with(|s| s.take());
+            let Some((sx, sy)) = start else { return };
+            let Some(touch) = event.changed_touches().item(0) else { return };
+            let (cx, cy) = (touch.client_x(), touch.client_y());
+            if (cx - sx).abs() > 12 || (cy - sy).abs() > 12 {
+                return;
+            }
+            let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
+            let Some(canvas) = document.get_element_by_id("app") else { return };
+            let Some(sibling) = canvas.next_element_sibling() else { return };
+            let Ok(input) = sibling.dyn_into::<web_sys::HtmlInputElement>() else { return };
+            let canvas_rect = canvas.get_bounding_client_rect();
+
+            let matched = NUMERIC_RECTS.with(|cell| {
+                let guard = cell.borrow();
+                let zoom = guard.1.max(0.01);
+                let pt = egui::pos2(
+                    (cx as f32 - canvas_rect.left() as f32) / zoom,
+                    (cy as f32 - canvas_rect.top() as f32) / zoom,
+                );
+                guard.0.iter().find_map(|&(r, decimal)| r.expand(4.0).contains(pt).then_some(decimal))
+            });
+
+            if let Some(decimal) = matched {
+                let _ = input.set_attribute("inputmode", if decimal { "decimal" } else { "numeric" });
+                let opts = web_sys::FocusOptions::new();
+                opts.set_prevent_scroll(true);
+                let _ = input.focus_with_options(&opts);
+            } else if input
+                .get_attribute("inputmode")
+                .is_some_and(|m| m == "decimal" || m == "numeric")
+            {
+                let _ = input.set_attribute("inputmode", "text");
+            }
+        });
+        let _ = document.add_event_listener_with_callback("touchend", on_end.as_ref().unchecked_ref());
+        on_end.forget();
     }
 }

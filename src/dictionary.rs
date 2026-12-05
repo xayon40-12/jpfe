@@ -41,7 +41,7 @@ fn find_sorted(text: &str, lines: &[u32], key: &str) -> Option<usize> {
         .ok()
 }
 
-/// The words of a `・`-separated field of spellings or readings, those followed by "*" (common words) also added
+/// The words of a `・`-separated field of spellings, those followed by "*" (common words) also added
 /// to `common`.
 fn words<'a>(field: &'a str, common: &mut Vec<&'a str>) -> Vec<&'a str> {
     field
@@ -55,6 +55,31 @@ fn words<'a>(field: &'a str, common: &mut Vec<&'a str>) -> Vec<&'a str> {
             None => w,
         })
         .collect()
+}
+
+/// The readings of a `・`-separated field (`<reading>[*][@<p1>,<p2>,...]`), returning the readings
+/// and their pitch accent numbers, while adding common readings to `common`.
+fn readings_with_pitch<'a>(field: &'a str, common: &mut Vec<&'a str>) -> (Vec<&'a str>, Vec<Vec<u8>>) {
+    let mut readings = Vec::new();
+    let mut pitch = Vec::new();
+    for token in field.split('・').filter(|w| !w.is_empty()) {
+        let (word_part, pitch_part) = token.split_once('@').unwrap_or((token, ""));
+        let reading = match word_part.strip_suffix('*') {
+            Some(word) => {
+                common.push(word);
+                word
+            }
+            None => word_part,
+        };
+        let pitches = if pitch_part.is_empty() {
+            Vec::new()
+        } else {
+            pitch_part.split(',').filter_map(|p| p.parse::<u8>().ok()).collect()
+        };
+        readings.push(reading);
+        pitch.push(pitches);
+    }
+    (readings, pitch)
 }
 
 /// The first line, which names the release: `# <name> <version>`.
@@ -82,6 +107,8 @@ pub struct Entry<'a> {
     /// Kanji spellings, the most common first (none for words only written in kana)
     pub spellings: Vec<&'a str>,
     pub readings: Vec<&'a str>,
+    /// Pitch accent downstep positions for each reading in `readings` (empty when unknown)
+    pub pitch: Vec<Vec<u8>>,
     pub senses: Vec<Sense<'a>>,
     /// Those of its spellings and readings that are common words (JMdict's priority tags: news1, ichi1, spec1…)
     pub common: Vec<&'a str>,
@@ -133,17 +160,17 @@ impl Definitions {
             .filter_map(|n| self.entries.get(n.parse::<usize>().ok()?))
             .map(|&start| {
                 let mut fields = line_at(&self.text, start).split('\t');
-                // Spellings, then readings, each followed by "*" when it is a common word
+                // Spellings, then readings (with optional @p1,p2 pitch), each followed by "*" when common
                 let mut common = Vec::new();
                 let spellings = words(fields.next().unwrap_or_default(), &mut common);
-                let readings = words(fields.next().unwrap_or_default(), &mut common);
+                let (readings, pitch) = readings_with_pitch(fields.next().unwrap_or_default(), &mut common);
                 let senses = fields
                     .map(|sense| {
                         let (tags, glosses) = sense.split_once('|').unwrap_or(("", sense));
                         Sense { tags: tags.split(',').filter(|t| !t.is_empty()).collect(), glosses }
                     })
                     .collect();
-                Entry { spellings, readings, senses, common }
+                Entry { spellings, readings, pitch, senses, common }
             })
             .collect()
     }
@@ -161,9 +188,31 @@ impl Definitions {
     pub fn tag<'a>(&'a self, code: &'a str) -> &'a str {
         self.tags.get(code).map_or(code, String::as_str)
     }
+
+    /// Pitch accent numbers for `word` read as `reading`, from the first matching entry.
+    pub fn pitch_for(&self, word: &str, reading: &str) -> Vec<u8> {
+        for entry in self.lookup(word) {
+            if entry.spellings.contains(&word) || entry.readings.contains(&word) {
+                let pitches = entry.pitch_for(reading);
+                if !pitches.is_empty() {
+                    return pitches.to_vec();
+                }
+            }
+        }
+        Vec::new()
+    }
 }
 
 impl Entry<'_> {
+    /// Pitch accent downstep positions for `reading` in this entry, or empty if unknown.
+    pub fn pitch_for(&self, reading: &str) -> &[u8] {
+        self.readings
+            .iter()
+            .position(|&r| r == reading)
+            .and_then(|i| self.pitch.get(i))
+            .map_or(&[], Vec::as_slice)
+    }
+
     /// Whether some sense of the entry is of the part of speech `pos`, as the tokenizer gives it (UniDic's `助詞`,
     /// `動詞`…, or JMdict's for a merged word); true for a part of speech JMdict does not tell apart.
     pub fn is_part_of_speech(&self, pos: &str) -> bool {
@@ -198,7 +247,16 @@ pub struct Kanjidic {
     pub version: String,
 }
 
-/// Readings and meanings of a kanji.
+/// A structural component of a kanji from KanjiVG.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KanjiComponent {
+    pub element: char,
+    /// Underlying semantic character when `element` is a variant radical (e.g. `人` for `亻`)
+    pub original: Option<char>,
+    pub children: Vec<KanjiComponent>,
+}
+
+/// Readings, meanings, and structural components of a kanji.
 #[derive(Debug, PartialEq)]
 pub struct Kanji<'a> {
     pub literal: &'a str,
@@ -216,6 +274,213 @@ pub struct Kanji<'a> {
     pub jlpt: Option<u32>,
     /// Rank among the 2,500 most used kanji in newspapers
     pub frequency: Option<u32>,
+    /// Component decomposition tree from KanjiVG (empty when atomic or unknown)
+    pub components: Vec<KanjiComponent>,
+}
+
+fn parse_component_list<'a>(rest: &mut &'a str) -> Vec<KanjiComponent> {
+    let mut list = Vec::new();
+    while !rest.is_empty() {
+        if rest.starts_with(')') {
+            break;
+        }
+        let mut chars = rest.chars();
+        let Some(element) = chars.next() else { break };
+        if matches!(element, ',' | '=' | '(' | ')') {
+            *rest = chars.as_str();
+            continue;
+        }
+        *rest = chars.as_str();
+        let original = if let Some(after_eq) = rest.strip_prefix('=') {
+            let mut eq_chars = after_eq.chars();
+            let orig = eq_chars.next().filter(|c| !matches!(c, ',' | '=' | '(' | ')'));
+            if orig.is_some() {
+                *rest = eq_chars.as_str();
+            }
+            orig
+        } else {
+            None
+        };
+        let children = if let Some(after_open) = rest.strip_prefix('(') {
+            *rest = after_open;
+            let children = parse_component_list(rest);
+            if let Some(after_close) = rest.strip_prefix(')') {
+                *rest = after_close;
+            }
+            children
+        } else {
+            Vec::new()
+        };
+        list.push(KanjiComponent { element, original, children });
+        if let Some(after_comma) = rest.strip_prefix(',') {
+            *rest = after_comma;
+        } else {
+            break;
+        }
+    }
+    list
+}
+
+/// Parse an encoded KanjiVG component tree (`elem[=orig][(child1,child2)]`).
+pub fn parse_components(field: &str) -> Vec<KanjiComponent> {
+    if field.is_empty() {
+        return Vec::new();
+    }
+    let mut rest = field;
+    parse_component_list(&mut rest)
+}
+
+/// Fallback meaning for KanjiVG radical/component glyphs that lack an entry or meaning in KANJIDIC2.
+pub fn component_meaning(c: char) -> Option<&'static str> {
+    Some(match c {
+        '亻' => "person",
+        '氵' => "water",
+        '扌' => "hand",
+        '忄' => "heart",
+        '艹' => "grass",
+        '⻌' | '辶' => "walk; road",
+        '刂' => "knife; sword",
+        '灬' => "fire",
+        '犭' | '⺨' => "dog",
+        '礻' => "altar; spirit",
+        '衤' => "clothes",
+        '攵' => "strike; tap",
+        '冖' => "cover; crown",
+        '冫' => "ice",
+        '勹' => "wrap",
+        '宀' => "roof",
+        '广' => "dotted cliff; building",
+        '厂' => "cliff",
+        '卩' | '㔾' => "seal",
+        '厶' => "private",
+        '夂' => "go slowly; winter",
+        '廴' => "long stride",
+        '廾' => "two hands",
+        '弋' => "arrow; ceremony",
+        '彐' | '⺕' => "snout; pig's head",
+        '彡' => "bristles; hair",
+        '彳' => "step; going man",
+        '虍' => "tiger stripes",
+        '隹' => "short-tailed bird",
+        '阝' | '⻖' | '⻏' => "mound; village",
+        '囗' => "enclosure",
+        '凵' => "open box",
+        '匚' => "box",
+        '冂' => "upside-down box",
+        '⺮' => "bamboo",
+        '爫' | '⺤' => "claw",
+        '⺼' => "meat; moon",
+        '⺗' => "heart (bottom)",
+        '⻞' => "food; eat",
+        '⺦' => "split wood",
+        '⺌' | '⺍' => "small; three dots",
+        '丷' | '䒑' => "horns; grass top",
+        '⺷' | '⺶' => "sheep",
+        '丿' | '㇒' => "bend; slash",
+        '丨' => "line; rod",
+        '丶' => "dot",
+        '亅' => "hook",
+        '㇆' => "hook stroke",
+        '㇁' => "curved hook",
+        '𠂉' => "reclining person",
+        '𠂊' => "wrap; person top",
+        '𠂇' => "left hand",
+        '丆' => "cliff-slash",
+        'マ' => "katakana ma shape",
+        'つ' => "three-dot crown",
+        'ヒ' => "spoon",
+        'コ' => "box corner",
+        '龰' | '歨' => "foot; stop",
+        '龶' => "three-bar stem",
+        '业' => "tuft; bush",
+        '甶' => "head; ghost top",
+        '𡗗' => "spring top",
+        '𢆉' => "sheep; dry variant",
+        '𡰪' => "flag; ruler",
+        '㐄' => "stride; opposing feet",
+        '㐭' => "granary",
+        '巜' => "stream",
+        '电' => "lightning; dragon tail",
+        '𠦝' => "sun rays; morning",
+        '𤇾' | '炏' => "double fire",
+        '夋' => "linger; walk slowly",
+        '𧘇' => "clothes bottom",
+        '夗' => "turn over; bend",
+        '𥁕' => "prisoner; vessel lid",
+        '𢆶' => "tiny; short threads",
+        '壴' => "drum",
+        '乡' => "village",
+        '犮' => "pull; dog",
+        '𬀷' => "radiant sun",
+        '菐' => "bush; thicket",
+        '𠔉' => "two hands; roll",
+        '𠫯' => "three-cluster",
+        '䏍' => "bear body",
+        '𦥯' => "mortar and hands",
+        '𦥑' => "mortar",
+        '厽' => "piled earth",
+        '堇' => "clay; violet",
+        '劦' => "cooperate; triple strength",
+        '俞' => "boat; agree",
+        '㳟' => "violent; water-rice",
+        '殸' => "musical stone; sound",
+        '甹' => "speak; graceful",
+        '㲋' => "cunning hare",
+        '龷' => "twenty; grass base",
+        '𣬉' => "fine hair",
+        '倠' => "hawk",
+        '吅' => "clamor; double mouth",
+        '㡭' => "continue",
+        '亚' => "Asia; second",
+        '夃' => "excess; step",
+        '𧶠' => "sell; barter",
+        '亩' => "field; acre",
+        '习' => "learn; wing",
+        '殹' => "medical box; strike",
+        '𥝢' => "dark grain",
+        '䩗' => "leather; bridle",
+        '㑒' => "all; gather",
+        '戋' => "small; halberd",
+        '夹' => "pinch; clamp",
+        '兹' => "this; abundant",
+        '閒' => "gap; leisure",
+        '𩵋' => "fish",
+        '处' => "place; deal with",
+        '冎' => "bone; wry mouth",
+        '𤴡' => "cloth; bolt",
+        '㕡' => "valley; gorge",
+        '𤕻' => "awake; bed",
+        '𣪘' => "stable; mortar",
+        '𪪷' => "ritual vessel",
+        '𦍒' => "sheep; reach",
+        '巂' => "swallow; mountain",
+        '䙳' => "smoke; fire-west",
+        '𣶒' => "deep water",
+        '桼' => "lacquer",
+        '歰' => "astringent; rough",
+        '巸' => "chin; bright",
+        '𦣝' => "chin",
+        '𤍾' => "hearth; fire-hands",
+        '𤆍' => "hearth; double fire",
+        '疌' => "quick; nimble",
+        '㐫' => "skull; fierce",
+        '䩻' => "horse bridle",
+        '皅' => "flower corolla",
+        '⺄' => "second; hook",
+        '𦔮' => "ear; wheel side",
+        '㒸' => "follow; attain",
+        '𠩺' => "split; regulate",
+        '𡕰' => "drum; dance",
+        '遀' => "follow",
+        '显' => "manifest; clear",
+        '駦' => "horse; soar",
+        '龹' => "roll; fist top",
+        '㕚' => "fork; claw",
+        '眔' => "eye-water; tears",
+        '𩾏' => "wind; phoenix inner",
+        '㠯' => "by means of",
+        _ => return None,
+    })
 }
 
 impl Kanjidic {
@@ -242,7 +507,9 @@ impl Kanjidic {
         };
         let (on, kun, nanori, meanings) = (list("、"), list("、"), list("、"), list("; "));
         let mut number = || fields.next().and_then(|f| f.parse().ok());
-        Some(Kanji { literal, on, kun, nanori, meanings, strokes: number(), grade: number(), jlpt: number(), frequency: number() })
+        let (strokes, grade, jlpt, frequency) = (number(), number(), number(), number());
+        let components = parse_components(fields.next().unwrap_or_default());
+        Some(Kanji { literal, on, kun, nanori, meanings, strokes, grade, jlpt, frequency, components })
     }
 }
 
@@ -295,7 +562,11 @@ mod tests {
     #[test]
     fn finds_kanji() {
         let kanjidic = Kanjidic::parse(
-            "# KANJIDIC2 1.0\n上\tジョウ、ショウ\tうえ、-うえ、あ.げる\t\tabove; up\t3\t1\t4\t35\n生\tセイ\tい.きる\t\tlife\t5\t\t\t\n",
+            "# KANJIDIC2 1.0\n\
+            上\tジョウ、ショウ\tうえ、-うえ、あ.げる\t\tabove; up\t3\t1\t4\t35\n\
+            休\tキュウ\tやす.む\t\trest\t6\t1\t4\t499\t亻=人,木\n\
+            生\tセイ\tい.きる\t\tlife\t5\t\t\t\n\
+            語\tゴ\tかた.る\t\tword\t14\t2\t4\t301\t言(口),吾(五(二),口)\n",
         )
         .unwrap();
         let up = kanjidic.lookup('上').unwrap();
@@ -304,8 +575,63 @@ mod tests {
         assert!(up.nanori.is_empty());
         assert_eq!(up.meanings, ["above", "up"]);
         assert_eq!((up.strokes, up.grade, up.jlpt, up.frequency), (Some(3), Some(1), Some(4), Some(35)));
+        assert!(up.components.is_empty());
         assert_eq!(kanjidic.lookup('生').unwrap().grade, None);
         assert!(kanjidic.lookup('下').is_none());
+
+        let word = kanjidic.lookup('語').unwrap();
+        assert_eq!(
+            word.components,
+            vec![
+                KanjiComponent {
+                    element: '言',
+                    original: None,
+                    children: vec![KanjiComponent { element: '口', original: None, children: vec![] }],
+                },
+                KanjiComponent {
+                    element: '吾',
+                    original: None,
+                    children: vec![
+                        KanjiComponent {
+                            element: '五',
+                            original: None,
+                            children: vec![KanjiComponent { element: '二', original: None, children: vec![] }],
+                        },
+                        KanjiComponent { element: '口', original: None, children: vec![] },
+                    ],
+                },
+            ]
+        );
+        let rest = kanjidic.lookup('休').unwrap();
+        assert_eq!(
+            rest.components,
+            vec![
+                KanjiComponent { element: '亻', original: Some('人'), children: vec![] },
+                KanjiComponent { element: '木', original: None, children: vec![] },
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_pitch_accents_and_stays_compatible_without_them() {
+        let definitions = Definitions::parse(
+            "# JMdict 1.0\n#tags\tn=noun\n\
+            橋*\tはし*@2・きょう@1\tn|bridge\n\
+            箸*\tはし*@1\tn|chopsticks\n\
+            端*\tはし*@0,2\tn|edge\n\
+            古い*\tふるい*\tadj-i|old\n\
+            #index\nきょう\t0\nはし\t0,1,2\nふるい\t3\n古い\t3\n橋\t0\n端\t2\n箸\t1\n",
+        )
+        .unwrap();
+        let bridge = &definitions.lookup("橋")[0];
+        assert_eq!(bridge.readings, ["はし", "きょう"]);
+        assert_eq!(bridge.common, ["橋", "はし"]);
+        assert_eq!(bridge.pitch_for("はし"), &[2]);
+        assert_eq!(bridge.pitch_for("きょう"), &[1]);
+        assert_eq!(bridge.pitch_for("unknown"), &[] as &[u8]);
+        assert_eq!(definitions.pitch_for("箸", "はし"), vec![1]);
+        assert_eq!(definitions.pitch_for("端", "はし"), vec![0, 2]);
+        assert!(definitions.lookup("ふるい")[0].pitch_for("ふるい").is_empty());
     }
 
     #[test]
@@ -336,5 +662,15 @@ mod embedded_tests {
         let life = kanjidic.lookup('生').unwrap();
         assert!(life.on.contains(&"セイ"));
         assert!(life.meanings.contains(&"life"));
+
+        assert_eq!(definitions.pitch_for("橋", "はし"), vec![2]);
+        assert_eq!(definitions.pitch_for("箸", "はし"), vec![1]);
+        assert_eq!(definitions.pitch_for("端", "はし"), vec![0]);
+        assert_eq!(definitions.pitch_for("食べる", "たべる"), vec![2]);
+
+        let word = kanjidic.lookup('語').unwrap();
+        assert_eq!(word.components.iter().map(|c| c.element).collect::<Vec<_>>(), vec!['言', '吾']);
+        let rest = kanjidic.lookup('休').unwrap();
+        assert_eq!(rest.components[0].original, Some('人'));
     }
 }
