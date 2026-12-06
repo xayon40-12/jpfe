@@ -1177,8 +1177,8 @@ fn sentence_job(ui: &Ui, sentence: &str, highlight: &Range<usize>, size: f32, ma
             0.0,
             egui::TextFormat {
                 font_id: font.clone(),
-                color: palette.accent,
-                background: palette.accent.gamma_multiply(0.14),
+                color: palette.link,
+                background: palette.link.gamma_multiply(0.14),
                 ..Default::default()
             },
         );

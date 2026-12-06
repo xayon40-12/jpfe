@@ -1384,9 +1384,9 @@ fn kanji_links(ui: &mut Ui, word: &str, size: f32, lookup: Option<&Lookup>, pale
             ui.label(text.color(text_color));
             continue;
         }
-        let label = ui.add(egui::Label::new(text.color(palette.accent)).sense(Sense::click()));
+        let label = ui.add(egui::Label::new(text.color(palette.link)).sense(Sense::click()));
         if label.hovered() {
-            ui.painter().hline(label.rect.x_range(), label.rect.bottom() - 1.0, egui::Stroke::new(1.0, palette.accent));
+            ui.painter().hline(label.rect.x_range(), label.rect.bottom() - 1.0, egui::Stroke::new(1.0, palette.link));
         }
         if label.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Show this kanji").clicked() {
             clicked = Some(c);
@@ -1586,7 +1586,7 @@ fn pitched_reading_ui(
             let tick = (size * 0.26).max(3.0);
             let y_low = em_top - gap;
             let y_high = y_low - tick;
-            let stroke = egui::Stroke::new((size * 0.095).clamp(1.2, 2.8), reading_color);
+            let stroke = egui::Stroke::new((size * 0.095).clamp(1.2, 2.8), palette.pitch);
             let p = (pitch as usize).min(mora_x.len());
             let points = if p == 0 {
                 if mora_x.len() >= 2 {
@@ -1643,7 +1643,7 @@ fn reading_row_ui<'a>(
         }
     }
     let has_pitch_line = items.iter().any(|(_, p)| p.is_some());
-    let pitch_pad = pitch_row_pad(ui, size, has_pitch_line, pitch_gap, palette.reading);
+    let pitch_pad = pitch_row_pad(ui, size, has_pitch_line, pitch_gap, palette.pitch);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         if let Some((text, color)) = lead {
@@ -1896,9 +1896,9 @@ fn component_row_ui(ui: &mut Ui, comp: &KanjiComponent, kanjidic: &Kanjidic, bod
 
     let elem_text = RichText::new(comp.element.to_string()).size(body * 1.15);
     if clickable {
-        let label = ui.add(egui::Label::new(elem_text.color(palette.accent)).sense(Sense::click()));
+        let label = ui.add(egui::Label::new(elem_text.color(palette.link)).sense(Sense::click()));
         if label.hovered() {
-            ui.painter().hline(label.rect.x_range(), label.rect.bottom() - 1.0, egui::Stroke::new(1.0, palette.accent));
+            ui.painter().hline(label.rect.x_range(), label.rect.bottom() - 1.0, egui::Stroke::new(1.0, palette.link));
         }
         if label.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Show this kanji").clicked() {
             clicked = Some(target);
@@ -2051,7 +2051,7 @@ pub(crate) fn kanji_ui(
             add(ui);
         });
     };
-    for (name, items) in [("On", readings(&k.on, palette.marker)), ("Kun", readings(&k.kun, palette.reading)), ("Names", readings(&k.nanori, palette.reading))] {
+    for (name, items) in [("On", readings(&k.on, palette.onyomi)), ("Kun", readings(&k.kun, palette.reading)), ("Names", readings(&k.nanori, palette.reading))] {
         if items.is_empty() {
             continue;
         }
@@ -2666,10 +2666,12 @@ mod tests {
             let mut lines = Vec::new();
             for clipped in &output.shapes {
                 collect_text_positions(&clipped.shape, &mut texts);
-                collect_pitch_lines(&clipped.shape, palette.reading, &mut lines);
+                collect_pitch_lines(&clipped.shape, palette.pitch, &mut lines);
             }
             (texts, lines)
         };
+
+        assert_ne!(palette.pitch, palette.reading, "intonation color must be distinct from reading color");
 
         for surface in ["食べる", "橋"] {
             let (texts, lines) = render_word(surface, DEFAULT_PITCH_GAP);

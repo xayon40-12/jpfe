@@ -236,6 +236,17 @@ The word window previously showed plain readings without pitch accent, and the k
 - **Touch-keyboard numeric inputs for all Settings sliders**: All 8 numeric settings use `numeric_slider` (`Slider::show_value(false).clamping(SliderClamping::Edits)` paired with a direct `TextEdit::singleline` accepting `.` and `,` and rounding before passing to `Slider` so `f32`→`f64` widening cannot snap the value and steal focus). On `wasm32`, `platform::set_numeric_input_rects` installs a synchronous `touchend` listener on `document` that sets `inputmode="decimal"|"numeric"` and focuses `eframe`'s `text_agent` `<input>` within the user gesture so mobile virtual keyboards open on tap.
 - **Web licensing**: `viewer/build-web-assets.sh` appends Kanjium (CC BY-SA 4.0) and KanjiVG (CC BY-SA 3.0) attributions to `assets/dict/JMDICT-LICENSE.txt`.
 
+### 12. Appearance mode and HSL dictionary color settings (commit "Appearance mode and HSL dictionary color settings")
+
+Intonation overlines previously shared `palette.reading`, kanji on'yomi shared `palette.marker`, and clickable kanji/highlights shared the macOS UI accent, making intonation lines harder to tell apart from kana at a glance.
+
+**Decided:**
+
+- **Distinct semantic colors for dictionary windows, kanji popup, and flashcards**: Intonation overlines (`palette.pitch`), On'yomi readings (`palette.onyomi`), and clickable kanji / flashcard sentence highlights (`palette.link`) now have their own slots alongside `grammar`, `reading`, and `marker`, while `palette.accent` (`#007AFF` / `#0A84FF`) stays reserved for macOS UI buttons and controls so control contrast never breaks.
+- **HSL model with global hue + 30° role shifts**: Designed interactively with [color-palette-mockup.html](color-palette-mockup.html) (committed in `c7ac62d`). `ColorSettings` (`viewer/src/theme.rs`) exposes one **Global hue** (`0`–`359°`, default `0°`), shared **Saturation** (`0`–`100%`, default `80%`), separate **Light lightness** (`10`–`75%`, default `42%`) and **Dark lightness** (`35`–`92%`, default `68%`), plus 12 discrete `30°` relative shift buttons (`+0°`–`+330°`, marked with a high-contrast outer double ring when selected) in the order: **Grammar / POS** (`+210°`, `#156BC1` / `#6CADEF`), **Kanji link / Highlight** (`+240°`, `#1515C1` / `#6C6CEF`), **Reading** (`+270°`, `#6B15C1` / `#AD6CEF`), **Intonation** (`+300°`, `#C115C1` / `#EF6CEF`), **On'yomi** (`+330°`, `#C1156B` / `#EF6CAD`), and **Marker** (`+0°`, `#C11515` / `#EF6C6C`). Rotating Global hue shifts all six roles together while keeping relative separation and light/dark readability. All four sliders use `numeric_slider` so mobile virtual keyboards open on tap.
+- **Appearance (`Auto` / `Light` / `Dark`, default `Auto`)**: `ThemeMode` maps to `egui::ThemePreference` (`System`, `Light`, `Dark`) so phones and desktops follow their system appearance by default and can be overridden live; on `wasm32`, `platform::sync_page_theme` updates `document.body` background to match.
+- **Persistence & Sync**: `theme_mode` and `colors` are persisted in `SavedState`, synced in Dropbox `SettingsRecord` (serde-defaulted for backwards compatibility), and reset by **Restore defaults**.
+
 ## Rejected or replaced approaches
 
 - **Egui's own window scrolling** for the dictionary windows: it always takes the maximum height, leaving empty space under short entries. Replaced by a scroll area that shrinks to its content.
@@ -247,6 +258,7 @@ The word window previously showed plain readings without pitch accent, and the k
 - **A "keep every word" mode for the reader only**, to make 家 and 冊 clickable: written, then removed at the user's request. The reader must show exactly what the tokenizer finds, since that is how problems in the tokenizer get noticed. The fix went into the tokenizer instead (decision 5).
 - **Pitch-accent numbers (`[0]`, `[1]`) and trailing particle dot** in word windows: unfamiliar compared to the direct overline (Form A); kept only in the hover tooltip.
 - **Separate files for pitch accents and kanji components**: folding both into `definitions.tsv` and `kanji.tsv` keeps the web OPFS cache file list unchanged and avoids extra fetches.
+- **Per-role free color pickers and preset lists** for dictionary colors: too many independent degrees of freedom to keep balanced across light and dark modes; replaced by global `(H, S, L_light, L_dark)` with 30° relative shifts.
 
 ## Investigated, not a problem
 

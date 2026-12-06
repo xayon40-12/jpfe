@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::book::{SavedBook, Settings};
 use crate::reader::{self, BookReaderState};
 use crate::srs::SrsSettings;
+use crate::theme::{ColorSettings, ThemeMode};
 
 /// Log scale of each plot by default, in storage order: new words, characters, density, words learned so far.
 pub const DEFAULT_LOG_SCALES: [bool; 4] = [true; 4];
@@ -33,6 +34,10 @@ pub struct SavedState {
     pub reader_highlight: bool,
     /// Space above kana before pitch-accent lines, as a share of the reading's font size
     pub reader_pitch_gap: f32,
+    /// Light / dark / auto appearance preference
+    pub theme_mode: ThemeMode,
+    /// Customizable dictionary window HSL color scheme
+    pub colors: ColorSettings,
     /// Spaced repetition flashcard settings (retention target, daily review budget, new cap, adapted alpha)
     pub srs: SrsSettings,
     /// When the synced settings (the word-list settings, the plots' scales and the reader's settings) last
@@ -76,6 +81,8 @@ impl Default for SavedState {
             reader_paginate: reader::DEFAULT_PAGINATE,
             reader_highlight: reader::DEFAULT_HIGHLIGHT,
             reader_pitch_gap: reader::DEFAULT_PITCH_GAP,
+            theme_mode: ThemeMode::default(),
+            colors: ColorSettings::default(),
             srs: SrsSettings::default(),
             settings_modified: 0,
             reader_books: BTreeMap::new(),
@@ -103,8 +110,8 @@ impl SavedState {
     /// Whether the synced settings are all at their defaults.
     pub fn has_default_settings(&self) -> bool {
         let default = SavedState::default();
-        (self.settings, &self.log_scales, self.reader_font_size, self.reader_vertical, self.reader_paginate, self.reader_highlight, self.reader_pitch_gap, self.srs)
-            == (default.settings, &default.log_scales, default.reader_font_size, default.reader_vertical, default.reader_paginate, default.reader_highlight, default.reader_pitch_gap, default.srs)
+        (self.settings, &self.log_scales, self.reader_font_size, self.reader_vertical, self.reader_paginate, self.reader_highlight, self.reader_pitch_gap, self.theme_mode, self.colors, self.srs)
+            == (default.settings, &default.log_scales, default.reader_font_size, default.reader_vertical, default.reader_paginate, default.reader_highlight, default.reader_pitch_gap, default.theme_mode, default.colors, default.srs)
     }
 }
 
@@ -137,6 +144,8 @@ mod tests {
         assert!(state.reader_paginate);
         assert!(!state.reader_highlight);
         assert_eq!(state.reader_pitch_gap, reader::DEFAULT_PITCH_GAP);
+        assert_eq!(state.theme_mode, ThemeMode::Auto);
+        assert_eq!(state.colors, ColorSettings::default());
         assert!(state.reader_books.is_empty());
         // The statistics, as before
         assert_eq!(state.view, ViewState::default());
@@ -154,6 +163,8 @@ mod tests {
         let back: SavedState = serde_json::from_str(&json).unwrap();
         assert_eq!(back.reader_books.get(&7), Some(&place));
         assert_eq!(back.view, state.view);
+        assert_eq!(back.theme_mode, ThemeMode::Auto);
+        assert_eq!(back.colors, ColorSettings::default());
         assert_eq!(back.srs, SrsSettings::default());
         assert!(!back.view.flashcards);
     }

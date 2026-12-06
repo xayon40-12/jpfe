@@ -14,7 +14,7 @@ use crate::srs::{self, ReviewEvent, SrsSettings};
 use crate::state::{stamp, SavedState, ViewState, DEFAULT_LOG_SCALES};
 use crate::storage::{self, Key};
 use crate::sync::{self, account::Account, BookRecord, SettingsRecord, SyncDoc};
-use crate::theme::{self, Palette};
+use crate::theme::{self, ColorSettings, Palette, ThemeMode};
 use crate::timeline;
 
 /// Below this window width the books and the charts are stacked in one column (phones).
@@ -192,6 +192,10 @@ pub struct ViewerApp {
     reader_paginate: bool,
     reader_highlight: bool,
     reader_pitch_gap: f32,
+    theme_mode: ThemeMode,
+    applied_theme: Option<ThemeMode>,
+    applied_dark: Option<bool>,
+    color_settings: ColorSettings,
     /// Where the reader was left in each book, by book id
     reader_books: BTreeMap<u64, BookReaderState>,
     /// The view showing, as saved
@@ -288,6 +292,7 @@ struct StatsKey {
 impl ViewerApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::apply(&cc.egui_ctx);
+        cc.egui_ctx.set_theme(ThemeMode::Auto.preference());
         let inbox = Inbox::default();
         let ctx = &cc.egui_ctx;
         platform::load_assets(&inbox, ctx);
@@ -335,6 +340,10 @@ impl ViewerApp {
             reader_paginate: reader::DEFAULT_PAGINATE,
             reader_highlight: reader::DEFAULT_HIGHLIGHT,
             reader_pitch_gap: reader::DEFAULT_PITCH_GAP,
+            theme_mode: ThemeMode::default(),
+            applied_theme: Some(ThemeMode::Auto),
+            applied_dark: None,
+            color_settings: ColorSettings::default(),
             reader_books: BTreeMap::new(),
             view_state: ViewState::default(),
             settings_modified: 0,
@@ -554,6 +563,8 @@ impl ViewerApp {
                 self.reader_paginate = state.reader_paginate;
                 self.reader_highlight = state.reader_highlight;
                 self.reader_pitch_gap = state.reader_pitch_gap.clamp(*reader::PITCH_GAPS.start(), *reader::PITCH_GAPS.end());
+                self.theme_mode = state.theme_mode;
+                self.color_settings = state.colors.clamped();
                 self.reader_books = state.reader_books.clone();
                 self.settings_modified = state.settings_modified;
                 self.stamped_settings = Some(SettingsRecord::of(&state));
@@ -955,6 +966,8 @@ impl ViewerApp {
             reader_paginate: self.reader_paginate,
             reader_highlight: self.reader_highlight,
             reader_pitch_gap: self.reader_pitch_gap,
+            theme_mode: self.theme_mode,
+            colors: self.color_settings,
             srs: self.srs_settings,
             settings_modified: self.settings_modified,
             reader_books: self.reader_books.clone(),
@@ -1007,6 +1020,8 @@ impl ViewerApp {
             reader_paginate: self.reader_paginate,
             reader_highlight: self.reader_highlight,
             reader_pitch_gap: self.reader_pitch_gap,
+            theme_mode: self.theme_mode,
+            colors: self.color_settings,
             srs: self.edited_srs_settings,
         }
     }
@@ -1129,6 +1144,8 @@ impl ViewerApp {
             self.reader_paginate = state.reader_paginate;
             self.reader_highlight = state.reader_highlight;
             self.reader_pitch_gap = state.reader_pitch_gap.clamp(*reader::PITCH_GAPS.start(), *reader::PITCH_GAPS.end());
+            self.theme_mode = state.theme_mode;
+            self.color_settings = state.colors.clamped();
             self.settings_modified = state.settings_modified;
             self.stamped_settings = Some(self.synced_settings());
         }
@@ -1299,6 +1316,8 @@ impl ViewerApp {
                         self.reader_paginate = reader::DEFAULT_PAGINATE;
                         self.reader_highlight = reader::DEFAULT_HIGHLIGHT;
                         self.reader_pitch_gap = reader::DEFAULT_PITCH_GAP;
+                        self.theme_mode = ThemeMode::default();
+                        self.color_settings = ColorSettings::default();
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(theme::primary_button("Done", palette)).clicked() {
@@ -1321,6 +1340,19 @@ impl ViewerApp {
             ui.label(RichText::new(text).small().color(palette.secondary_text));
             ui.add_space(4.0);
         };
+        ui.label("Appearance");
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.theme_mode, ThemeMode::Auto, "Auto");
+            ui.selectable_value(&mut self.theme_mode, ThemeMode::Light, "Light");
+            ui.selectable_value(&mut self.theme_mode, ThemeMode::Dark, "Dark");
+        });
+        note(ui, "Auto follows your device or phone's light/dark mode.");
+
+        egui::CollapsingHeader::new("Dictionary colors").default_open(true).show(ui, |ui| {
+            color_settings_ui(ui, &mut self.color_settings, palette, numeric_rects);
+        });
+        ui.separator();
+
         ui.label("Reader font size");
         let mut font_size = round_decimals(f64::from(self.reader_font_size), 0);
         if numeric_slider(
@@ -2382,6 +2414,149 @@ fn round_decimals(value: f64, decimals: usize) -> f64 {
     (value * scale).round() / scale
 }
 
+fn color_settings_ui(
+    ui: &mut Ui,
+    colors: &mut ColorSettings,
+    palette: Palette,
+    numeric_rects: &mut Vec<(egui::Rect, bool)>,
+) {
+    let dark = ui.visuals().dark_mode;
+    let active_l = if dark { colors.dark_lightness } else { colors.light_lightness };
+
+    ui.label("Global hue");
+    let mut hue = f64::from(colors.hue);
+    if numeric_slider(ui, "color-hue", &mut hue, 0.0..=359.0, 1.0, 0, "°", palette, numeric_rects) {
+        colors.hue = (hue.round() as i32).rem_euclid(360) as u16;
+    }
+    let bar_w = ui.available_width().max(120.0);
+    let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(bar_w, 6.0), egui::Sense::hover());
+    if ui.is_rect_visible(bar_rect) {
+        let steps = 24usize;
+        let painter = ui.painter();
+        for i in 0..steps {
+            let x0 = egui::lerp(bar_rect.left()..=bar_rect.right(), i as f32 / steps as f32);
+            let x1 = egui::lerp(bar_rect.left()..=bar_rect.right(), (i + 1) as f32 / steps as f32);
+            let h = ((i * 360) / steps) as u16;
+            let c = theme::hsl_to_color32(h, colors.saturation, active_l);
+            painter.rect_filled(
+                egui::Rect::from_min_max(egui::pos2(x0, bar_rect.top()), egui::pos2(x1, bar_rect.bottom())),
+                0.0,
+                c,
+            );
+        }
+        let marker_x = egui::lerp(bar_rect.left()..=bar_rect.right(), f32::from(colors.hue) / 359.0);
+        painter.vline(marker_x, bar_rect.top() - 1.0..=bar_rect.bottom() + 1.0, egui::Stroke::new(2.0, ui.visuals().text_color()));
+    }
+
+    ui.label("Saturation");
+    let mut sat = f64::from(colors.saturation);
+    if numeric_slider(ui, "color-sat", &mut sat, 0.0..=100.0, 1.0, 0, "%", palette, numeric_rects) {
+        colors.saturation = sat.round().clamp(0.0, 100.0) as u8;
+    }
+
+    ui.label(if dark { "Light lightness" } else { "Light lightness (active)" });
+    let mut light_l = f64::from(colors.light_lightness);
+    if numeric_slider(ui, "color-light-l", &mut light_l, 10.0..=75.0, 1.0, 0, "%", palette, numeric_rects) {
+        colors.light_lightness = light_l.round().clamp(10.0, 75.0) as u8;
+    }
+
+    ui.label(if dark { "Dark lightness (active)" } else { "Dark lightness" });
+    let mut dark_l = f64::from(colors.dark_lightness);
+    if numeric_slider(ui, "color-dark-l", &mut dark_l, 35.0..=92.0, 1.0, 0, "%", palette, numeric_rects) {
+        colors.dark_lightness = dark_l.round().clamp(35.0, 92.0) as u8;
+    }
+
+    ui.add_space(4.0);
+    let snapshot = colors.clamped();
+    shift_color_picker(ui, "Grammar / POS", &mut colors.grammar_shift, snapshot, palette, dark);
+    shift_color_picker(ui, "Kanji link / Highlight", &mut colors.accent_shift, snapshot, palette, dark);
+    shift_color_picker(ui, "Reading", &mut colors.reading_shift, snapshot, palette, dark);
+    shift_color_picker(ui, "Intonation", &mut colors.pitch_shift, snapshot, palette, dark);
+    shift_color_picker(ui, "On'yomi", &mut colors.onyomi_shift, snapshot, palette, dark);
+    shift_color_picker(ui, "Marker", &mut colors.marker_shift, snapshot, palette, dark);
+}
+
+fn shift_color_picker(
+    ui: &mut Ui,
+    label: &str,
+    selected: &mut u16,
+    snapshot: ColorSettings,
+    palette: Palette,
+    dark: bool,
+) {
+    let shift = *selected;
+    let eff_hue = snapshot.effective_hue(shift);
+    let light_color = snapshot.color(shift, false);
+    let dark_color = snapshot.color(shift, true);
+    let active_color = if dark { dark_color } else { light_color };
+
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).strong().color(active_color));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(theme::hex_string(active_color)).small().monospace().color(palette.secondary_text));
+            let (chip_rect, _) = ui.allocate_exact_size(egui::vec2(24.0, 13.0), egui::Sense::hover());
+            if ui.is_rect_visible(chip_rect) {
+                let mid = chip_rect.center().x;
+                let left = egui::Rect::from_min_max(chip_rect.min, egui::pos2(mid, chip_rect.max.y));
+                let right = egui::Rect::from_min_max(egui::pos2(mid, chip_rect.min.y), chip_rect.max);
+                ui.painter().rect_filled(left, 0.0, light_color);
+                ui.painter().rect_filled(right, 0.0, dark_color);
+                ui.painter().rect_stroke(chip_rect, 2.0, egui::Stroke::new(1.0, palette.separator), egui::StrokeKind::Inside);
+            }
+            ui.label(RichText::new(format!("+{shift}° ({eff_hue}°)")).small().monospace().color(palette.secondary_text));
+        });
+    });
+
+    let cols = 6usize;
+    let spacing = 6.0;
+    let btn_w = ((ui.available_width() - spacing * (cols as f32 - 1.0)) / cols as f32).max(38.0);
+    let old_spacing = ui.spacing().item_spacing;
+    ui.spacing_mut().item_spacing = egui::vec2(spacing, spacing);
+    for row in theme::HUE_SHIFTS.chunks(cols) {
+        ui.horizontal(|ui| {
+            for &opt in row {
+                let bg = snapshot.color(opt, dark);
+                let fg = theme::contrast_text(bg);
+                let is_selected = opt == shift;
+                let mut text = RichText::new(format!("+{opt}°")).small().monospace().color(fg);
+                if is_selected {
+                    text = text.strong();
+                }
+                let stroke = if is_selected {
+                    egui::Stroke::NONE
+                } else {
+                    egui::Stroke::new(1.0, palette.separator)
+                };
+                let btn = egui::Button::new(text)
+                    .fill(bg)
+                    .stroke(stroke)
+                    .corner_radius(egui::CornerRadius::same(4));
+                let resp = ui.add_sized([btn_w, 22.0], btn);
+                if is_selected && ui.is_rect_visible(resp.rect) {
+                    let painter = ui.painter();
+                    painter.rect_stroke(
+                        resp.rect,
+                        egui::CornerRadius::same(4),
+                        egui::Stroke::new(1.5, palette.card),
+                        egui::StrokeKind::Outside,
+                    );
+                    painter.rect_stroke(
+                        resp.rect.expand(1.5),
+                        egui::CornerRadius::same(5),
+                        egui::Stroke::new(3.0, ui.visuals().text_color()),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+                if resp.clicked() {
+                    *selected = opt;
+                }
+            }
+        });
+    }
+    ui.spacing_mut().item_spacing = old_spacing;
+}
+
 /// A slider paired with a direct `TextEdit` numeric box so tapping the value on mobile touchscreens
 /// focuses `eframe`'s `text_agent` immediately and opens the numeric/decimal virtual keyboard.
 #[allow(clippy::too_many_arguments)]
@@ -2728,7 +2903,16 @@ impl eframe::App for ViewerApp {
             // Nothing else happens while the finger stays still: wake up when the press is long enough
             ctx.request_repaint_after(Duration::from_secs_f64(wait));
         }
-        let palette = Palette::of(ui.visuals());
+        if self.applied_theme != Some(self.theme_mode) {
+            ctx.set_theme(self.theme_mode.preference());
+            ctx.request_repaint();
+            self.applied_theme = Some(self.theme_mode);
+        }
+        let palette = Palette::for_theme(ui.visuals(), self.color_settings);
+        if self.applied_dark != Some(ui.visuals().dark_mode) {
+            platform::sync_page_theme(ui.visuals().dark_mode);
+            self.applied_dark = Some(ui.visuals().dark_mode);
+        }
         // While inspecting a chart, dragging moves the hover instead of scrolling
         let scrolling = if self.inspecting.active {
             egui::scroll_area::ScrollSource { drag: egui::scroll_area::DragScroll::Never, ..Default::default() }
@@ -3001,5 +3185,41 @@ mod tests {
             Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
         ]);
         assert_eq!(gap_f32, 0.15_f32);
+    }
+
+    #[test]
+    fn theme_and_color_settings_persist_sync_and_render_numeric_rects() {
+        let mut state = SavedState::default();
+        assert_eq!(state.theme_mode, ThemeMode::Auto);
+        assert_eq!(state.colors, ColorSettings::default());
+        state.theme_mode = ThemeMode::Dark;
+        state.colors.hue = 90;
+        state.colors.pitch_shift = 120;
+
+        let loaded = SavedState::load(Some(&serde_json::to_vec(&state).unwrap()));
+        assert_eq!(loaded.theme_mode, ThemeMode::Dark);
+        assert_eq!(loaded.colors, state.colors);
+
+        let rec = SettingsRecord::of(&state);
+        assert_eq!(rec.theme_mode, ThemeMode::Dark);
+        assert_eq!(rec.colors, state.colors);
+
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut colors = ColorSettings::default();
+        let palette = Palette::for_theme(&egui::Visuals::light(), colors);
+        let mut rects = Vec::new();
+        let input = RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(380.0, 600.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                color_settings_ui(ui, &mut colors, palette, &mut rects);
+            });
+        });
+        out.textures_delta.clear();
+        assert_eq!(rects.len(), 4, "expected 4 numeric input rects (hue, saturation, light L, dark L)");
+        assert!(rects.iter().all(|&(_, decimal)| !decimal));
     }
 }

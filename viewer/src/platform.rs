@@ -161,6 +161,8 @@ mod native {
     }
 
     pub fn set_numeric_input_rects(_rects: &[(egui::Rect, bool)], _zoom_factor: f32) {}
+
+    pub fn sync_page_theme(_dark: bool) {}
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -435,5 +437,11 @@ mod web {
         });
         let _ = document.add_event_listener_with_callback("touchend", on_end.as_ref().unchecked_ref());
         on_end.forget();
+    }
+
+    pub fn sync_page_theme(dark: bool) {
+        let Some(body) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.body()) else { return };
+        let bg = if dark { "background:#1e1e1e" } else { "background:#ffffff" };
+        let _ = body.set_attribute("style", bg);
     }
 }
