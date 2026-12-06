@@ -1,0 +1,1538 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Dictionary, Kanji &amp; Flashcard — Intonation &amp; Color Palette Mockup</title>
+  <style>
+    :root {
+      --font-jp: "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP", "Yu Gothic UI", "Meiryo", sans-serif;
+      --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+      --bg-page: #F5F5F7;
+      --bg-sidebar: #F0F0F3;
+      --bg-card: #FFFFFF;
+      --bg-control: #FFFFFF;
+      --bg-control-hover: #F5F5F7;
+      --sep: #DCDCE0;
+      --border-control: #C8C8CD;
+      --text: #1D1D1F;
+      --text-secondary: #6E6E73;
+      --badge-verb: #F9DADA;
+      --badge-noun: #DCE8FA;
+      --green: #34C759;
+      --wrong: #E04F5F;
+      --shadow: 0 4px 16px rgba(0, 0, 0, 0.10);
+
+      --body: 16px;
+      --c-grammar: #156BC1;
+      --c-accent: #1515C1;
+      --c-reading: #6B15C1;
+      --c-pitch: #C115C1;
+      --c-onyomi: #C1156B;
+      --c-marker: #C11515;
+      --c-accent-bg: rgba(21, 21, 193, 0.14);
+    }
+
+    html[data-theme="dark"] {
+      --bg-page: #1E1E1E;
+      --bg-sidebar: #262628;
+      --bg-card: #2A2A2C;
+      --bg-control: #3A3A3C;
+      --bg-control-hover: #454548;
+      --sep: #3A3A3C;
+      --border-control: #4A4A4D;
+      --text: #F5F5F7;
+      --text-secondary: #98989D;
+      --badge-verb: #562A30;
+      --badge-noun: #253A5C;
+      --green: #30D158;
+      --wrong: #E04F5F;
+      --shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      background: var(--bg-page);
+      color: var(--text);
+      font-family: var(--font-ui);
+      line-height: 1.45;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+
+    .app-shell {
+      display: grid;
+      grid-template-columns: 380px minmax(0, 1fr);
+      min-height: 100vh;
+    }
+
+    /* Sidebar / Palette Controls */
+    .sidebar {
+      background: var(--bg-sidebar);
+      border-right: 1px solid var(--sep);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      position: sticky;
+      top: 0;
+      max-height: 100vh;
+      overflow-y: auto;
+    }
+
+    .panel-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .panel-title {
+      font-size: 16px;
+      font-weight: 700;
+      margin: 0;
+    }
+
+    .panel-sub {
+      font-size: 12px;
+      color: var(--text-secondary);
+      margin: 2px 0 0;
+    }
+
+    .segmented {
+      display: inline-flex;
+      background: var(--bg-card);
+      border: 1px solid var(--border-control);
+      border-radius: 8px;
+      padding: 2px;
+      gap: 2px;
+      flex-shrink: 0;
+    }
+
+    .segmented button {
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 5px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+
+    .segmented button.active {
+      background: var(--c-accent);
+      color: #FFFFFF;
+    }
+
+    .section-card {
+      background: var(--bg-card);
+      border: 1px solid var(--sep);
+      border-radius: 10px;
+      padding: 11px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    .section-title {
+      font-size: 11.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-secondary);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    /* Slider rows */
+    .slider-row {
+      display: grid;
+      grid-template-columns: 112px minmax(0, 1fr) 62px;
+      align-items: center;
+      gap: 8px;
+      padding: 3px 5px;
+      border-radius: 6px;
+    }
+
+    .slider-row.active-mode {
+      background: var(--c-accent-bg);
+    }
+
+    .slider-label {
+      font-size: 12.5px;
+      font-weight: 500;
+    }
+
+    .slider-label .mode-pill {
+      display: inline-block;
+      font-size: 10px;
+      font-weight: 700;
+      padding: 1px 5px;
+      border-radius: 999px;
+      margin-left: 4px;
+      background: var(--c-accent);
+      color: #FFFFFF;
+      vertical-align: middle;
+    }
+
+    input[type="range"] {
+      width: 100%;
+      margin: 0;
+      accent-color: var(--c-accent);
+      cursor: pointer;
+    }
+
+    .num-wrap {
+      display: flex;
+      align-items: center;
+      background: var(--bg-control);
+      border: 1px solid var(--border-control);
+      border-radius: 6px;
+      padding: 2px 5px;
+      gap: 2px;
+    }
+
+    .num-wrap input[type="number"] {
+      width: 100%;
+      border: none;
+      background: transparent;
+      color: var(--text);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      text-align: right;
+      padding: 1px 0;
+      outline: none;
+    }
+
+    .num-wrap input[type="number"]::-webkit-inner-spin-button,
+    .num-wrap input[type="number"]::-webkit-outer-spin-button {
+      opacity: 0.5;
+    }
+
+    .num-unit {
+      font-size: 11px;
+      color: var(--text-secondary);
+      font-family: var(--font-mono);
+      flex-shrink: 0;
+    }
+
+    /* Removed check-row; replaced per-role picker/slider with 30° shift grid */
+
+    /* Legend rows */
+    .legend-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .legend-item {
+      border-top: 1px solid var(--sep);
+      padding-top: 9px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .legend-item:first-child {
+      border-top: none;
+      padding-top: 0;
+    }
+
+    .legend-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .legend-info {
+      min-width: 0;
+    }
+
+    .legend-name {
+      font-size: 13px;
+      font-weight: 650;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .legend-usage {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .legend-badges {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .dual-chips {
+      display: inline-flex;
+      border-radius: 5px;
+      overflow: hidden;
+      border: 1px solid var(--border-control);
+    }
+
+    .mini-chip {
+      width: 14px;
+      height: 16px;
+      display: inline-block;
+    }
+
+    .hex-code {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-secondary);
+    }
+
+    .contrast-badge {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 999px;
+    }
+
+    .contrast-badge.good {
+      background: rgba(52, 199, 89, 0.16);
+      color: #1B873A;
+    }
+
+    html[data-theme="dark"] .contrast-badge.good {
+      color: #5CE07E;
+    }
+
+    .contrast-badge.warn {
+      background: rgba(255, 159, 10, 0.20);
+      color: #A85B00;
+    }
+
+    html[data-theme="dark"] .contrast-badge.warn {
+      color: #FFB340;
+    }
+
+    .shift-grid {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 4px;
+    }
+
+    .shift-btn {
+      height: 24px;
+      border-radius: 5px;
+      border: 1px solid rgba(128, 128, 128, 0.28);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      cursor: pointer;
+      padding: 0 2px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: transform 0.08s ease;
+    }
+
+    .shift-btn:hover {
+      transform: translateY(-1px);
+    }
+
+    .shift-btn.active {
+      outline: 2px solid var(--text);
+      outline-offset: 1px;
+      font-weight: 800;
+    }
+
+    .shift-tag {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-secondary);
+      font-weight: 500;
+    }
+
+    input[type="range"].hue-slider {
+      -webkit-appearance: none;
+      appearance: none;
+      height: 10px;
+      border-radius: 999px;
+      border: 1px solid rgba(128, 128, 128, 0.28);
+      outline: none;
+    }
+
+    input[type="range"].hue-slider::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: #FFFFFF;
+      border: 2px solid #1D1D1F;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+      cursor: pointer;
+    }
+
+    input[type="range"].hue-slider::-moz-range-thumb {
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: #FFFFFF;
+      border: 2px solid #1D1D1F;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+      cursor: pointer;
+    }
+
+    .footer-actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .copy-btn {
+      width: 100%;
+      border: none;
+      border-radius: 7px;
+      padding: 8px 12px;
+      background: var(--c-accent);
+      color: #FFFFFF;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .copy-btn:hover {
+      filter: brightness(1.06);
+    }
+
+    /* Main preview canvas */
+    .stage {
+      padding: 20px 24px 36px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+      min-width: 0;
+    }
+
+    .stage-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .stage-title {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 700;
+    }
+
+    .stage-note {
+      font-size: 12.5px;
+      color: var(--text-secondary);
+    }
+
+    .preview-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+      gap: 20px;
+      align-items: start;
+    }
+
+    .preview-col {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .col-caption {
+      font-size: 11.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-secondary);
+      padding-left: 2px;
+    }
+
+    /* Viewer Window / Card shared styling */
+    .egui-window {
+      background: var(--bg-card);
+      border: 1px solid var(--sep);
+      border-radius: 10px;
+      box-shadow: var(--shadow);
+      overflow: hidden;
+      font-family: var(--font-jp);
+      font-size: var(--body);
+    }
+
+    .egui-titlebar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--sep);
+      font-size: calc(var(--body) * 0.92);
+      font-weight: 600;
+    }
+
+    .egui-close {
+      color: var(--text-secondary);
+      font-family: var(--font-ui);
+      font-size: 16px;
+      line-height: 1;
+      padding: 0 4px;
+    }
+
+    .egui-body {
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: calc(var(--body) * 0.38);
+    }
+
+    .sep {
+      height: 1px;
+      background: var(--sep);
+      margin: 2px 0;
+    }
+
+    .headword-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+    }
+
+    .hw-main {
+      font-size: calc(var(--body) * 1.5);
+      line-height: 1.25;
+      display: inline-flex;
+      align-items: baseline;
+    }
+
+    .hw-alt {
+      font-size: calc(var(--body) * 1.1);
+      line-height: 1.25;
+      display: inline-flex;
+      align-items: baseline;
+    }
+
+    .klink {
+      color: var(--c-accent);
+      cursor: pointer;
+      text-decoration: none;
+    }
+
+    .klink:hover {
+      text-decoration: underline;
+      text-underline-offset: 2px;
+    }
+
+    .muted { color: var(--text-secondary); }
+    .c-reading { color: var(--c-reading); }
+    .c-pitch { color: var(--c-pitch); }
+    .c-grammar { color: var(--c-grammar); }
+    .c-onyomi { color: var(--c-onyomi); }
+    .c-marker { color: var(--c-marker); }
+    .c-accent { color: var(--c-accent); }
+
+    .reading-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      line-height: 1;
+    }
+
+    .reading-token {
+      display: inline-flex;
+      align-items: flex-end;
+    }
+
+    .reading-punct {
+      font-size: calc(var(--body) * 1.1);
+      line-height: 1.2;
+      color: var(--text-secondary);
+      padding-bottom: calc(var(--body) * 0.08);
+    }
+
+    .reading-svg {
+      display: block;
+      overflow: visible;
+    }
+
+    .reading-svg text {
+      font-family: var(--font-jp);
+      fill: var(--c-reading);
+    }
+
+    .reading-svg .pitch-line {
+      stroke: var(--c-pitch);
+      fill: none;
+      stroke-linecap: square;
+      stroke-linejoin: miter;
+    }
+
+    .conj-line {
+      font-size: calc(var(--body) * 0.9);
+      color: var(--c-grammar);
+    }
+
+    .usage-badge {
+      display: inline-block;
+      align-self: flex-start;
+      padding: 3px 8px;
+      border-radius: 4px;
+      font-size: calc(var(--body) * 0.75);
+      color: var(--text);
+      font-family: var(--font-ui);
+    }
+
+    .usage-verb { background: var(--badge-verb); }
+    .usage-noun { background: var(--badge-noun); }
+
+    .pos-tags {
+      font-size: calc(var(--body) * 0.75);
+      font-style: italic;
+      color: var(--c-grammar);
+      font-family: var(--font-ui);
+    }
+
+    .sense-line {
+      font-size: var(--body);
+      line-height: 1.4;
+      font-family: var(--font-ui);
+    }
+
+    .pattern-strip {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px 10px;
+      padding-top: 2px;
+    }
+
+    .pattern-chip {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 4px 7px;
+      border-radius: 6px;
+      background: var(--bg-sidebar);
+      border: 1px solid var(--sep);
+    }
+
+    .pattern-meta {
+      font-family: var(--font-ui);
+      font-size: 11px;
+      color: var(--text-secondary);
+      padding-bottom: 2px;
+      white-space: nowrap;
+    }
+
+    /* Kanji Window */
+    .back-btn {
+      align-self: flex-start;
+      background: var(--bg-control);
+      border: 1px solid var(--border-control);
+      border-radius: 6px;
+      color: var(--text);
+      padding: 3px 8px;
+      font-size: calc(var(--body) * 0.85);
+      font-family: var(--font-jp);
+      cursor: default;
+    }
+
+    .kanji-hero {
+      font-size: calc(var(--body) * 3.0);
+      line-height: 1.1;
+    }
+
+    .kanji-meta {
+      font-size: calc(var(--body) * 0.75);
+      color: var(--text-secondary);
+      font-family: var(--font-ui);
+    }
+
+    .kanji-row {
+      display: grid;
+      grid-template-columns: calc(var(--body) * 4.4) minmax(0, 1fr);
+      align-items: baseline;
+      gap: 8px;
+    }
+
+    .kanji-row-label {
+      font-size: calc(var(--body) * 0.8);
+      color: var(--text-secondary);
+      font-family: var(--font-ui);
+    }
+
+    .kanji-row-val {
+      font-size: var(--body);
+      line-height: 1.4;
+      word-break: break-word;
+    }
+
+    .comp-heading {
+      font-size: calc(var(--body) * 0.8);
+      color: var(--text-secondary);
+      font-family: var(--font-ui);
+    }
+
+    .comp-tree {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .comp-node {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .comp-line {
+      display: flex;
+      align-items: baseline;
+      gap: calc(var(--body) * 0.35);
+    }
+
+    .comp-toggle {
+      width: 14px;
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      padding: 0;
+      font-size: 11px;
+      cursor: pointer;
+      flex-shrink: 0;
+      text-align: center;
+    }
+
+    .comp-spacer {
+      width: 14px;
+      flex-shrink: 0;
+    }
+
+    .comp-glyph {
+      font-size: calc(var(--body) * 1.15);
+      flex-shrink: 0;
+    }
+
+    .comp-orig {
+      font-size: calc(var(--body) * 0.85);
+      color: var(--text-secondary);
+      flex-shrink: 0;
+    }
+
+    .comp-meaning {
+      font-size: calc(var(--body) * 0.88);
+      font-family: var(--font-ui);
+      color: var(--text);
+    }
+
+    .comp-children {
+      margin-left: calc(var(--body) * 0.45);
+      padding-left: calc(var(--body) * 0.55);
+      border-left: 1px solid var(--sep);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .comp-node.collapsed .comp-children {
+      display: none;
+    }
+
+    /* Flashcard preview */
+    .flashcard-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .card-top-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: var(--font-ui);
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+
+    .sentence-box {
+      background: var(--bg-sidebar);
+      border-radius: 8px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: calc(var(--body) * 0.38);
+    }
+
+    .sentence-chapter {
+      font-family: var(--font-ui);
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+
+    .sentence-text {
+      font-size: calc(var(--body) * 1.05);
+      line-height: 1.55;
+    }
+
+    .sentence-hl {
+      color: var(--c-accent);
+      background: var(--c-accent-bg);
+      padding: 0 2px;
+      border-radius: 3px;
+    }
+
+    .grade-buttons {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
+    .btn-wrong,
+    .btn-correct {
+      height: 40px;
+      border-radius: 6px;
+      font-family: var(--font-ui);
+      font-size: 13px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .btn-wrong {
+      background: var(--bg-control);
+      color: var(--text);
+      border: 1px solid var(--wrong);
+    }
+
+    .btn-correct {
+      background: var(--green);
+      color: #FFFFFF;
+      border: none;
+    }
+
+    @media (max-width: 980px) {
+      .app-shell {
+        grid-template-columns: 1fr;
+      }
+      .sidebar {
+        position: static;
+        max-height: none;
+        border-right: none;
+        border-bottom: 1px solid var(--sep);
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="panel-header">
+        <div>
+          <h1 class="panel-title">Color Palette Tuner</h1>
+          <p class="panel-sub">Global H, S, Light/Dark L + 30° role shifts</p>
+        </div>
+        <div class="segmented" role="group" aria-label="Appearance mode">
+          <button type="button" id="modeLightBtn">☀ Light</button>
+          <button type="button" id="modeDarkBtn">☾ Dark</button>
+        </div>
+      </div>
+
+      <div class="section-card">
+        <div class="section-title">
+          <span>Global Hue, Saturation &amp; Lightness</span>
+        </div>
+
+        <div class="slider-row" id="hueRow">
+          <label class="slider-label" for="hueRange">Global Hue</label>
+          <input id="hueRange" class="hue-slider" type="range" min="0" max="359" step="1" />
+          <div class="num-wrap">
+            <input id="hueNum" type="number" min="0" max="359" step="1" />
+            <span class="num-unit">°</span>
+          </div>
+        </div>
+
+        <div class="slider-row" id="satRow">
+          <label class="slider-label" for="satRange">Saturation</label>
+          <input id="satRange" type="range" min="0" max="100" step="1" />
+          <div class="num-wrap">
+            <input id="satNum" type="number" min="0" max="100" step="1" />
+            <span class="num-unit">%</span>
+          </div>
+        </div>
+
+        <div class="slider-row" id="lightRow">
+          <label class="slider-label" for="lightRange">Light L<span class="mode-pill" id="lightActivePill">active</span></label>
+          <input id="lightRange" type="range" min="10" max="75" step="1" />
+          <div class="num-wrap">
+            <input id="lightNum" type="number" min="10" max="75" step="1" />
+            <span class="num-unit">%</span>
+          </div>
+        </div>
+
+        <div class="slider-row" id="darkRow">
+          <label class="slider-label" for="darkRange">Dark L<span class="mode-pill" id="darkActivePill">active</span></label>
+          <input id="darkRange" type="range" min="35" max="92" step="1" />
+          <div class="num-wrap">
+            <input id="darkNum" type="number" min="35" max="92" step="1" />
+            <span class="num-unit">%</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="section-card">
+        <div class="section-title">
+          <span>Color Legend (30° Shifts from Global Hue)</span>
+          <span id="contrastHeader">vs card bg</span>
+        </div>
+        <div class="legend-list" id="legendList"></div>
+      </div>
+
+      <div class="section-card">
+        <div class="section-title">
+          <span>Typography &amp; Intonation Gap</span>
+        </div>
+        <div class="slider-row">
+          <label class="slider-label" for="fontRange">Body font</label>
+          <input id="fontRange" type="range" min="13" max="22" step="1" />
+          <div class="num-wrap">
+            <input id="fontNum" type="number" min="13" max="22" step="1" />
+            <span class="num-unit">px</span>
+          </div>
+        </div>
+        <div class="slider-row">
+          <label class="slider-label" for="gapRange">Intonation gap</label>
+          <input id="gapRange" type="range" min="0" max="0.30" step="0.01" />
+          <div class="num-wrap">
+            <input id="gapNum" type="number" min="0" max="0.30" step="0.01" />
+            <span class="num-unit">×</span>
+          </div>
+        </div>
+        <div class="footer-actions">
+          <button type="button" class="copy-btn" id="copyBtn">Copy palette values</button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="stage">
+      <div class="stage-header">
+        <h2 class="stage-title">Live Dictionary, Kanji &amp; Flashcard Preview</h2>
+        <span class="stage-note">Switch Light/Dark or drag any hue slider — overlines update in real time</span>
+      </div>
+
+      <div class="preview-grid">
+        <!-- 1. Dictionary Window -->
+        <section class="preview-col">
+          <div class="col-caption">1. Dictionary Window (In Context)</div>
+          <div class="egui-window">
+            <div class="egui-titlebar">
+              <span>食べられた</span>
+              <span class="egui-close">×</span>
+            </div>
+            <div class="egui-body">
+              <div class="headword-row">
+                <span class="hw-main"><span class="klink">食</span><span>べる</span></span>
+                <span class="hw-alt"><span class="muted">, </span><span class="klink">喰</span><span>べる</span></span>
+              </div>
+
+              <div class="reading-row" id="dictReadingRow"></div>
+
+              <div class="conj-line">passive or potential (られる), past (た)</div>
+
+              <div class="sep"></div>
+
+              <div class="usage-badge usage-verb">as used here: verb</div>
+              <div class="pos-tags">ichidan verb, transitive</div>
+              <div class="sense-line"><span class="c-marker">1. </span>to eat</div>
+              <div class="sense-line"><span class="c-marker">2. </span>to live on (e.g. a salary); to live off; to subsist on</div>
+
+              <div class="sep"></div>
+              <div class="comp-heading">Pitch patterns comparison (Intonation vs Reading)</div>
+              <div class="pattern-strip" id="patternStrip"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. Kanji Window -->
+        <section class="preview-col">
+          <div class="col-caption">2. Kanji Window (Readings + Components)</div>
+          <div class="egui-window">
+            <div class="egui-titlebar">
+              <span>Kanji</span>
+              <span class="egui-close">×</span>
+            </div>
+            <div class="egui-body">
+              <button type="button" class="back-btn">← 食</button>
+              <div class="kanji-hero">飲</div>
+              <div class="kanji-meta">12 strokes · grade 3 · old JLPT 4 · #948 in newspapers</div>
+              <div class="sep"></div>
+
+              <div class="kanji-row">
+                <span class="kanji-row-label">On</span>
+                <span class="kanji-row-val"><span class="c-onyomi">イン</span></span>
+              </div>
+              <div class="kanji-row">
+                <span class="kanji-row-label">Kun</span>
+                <span class="kanji-row-val"><span class="c-reading">の</span><span class="muted">む</span><span class="muted">、</span><span class="c-reading">-の</span><span class="muted">み</span></span>
+              </div>
+              <div class="kanji-row">
+                <span class="kanji-row-label">Names</span>
+                <span class="kanji-row-val"><span class="c-reading">のみ</span></span>
+              </div>
+              <div class="kanji-row">
+                <span class="kanji-row-label">Meanings</span>
+                <span class="kanji-row-val">drink<span class="muted">; </span>smoke<span class="muted">; </span>take</span>
+              </div>
+
+              <div class="sep"></div>
+              <div class="comp-heading">Components (click ▾ to collapse)</div>
+              <div class="comp-tree">
+                <div class="comp-node" data-comp>
+                  <div class="comp-line">
+                    <button type="button" class="comp-toggle" aria-expanded="true">▾</button>
+                    <span class="comp-glyph klink">飠</span>
+                    <span class="comp-orig">(食)</span>
+                    <span class="comp-meaning">eat; food</span>
+                  </div>
+                  <div class="comp-children">
+                    <div class="comp-line">
+                      <span class="comp-spacer"></span>
+                      <span class="comp-glyph">𠆢</span>
+                      <span class="comp-meaning">person; umbrella</span>
+                    </div>
+                    <div class="comp-line">
+                      <span class="comp-spacer"></span>
+                      <span class="comp-glyph klink">良</span>
+                      <span class="comp-meaning">good; pleasing; skilled</span>
+                    </div>
+                  </div>
+                </div>
+                <div class="comp-line">
+                  <span class="comp-spacer"></span>
+                  <span class="comp-glyph klink">欠</span>
+                  <span class="comp-meaning">lack; gap; fail; yawning radical</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 3. SRS Flashcard (Revealed Back) -->
+        <section class="preview-col">
+          <div class="col-caption">3. SRS Flashcard (Revealed Back)</div>
+          <div class="flashcard-wrap">
+            <div class="egui-window">
+              <div class="egui-body">
+                <div class="card-top-meta">
+                  <span>Due · Ch. 3 · 12 / 40</span>
+                  <span>Dictionary</span>
+                </div>
+                <div class="sep"></div>
+
+                <div class="headword-row">
+                  <span class="hw-main"><span class="klink">言</span><span class="klink">葉</span></span>
+                </div>
+
+                <div class="reading-row" id="cardReadingRow"></div>
+
+                <div class="sep"></div>
+                <div class="pos-tags">noun</div>
+                <div class="sense-line"><span class="c-marker">1. </span>language; dialect</div>
+                <div class="sense-line"><span class="c-marker">2. </span>word; words; phrase; term; expression; remark</div>
+                <div class="sense-line"><span class="c-marker">3. </span>speech; (manner of) speaking</div>
+
+                <div class="sep"></div>
+                <div class="sentence-box">
+                  <div class="sentence-chapter">第3話 旅立ち</div>
+                  <div class="sentence-text">その優しい<span class="sentence-hl">言葉</span>に、思わず胸が熱くなった。</div>
+                  <div class="usage-badge usage-noun">as used here: noun</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="grade-buttons">
+              <div class="btn-wrong">← Wrong (10m)</div>
+              <div class="btn-correct">Correct (4d) →</div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script>
+    const ROLES = [
+      { id: "grammar", css: "--c-grammar", name: "Grammar / POS", usage: "Conjugation & POS tags" },
+      { id: "accent", css: "--c-accent", name: "Kanji link / Highlight", usage: "Clickable kanji & sentence highlight" },
+      { id: "reading", css: "--c-reading", name: "Reading", usage: "Word kana · Kun'yomi · Names" },
+      { id: "pitch", css: "--c-pitch", name: "Intonation", usage: "Pitch-accent overlines & drops" },
+      { id: "onyomi", css: "--c-onyomi", name: "On'yomi", usage: "Kanji On'yomi" },
+      { id: "marker", css: "--c-marker", name: "Marker", usage: "Sense numbers" },
+    ];
+
+    const SHIFTS = [0, 30, 60, 90, 120, 150, 180, 210, 240, 270, 300, 330];
+
+    const state = {
+      dark: false,
+      hue: 0,
+      s: 80,
+      lLight: 42,
+      lDark: 68,
+      shifts: { grammar: 210, accent: 240, reading: 270, pitch: 300, onyomi: 330, marker: 0 },
+      fontSize: 16,
+      gapRatio: 0.10,
+    };
+
+    const SMALL_KANA = new Set([..."ゃゅょぁぃぅぇぉゎャュョァィゥェォヮヵヶ"]);
+    const measureCanvas = document.createElement("canvas");
+    const measureCtx = measureCanvas.getContext("2d");
+    const JP_FONT = '"Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP", "Yu Gothic UI", "Meiryo", sans-serif';
+
+    function splitMorae(reading) {
+      const morae = [];
+      for (const ch of reading) {
+        if (morae.length === 0 || !SMALL_KANA.has(ch)) {
+          morae.push(ch);
+        } else {
+          morae[morae.length - 1] += ch;
+        }
+      }
+      return morae;
+    }
+
+    function measureMorae(morae, fontSize) {
+      measureCtx.font = `${fontSize}px ${JP_FONT}`;
+      const xs = [0];
+      let acc = "";
+      for (const m of morae) {
+        acc += m;
+        xs.push(measureCtx.measureText(acc).width);
+      }
+      return { xs, totalW: xs[xs.length - 1] };
+    }
+
+    function pitchPatternName(pitch, moraeCount) {
+      if (pitch === 0) return "heiban";
+      if (pitch === 1) return "atamadaka";
+      if (pitch === moraeCount) return "odaka";
+      return "nakadaka";
+    }
+
+    function renderReadingSvg(reading, pitch, fontSize, gapRatio) {
+      const morae = splitMorae(reading);
+      const moraCount = morae.length;
+      const { xs, totalW } = measureMorae(morae, fontSize);
+      const gap = gapRatio * fontSize;
+      const tick = Math.max(3, fontSize * 0.26);
+      const strokeW = Math.min(2.8, Math.max(1.2, fontSize * 0.095));
+      const strokeHalf = strokeW / 2;
+      const topRoom = strokeHalf + 2 + tick + gap;
+      const extraHook = (pitch === 0 && moraCount === 1) ? Math.round(fontSize * 0.26) : 0;
+      const svgW = Math.ceil(totalW + extraHook + 2);
+      const emTop = topRoom;
+      const baselineY = emTop + fontSize * 0.86;
+      const svgH = Math.ceil(baselineY + fontSize * 0.20);
+      const yLow = emTop - gap;
+      const yHigh = yLow - tick;
+
+      const p = Math.min(pitch, moraCount);
+      let pts;
+      if (p === 0) {
+        if (moraCount >= 2) {
+          pts = `${xs[1]},${yLow} ${xs[1]},${yHigh} ${xs[moraCount]},${yHigh}`;
+        } else {
+          const hook = Math.max(3, fontSize * 0.22);
+          pts = `${xs[1]},${yLow} ${xs[1]},${yHigh} ${xs[1] + hook},${yHigh}`;
+        }
+      } else if (p === 1) {
+        pts = `${xs[0]},${yHigh} ${xs[1]},${yHigh} ${xs[1]},${yLow}`;
+      } else {
+        pts = `${xs[1]},${yLow} ${xs[1]},${yHigh} ${xs[p]},${yHigh} ${xs[p]},${yLow}`;
+      }
+
+      const ns = "http://www.w3.org/2000/svg";
+      const svg = document.createElementNS(ns, "svg");
+      svg.setAttribute("class", "reading-svg");
+      svg.setAttribute("width", String(svgW));
+      svg.setAttribute("height", String(svgH));
+      svg.setAttribute("viewBox", `0 0 ${svgW} ${svgH}`);
+
+      const title = document.createElementNS(ns, "title");
+      title.textContent = `Pitch accent: ${pitch} (${pitchPatternName(pitch, moraCount)})`;
+      svg.appendChild(title);
+
+      const text = document.createElementNS(ns, "text");
+      text.setAttribute("x", "0");
+      text.setAttribute("y", baselineY.toFixed(2));
+      text.setAttribute("font-size", String(fontSize));
+      text.textContent = reading;
+      svg.appendChild(text);
+
+      const poly = document.createElementNS(ns, "polyline");
+      poly.setAttribute("class", "pitch-line");
+      poly.setAttribute("points", pts);
+      poly.setAttribute("stroke-width", strokeW.toFixed(2));
+      svg.appendChild(poly);
+
+      return svg;
+    }
+
+    function renderReadingRow(container, items, fontSize, gapRatio) {
+      container.innerHTML = "";
+      const appendPunct = (ch) => {
+        const span = document.createElement("span");
+        span.className = "reading-punct";
+        span.textContent = ch;
+        container.appendChild(span);
+      };
+      appendPunct("【");
+      items.forEach((item, idx) => {
+        if (idx > 0) appendPunct("・");
+        const tok = document.createElement("span");
+        tok.className = "reading-token";
+        tok.appendChild(renderReadingSvg(item.reading, item.pitch, fontSize, gapRatio));
+        container.appendChild(tok);
+      });
+      appendPunct("】");
+    }
+
+    function renderPatternStrip(fontSize, gapRatio) {
+      const strip = document.getElementById("patternStrip");
+      strip.innerHTML = "";
+      const samples = [
+        { kanji: "端", reading: "はし", pitch: 0, label: "0 heiban" },
+        { kanji: "箸", reading: "はし", pitch: 1, label: "1 atamadaka" },
+        { kanji: "橋", reading: "はし", pitch: 2, label: "2 odaka" },
+        { kanji: "食べる", reading: "たべる", pitch: 2, label: "2 nakadaka" },
+      ];
+      const chipSize = Math.round(fontSize * 1.05);
+      for (const item of samples) {
+        const chip = document.createElement("div");
+        chip.className = "pattern-chip";
+        const left = document.createElement("span");
+        left.className = "reading-token";
+        left.appendChild(renderReadingSvg(item.reading, item.pitch, chipSize, gapRatio));
+        const right = document.createElement("span");
+        right.className = "pattern-meta";
+        right.textContent = `${item.kanji} (${item.label})`;
+        chip.appendChild(left);
+        chip.appendChild(right);
+        strip.appendChild(chip);
+      }
+    }
+
+    // Color math: HSL <-> RGB <-> Hex + WCAG contrast
+    function hslToRgb(h, s, l) {
+      const hue = (((h % 360) + 360) % 360) / 360;
+      const sat = Math.max(0, Math.min(100, s)) / 100;
+      const lig = Math.max(0, Math.min(100, l)) / 100;
+      if (sat === 0) {
+        const v = Math.round(lig * 255);
+        return [v, v, v];
+      }
+      const q = lig < 0.5 ? lig * (1 + sat) : lig + sat - lig * sat;
+      const p = 2 * lig - q;
+      const hue2rgb = (t) => {
+        let x = t;
+        if (x < 0) x += 1;
+        if (x > 1) x -= 1;
+        if (x < 1 / 6) return p + (q - p) * 6 * x;
+        if (x < 1 / 2) return q;
+        if (x < 2 / 3) return p + (q - p) * (2 / 3 - x) * 6;
+        return p;
+      };
+      return [
+        Math.round(hue2rgb(hue + 1 / 3) * 255),
+        Math.round(hue2rgb(hue) * 255),
+        Math.round(hue2rgb(hue - 1 / 3) * 255),
+      ];
+    }
+
+    function rgbToHex(r, g, b) {
+      return "#" + [r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("").toUpperCase();
+    }
+
+    function relLuminance([r, g, b]) {
+      const lin = [r, g, b].map((c) => {
+        const v = c / 255;
+        return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+      });
+      return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+    }
+
+    function contrastRatio(rgbA, rgbB) {
+      const l1 = relLuminance(rgbA);
+      const l2 = relLuminance(rgbB);
+      const hi = Math.max(l1, l2);
+      const lo = Math.min(l1, l2);
+      return (hi + 0.05) / (lo + 0.05);
+    }
+
+    function buildHueGradient(s, l) {
+      const stops = [];
+      for (let deg = 0; deg <= 360; deg += 30) {
+        stops.push(`hsl(${deg}, ${s}%, ${l}%)`);
+      }
+      return `linear-gradient(to right, ${stops.join(", ")})`;
+    }
+
+    const legendNodes = {};
+
+    function buildLegend() {
+      const list = document.getElementById("legendList");
+      list.innerHTML = "";
+      for (const role of ROLES) {
+        const item = document.createElement("div");
+        item.className = "legend-item";
+
+        const top = document.createElement("div");
+        top.className = "legend-top";
+
+        const info = document.createElement("div");
+        info.className = "legend-info";
+        const nameEl = document.createElement("div");
+        nameEl.className = "legend-name";
+        const titleSpan = document.createElement("span");
+        titleSpan.textContent = role.name;
+        const shiftEl = document.createElement("span");
+        shiftEl.className = "shift-tag";
+        nameEl.appendChild(titleSpan);
+        nameEl.appendChild(shiftEl);
+        const usageEl = document.createElement("div");
+        usageEl.className = "legend-usage";
+        usageEl.textContent = role.usage;
+        info.appendChild(nameEl);
+        info.appendChild(usageEl);
+
+        const badges = document.createElement("div");
+        badges.className = "legend-badges";
+
+        const dual = document.createElement("span");
+        dual.className = "dual-chips";
+        dual.title = "Light / Dark swatch";
+        const chipL = document.createElement("span");
+        chipL.className = "mini-chip";
+        const chipD = document.createElement("span");
+        chipD.className = "mini-chip";
+        dual.appendChild(chipL);
+        dual.appendChild(chipD);
+
+        const hexEl = document.createElement("span");
+        hexEl.className = "hex-code";
+        const contrastEl = document.createElement("span");
+        contrastEl.className = "contrast-badge";
+
+        badges.appendChild(dual);
+        badges.appendChild(hexEl);
+        badges.appendChild(contrastEl);
+        top.appendChild(info);
+        top.appendChild(badges);
+
+        const grid = document.createElement("div");
+        grid.className = "shift-grid";
+        grid.setAttribute("role", "radiogroup");
+        grid.setAttribute("aria-label", `${role.name} hue shift`);
+
+        const shiftButtons = [];
+        for (const shift of SHIFTS) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "shift-btn";
+          btn.dataset.shift = String(shift);
+          btn.textContent = `+${shift}°`;
+          btn.addEventListener("click", () => {
+            state.shifts[role.id] = shift;
+            syncUi();
+          });
+          grid.appendChild(btn);
+          shiftButtons.push(btn);
+        }
+
+        item.appendChild(top);
+        item.appendChild(grid);
+        list.appendChild(item);
+
+        legendNodes[role.id] = { titleSpan, shiftEl, chipL, chipD, hexEl, contrastEl, shiftButtons };
+      }
+    }
+
+    function syncPreviews() {
+      const readingSize = state.fontSize * 1.1;
+      renderReadingRow(
+        document.getElementById("dictReadingRow"),
+        [{ reading: "たべる", pitch: 2 }],
+        readingSize,
+        state.gapRatio
+      );
+      renderReadingRow(
+        document.getElementById("cardReadingRow"),
+        [
+          { reading: "ことば", pitch: 3 },
+          { reading: "ことば", pitch: 0 },
+        ],
+        readingSize,
+        state.gapRatio
+      );
+      renderPatternStrip(state.fontSize, state.gapRatio);
+    }
+
+    function syncUi() {
+      document.documentElement.dataset.theme = state.dark ? "dark" : "light";
+      document.documentElement.style.setProperty("--body", `${state.fontSize}px`);
+
+      document.getElementById("modeLightBtn").classList.toggle("active", !state.dark);
+      document.getElementById("modeDarkBtn").classList.toggle("active", state.dark);
+      document.getElementById("lightRow").classList.toggle("active-mode", !state.dark);
+      document.getElementById("darkRow").classList.toggle("active-mode", state.dark);
+      document.getElementById("lightActivePill").style.display = state.dark ? "none" : "inline-block";
+      document.getElementById("darkActivePill").style.display = state.dark ? "inline-block" : "none";
+
+      const setVal = (id, v) => {
+        const el = document.getElementById(id);
+        if (document.activeElement !== el) el.value = v;
+      };
+      document.getElementById("hueRange").value = state.hue;
+      setVal("hueNum", state.hue);
+      document.getElementById("satRange").value = state.s;
+      setVal("satNum", state.s);
+      document.getElementById("lightRange").value = state.lLight;
+      setVal("lightNum", state.lLight);
+      document.getElementById("darkRange").value = state.lDark;
+      setVal("darkNum", state.lDark);
+      document.getElementById("fontRange").value = state.fontSize;
+      setVal("fontNum", state.fontSize);
+      document.getElementById("gapRange").value = state.gapRatio.toFixed(2);
+      setVal("gapNum", state.gapRatio.toFixed(2));
+
+      const activeL = state.dark ? state.lDark : state.lLight;
+      const cardBg = state.dark ? [0x2A, 0x2A, 0x2C] : [0xFF, 0xFF, 0xFF];
+      document.getElementById("hueRange").style.background = buildHueGradient(state.s, activeL);
+
+      for (const role of ROLES) {
+        const shift = state.shifts[role.id];
+        const hue = (state.hue + shift) % 360;
+        const rgbLight = hslToRgb(hue, state.s, state.lLight);
+        const rgbDark = hslToRgb(hue, state.s, state.lDark);
+        const hexLight = rgbToHex(...rgbLight);
+        const hexDark = rgbToHex(...rgbDark);
+        const activeRgb = state.dark ? rgbDark : rgbLight;
+        const activeHex = state.dark ? hexDark : hexLight;
+
+        document.documentElement.style.setProperty(role.css, activeHex);
+        if (role.id === "accent") {
+          document.documentElement.style.setProperty(
+            "--c-accent-bg",
+            `rgba(${activeRgb[0]}, ${activeRgb[1]}, ${activeRgb[2]}, 0.14)`
+          );
+        }
+
+        const n = legendNodes[role.id];
+        n.titleSpan.style.color = activeHex;
+        n.shiftEl.textContent = `+${shift}° (${hue}°)`;
+        n.chipL.style.background = hexLight;
+        n.chipD.style.background = hexDark;
+        n.hexEl.textContent = activeHex;
+
+        const cr = contrastRatio(activeRgb, cardBg);
+        n.contrastEl.textContent = `${cr.toFixed(1)}:1`;
+        n.contrastEl.className = `contrast-badge ${cr >= 4.5 ? "good" : "warn"}`;
+
+        for (const btn of n.shiftButtons) {
+          const btnShift = Number(btn.dataset.shift);
+          const btnHue = (state.hue + btnShift) % 360;
+          const btnRgb = hslToRgb(btnHue, state.s, activeL);
+          const btnHex = rgbToHex(...btnRgb);
+          const isSelected = btnShift === shift;
+          btn.classList.toggle("active", isSelected);
+          btn.setAttribute("aria-checked", String(isSelected));
+          btn.style.background = btnHex;
+          btn.style.color = relLuminance(btnRgb) > 0.34 ? "#1D1D1F" : "#FFFFFF";
+        }
+      }
+
+      syncPreviews();
+    }
+
+    function bindPair(rangeId, numId, min, max, isFloat, setter) {
+      const range = document.getElementById(rangeId);
+      const num = document.getElementById(numId);
+      const apply = (raw) => {
+        const parsed = isFloat ? parseFloat(raw) : Math.round(Number(raw));
+        if (!Number.isFinite(parsed)) return;
+        const clamped = Math.max(min, Math.min(max, parsed));
+        setter(clamped);
+        syncUi();
+      };
+      range.addEventListener("input", () => apply(range.value));
+      num.addEventListener("input", () => apply(num.value));
+    }
+
+    document.getElementById("modeLightBtn").addEventListener("click", () => {
+      state.dark = false;
+      syncUi();
+    });
+
+    document.getElementById("modeDarkBtn").addEventListener("click", () => {
+      state.dark = true;
+      syncUi();
+    });
+
+    bindPair("hueRange", "hueNum", 0, 359, false, (v) => { state.hue = ((v % 360) + 360) % 360; });
+    bindPair("satRange", "satNum", 0, 100, false, (v) => { state.s = v; });
+    bindPair("lightRange", "lightNum", 10, 75, false, (v) => { state.lLight = v; });
+    bindPair("darkRange", "darkNum", 35, 92, false, (v) => { state.lDark = v; });
+    bindPair("fontRange", "fontNum", 13, 22, false, (v) => { state.fontSize = v; });
+    bindPair("gapRange", "gapNum", 0, 0.30, true, (v) => { state.gapRatio = Math.round(v * 100) / 100; });
+
+    for (const node of document.querySelectorAll("[data-comp]")) {
+      const btn = node.querySelector(".comp-toggle");
+      btn.addEventListener("click", () => {
+        const collapsed = node.classList.toggle("collapsed");
+        btn.textContent = collapsed ? "▸" : "▾";
+        btn.setAttribute("aria-expanded", String(!collapsed));
+      });
+    }
+
+    document.getElementById("copyBtn").addEventListener("click", async () => {
+      const lines = [
+        `Global: H0=${state.hue}deg, S=${state.s}%, L_light=${state.lLight}%, L_dark=${state.lDark}%`,
+        ...ROLES.map((r) => {
+          const shift = state.shifts[r.id];
+          const h = (state.hue + shift) % 360;
+          const hl = rgbToHex(...hslToRgb(h, state.s, state.lLight));
+          const hd = rgbToHex(...hslToRgb(h, state.s, state.lDark));
+          return `${r.name}: +${shift}deg (H=${h}deg) | Light ${hl} | Dark ${hd}`;
+        }),
+      ];
+      const text = lines.join("\n");
+      const btn = document.getElementById("copyBtn");
+      try {
+        await navigator.clipboard.writeText(text);
+        btn.textContent = "Copied!";
+      } catch {
+        btn.textContent = "Copy failed (see console)";
+        console.log(text);
+      }
+      setTimeout(() => { btn.textContent = "Copy palette values"; }, 1600);
+    });
+
+    buildLegend();
+    syncUi();
+  </script>
+</body>
+</html>
