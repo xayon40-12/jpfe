@@ -93,6 +93,13 @@ impl ParsedWord {
     }
 }
 
+/// Strip any homograph reading suffix (`様【よう】` → `様`) to recover `ParsedWord::base_word`.
+pub fn base_word_of_key(key: &str) -> &str {
+    key.strip_suffix('】')
+        .and_then(|s| s.rsplit_once('【'))
+        .map_or(key, |(base, _)| base)
+}
+
 /// Longest run of tokens tried as one JMdict headword.
 const MAX_RUN: usize = 6;
 
@@ -825,6 +832,54 @@ impl JapaneseTokenizer {
                             reading_seed = hiragana_to_katakana(hw.reading);
                             spelling = None;
                             pos = "動詞";
+                        }
+                    }
+                    // Undefined adverb ending in と (凛と → 凛 + と, ずいと → ずい + と)
+                    if pos == "副詞" && h.get(&base_word).is_none() {
+                        if let Some(stem) = base_word.strip_suffix('と') {
+                            if let Some(hw) = h.get(stem).filter(|hw| stem.chars().any(is_cjk_kanji) || hw.pos == "副詞") {
+                                if surface.ends_with('と') && surface.len() > 'と'.len_utf8() {
+                                    let split_at = span.end - 'と'.len_utf8();
+                                    let stem_reading = if *reading_in_hiragana {
+                                        hw.reading.to_string()
+                                    } else {
+                                        hiragana_to_katakana(hw.reading)
+                                    };
+                                    let homograph = h.homograph(stem, stem, &hiragana_to_katakana(hw.reading));
+                                    words.push(ParsedWord {
+                                        pronunciation: stem_reading,
+                                        pos: "副詞".to_string(),
+                                        base_word: stem.to_string(),
+                                        spelling: stem.to_string(),
+                                        span: span.start..split_at,
+                                        kind: WordKind::Word,
+                                        affixes: Vec::new(),
+                                        forms: Vec::new(),
+                                        homograph,
+                                        written_reading: None,
+                                        proper_noun: false,
+                                    });
+                                    sources.push(source.clone());
+                                    words.push(ParsedWord {
+                                        pronunciation: if *reading_in_hiragana { "と".to_string() } else { "ト".to_string() },
+                                        pos: "助詞".to_string(),
+                                        base_word: "と".to_string(),
+                                        spelling: "と".to_string(),
+                                        span: split_at..span.end,
+                                        kind: WordKind::Grammar,
+                                        affixes: Vec::new(),
+                                        forms: Vec::new(),
+                                        homograph: None,
+                                        written_reading: None,
+                                        proper_noun: false,
+                                    });
+                                    sources.push(source);
+                                    continue;
+                                }
+                                base_word = stem.to_string();
+                                reading_seed = hiragana_to_katakana(hw.reading);
+                                spelling = None;
+                            }
                         }
                     }
                 }
@@ -1866,6 +1921,13 @@ mod tests {
         assert!(is_valid_word("人々"));
         assert!(is_valid_word("abc"));
     }
+
+    #[test]
+    fn base_word_of_key_strips_homograph_suffix() {
+        assert_eq!(base_word_of_key("猫"), "猫");
+        assert_eq!(base_word_of_key("様【よう】"), "様");
+        assert_eq!(base_word_of_key("様【さま"), "様【さま");
+    }
 }
 
 #[cfg(all(test, feature = "embed-dict"))]
@@ -2375,5 +2437,58 @@ mod dictionary_tests {
         assert_eq!(words("うーす"), ["うーす"]);
         assert_eq!(keys("じと目で")[0], ("ジト目".to_string(), "じと目".to_string()));
         assert_eq!(words("言わずもがな"), ["言わずもがな"]);
+    }
+
+    #[test]
+    fn splits_undefined_to_adverbs_when_stem_is_in_jmdict() {
+        let mut tokenizer = JapaneseTokenizer::new(None, true).unwrap();
+
+        let rin = tokenizer.tokenize("凛とした声").unwrap();
+        assert_eq!(
+            (
+                rin[0].base_word.as_str(),
+                rin[0].pronunciation.as_str(),
+                rin[0].pos.as_str(),
+                rin[0].kind,
+                &"凛とした声"[rin[0].span.clone()]
+            ),
+            ("凛", "りん", "副詞", WordKind::Word, "凛")
+        );
+        assert_eq!(
+            (
+                rin[1].base_word.as_str(),
+                rin[1].pos.as_str(),
+                rin[1].kind,
+                &"凛とした声"[rin[1].span.clone()]
+            ),
+            ("と", "助詞", WordKind::Grammar, "と")
+        );
+        assert_eq!(rin[0].span.end, rin[1].span.start);
+
+        let zui = tokenizer.tokenize("ずいと前に出た").unwrap();
+        assert_eq!(
+            (
+                zui[0].base_word.as_str(),
+                zui[0].pronunciation.as_str(),
+                zui[0].pos.as_str(),
+                zui[0].kind,
+                &"ずいと前に出た"[zui[0].span.clone()]
+            ),
+            ("ずい", "ずい", "副詞", WordKind::Word, "ずい")
+        );
+        assert_eq!(
+            (
+                zui[1].base_word.as_str(),
+                zui[1].pos.as_str(),
+                zui[1].kind,
+                &"ずいと前に出た"[zui[1].span.clone()]
+            ),
+            ("と", "助詞", WordKind::Grammar, "と")
+        );
+        assert_eq!(zui[0].span.end, zui[1].span.start);
+
+        // Non-kanji noun stems must not be stripped
+        assert_ne!(words("じと")[0], "じ");
+        assert_ne!(words("びくともしない")[0], "びく");
     }
 }

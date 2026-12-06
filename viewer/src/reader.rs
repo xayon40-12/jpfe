@@ -12,7 +12,7 @@ use std::ops::{Range, RangeInclusive};
 use anyhow::{Context, Result};
 use egui::epaint::TextShape;
 use egui::{pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, FontId, Painter, Pos2, Rect, RichText, Sense, Ui, Vec2};
-use jpfe::dictionary::{component_meaning, Definitions, KanjiComponent, Kanjidic, DEFINITIONS_FILE, KANJI_FILE};
+use jpfe::dictionary::{component_meaning, Definitions, Entry, KanjiComponent, Kanjidic, DEFINITIONS_FILE, KANJI_FILE};
 use jpfe::tokenizer::{is_cjk_kanji, JapaneseTokenizer, ParsedWord, WordKind};
 use serde::{Deserialize, Serialize};
 
@@ -1395,6 +1395,50 @@ fn kanji_links(ui: &mut Ui, word: &str, size: f32, lookup: Option<&Lookup>, pale
     clicked
 }
 
+/// Split an undefined word containing kanji at a character boundary into two valid JMdict entries,
+/// avoiding 1-kana fragments and preferring balanced, common, multi-character halves.
+fn decompose_word<'a, 'd>(definitions: &'d Definitions, word: &'a str) -> Option<(&'a str, Entry<'d>, &'a str, Entry<'d>)> {
+    if word.chars().count() < 2 || !word.chars().any(is_cjk_kanji) {
+        return None;
+    }
+    let pick_entry = |part: &str| -> Option<Entry<'d>> {
+        let mut entries = definitions.lookup(part);
+        if entries.is_empty() {
+            return None;
+        }
+        if part.chars().any(is_cjk_kanji) {
+            if let Some(pos) = entries.iter().position(|e| e.spellings.contains(&part)) {
+                return Some(entries.swap_remove(pos));
+            }
+        }
+        Some(entries.swap_remove(0))
+    };
+
+    let mut best: Option<((u8, u8, isize), (&'a str, Entry<'d>, &'a str, Entry<'d>))> = None;
+    for (idx, _) in word.char_indices().skip(1) {
+        let (left, right) = word.split_at(idx);
+        let left_chars = left.chars().count();
+        let right_chars = right.chars().count();
+        if (left_chars == 1 && !left.chars().all(is_cjk_kanji))
+            || (right_chars == 1 && !right.chars().all(is_cjk_kanji))
+        {
+            continue;
+        }
+        let (Some(left_entry), Some(right_entry)) = (pick_entry(left), pick_entry(right)) else {
+            continue;
+        };
+        let score = (
+            u8::from(left_chars >= 2) + u8::from(right_chars >= 2),
+            u8::from(left_entry.common.contains(&left)) + u8::from(right_entry.common.contains(&right)),
+            -(left_chars as isize - right_chars as isize).abs(),
+        );
+        if best.as_ref().is_none_or(|(best_score, _)| score > *best_score) {
+            best = Some((score, (left, left_entry, right, right_entry)));
+        }
+    }
+    best.map(|(_, pair)| pair)
+}
+
 /// Width of the word and kanji windows, in their font sizes.
 const WORD_POPUP_WIDTH: f32 = 20.0;
 pub(crate) const KANJI_POPUP_WIDTH: f32 = 18.5;
@@ -1758,6 +1802,66 @@ pub(crate) fn word_ui(
     };
     if entries.is_empty() {
         note(ui, if word.kind == WordKind::Number { "A number (not in word lists)." } else { "Not in the dictionary." });
+        if word.kind != WordKind::Number {
+            if let Some((left, left_entry, right, right_entry)) = decompose_word(&lookup.words, &word.base_word) {
+                ui.separator();
+                note(ui, "Parts");
+                for (part, entry) in [(left, left_entry), (right, right_entry)] {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        clicked = kanji_links(ui, part, body * 1.1, Some(lookup), palette).or(clicked);
+                        if let Some(&reading) = entry.readings.first().filter(|&&r| r != part) {
+                            ui.label(RichText::new("【").size(body).color(palette.secondary_text));
+                            ui.label(RichText::new(reading).size(body).color(palette.reading));
+                            ui.label(RichText::new("】").size(body).color(palette.secondary_text));
+                        }
+                        if let Some(sense) = entry.senses.first() {
+                            ui.add(
+                                egui::Label::new(RichText::new(format!(" {}", sense.glosses)).size(body).color(text_color))
+                                    .wrap_mode(egui::TextWrapMode::Wrap),
+                            );
+                        }
+                    });
+                }
+            } else {
+                let mut seen = Vec::new();
+                let kanji_meanings: Vec<(char, Vec<&str>)> = word
+                    .base_word
+                    .chars()
+                    .filter(|&c| {
+                        let fresh = is_cjk_kanji(c) && !seen.contains(&c);
+                        if fresh {
+                            seen.push(c);
+                        }
+                        fresh
+                    })
+                    .filter_map(|c| lookup.kanji.lookup(c).filter(|k| !k.meanings.is_empty()).map(|k| (c, k.meanings)))
+                    .collect();
+                if !kanji_meanings.is_empty() {
+                    ui.separator();
+                    note(ui, "Kanji");
+                    for (c, meanings) in kanji_meanings {
+                        let (short, full_tooltip) = if meanings.len() > 4 {
+                            (format!("{}…", meanings[..4].join("; ")), Some(meanings.join("; ")))
+                        } else {
+                            (meanings.join("; "), None)
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = body * 0.35;
+                            let mut buf = [0u8; 4];
+                            let s = c.encode_utf8(&mut buf);
+                            clicked = kanji_links(ui, s, body * 1.15, Some(lookup), palette).or(clicked);
+                            let mut job = colored(ui, &[(&short, text_color)], body * 0.9, false);
+                            job.wrap.max_width = ui.available_width().max(body * 4.0);
+                            let resp = ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Wrap));
+                            if let Some(full) = full_tooltip {
+                                resp.on_hover_text(full);
+                            }
+                        });
+                    }
+                }
+            }
+        }
     }
     for (i, entry) in entries.iter().take(MAX_ENTRIES).enumerate() {
         ui.separator();
@@ -2741,5 +2845,78 @@ mod tests {
         assert_eq!((popup.kanji, popup.previous()), ('吾', Some('語')));
         popup.back();
         assert_eq!((popup.kanji, popup.previous()), ('語', None));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn word_ui_falls_back_to_subwords_and_kanji_meanings() {
+        let lookup = Lookup::embedded();
+        for (compound, expected_left, expected_right) in [
+            ("剣神", "剣", "神"),
+            ("秒間", "秒", "間"),
+            ("紙束", "紙", "束"),
+            ("髪色", "髪", "色"),
+        ] {
+            let (l, _, r, _) = decompose_word(&lookup.words, compound).unwrap_or_else(|| panic!("expected split for {compound}"));
+            assert_eq!((l, r), (expected_left, expected_right));
+        }
+        assert!(decompose_word(&lookup.words, "ズビャグォン").is_none());
+        assert!(decompose_word(&lookup.words, "閃").is_none());
+
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let palette = Palette::of(&egui::Visuals::light());
+
+        let render_word_str = |w: &str| -> Vec<(String, f32)> {
+            let parsed = ParsedWord {
+                base_word: w.to_string(),
+                spelling: w.to_string(),
+                pronunciation: String::new(),
+                pos: "名詞".to_string(),
+                span: 0..w.len(),
+                kind: WordKind::Word,
+                affixes: Vec::new(),
+                forms: Vec::new(),
+                homograph: None,
+                written_reading: None,
+                proper_noun: false,
+            };
+            let used = usage(&lookup.words, &parsed, Next::Nothing);
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 600.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    word_ui(ui, &parsed, w, Some(&lookup), Some(&used), WordDisplay::InContext, 17.0, DEFAULT_PITCH_GAP, palette);
+                });
+            });
+            output.textures_delta.clear();
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                collect_text_positions(&clipped.shape, &mut texts);
+            }
+            texts
+        };
+
+        // Tier 1: Sub-word parts for 剣神
+        let kenshin = render_word_str("剣神");
+        assert!(kenshin.iter().any(|(t, _)| t == "Parts"), "expected Parts section for 剣神: {kenshin:?}");
+        assert!(kenshin.iter().any(|(t, _)| t.contains("sword") || t.contains("blade")));
+        assert!(kenshin.iter().any(|(t, _)| t.contains("god") || t.contains("deity")));
+
+        // Tier 2: Constituent kanji meanings for single kanji 閃 and non-decomposable 瘴毒
+        let sen = render_word_str("閃");
+        assert!(sen.iter().any(|(t, _)| t == "Kanji"), "expected Kanji section for 閃: {sen:?}");
+        assert!(sen.iter().any(|(t, _)| t.contains("flash")));
+
+        let miasma = render_word_str("瘴毒");
+        assert!(miasma.iter().any(|(t, _)| t == "Kanji"), "expected Kanji section for 瘴毒: {miasma:?}");
+        assert!(miasma.iter().any(|(t, _)| t.contains("poison")));
+
+        // Pure katakana without dictionary entry shows only Not in the dictionary.
+        let kata = render_word_str("ズビャグォン");
+        assert!(kata.iter().any(|(t, _)| t == "Not in the dictionary."));
+        assert!(!kata.iter().any(|(t, _)| t == "Parts" || t == "Kanji"));
     }
 }

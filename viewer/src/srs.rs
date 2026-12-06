@@ -1,7 +1,7 @@
 //! FSRS-6 spaced repetition scheduler, event-sourced review log, conflict-free sync merge,
 //! and damped adaptive daily new-card controller.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +11,9 @@ pub const DEFAULT_WEIGHTS: [f64; 21] = [
     1.4835, 0.0614, 0.2629, 1.6483, 0.6014, 1.8729, 0.5425, 0.0912, 0.0658, 0.1542,
 ];
 
-/// Binary grading grades matching FSRS (1 = Again/Wrong, 3 = Good/Correct).
+/// Binary grading grades matching FSRS (1 = Again/Wrong, 3 = Good/Correct),
+/// plus a tombstone grade (0 = Deleted) to permanently remove a card across synced devices.
+pub const GRADE_DELETED: u8 = 0;
 pub const GRADE_AGAIN: u8 = 1;
 pub const GRADE_GOOD: u8 = 3;
 
@@ -314,10 +316,17 @@ fn step_card(prev: Option<&CardState>, word: &str, grade: u8, event_ms: u64, r_t
     }
 }
 
+/// Words permanently deleted from the SRS deck (any event with [`GRADE_DELETED`]).
+pub fn deleted_words(events: &[ReviewEvent]) -> HashSet<String> {
+    events.iter().filter(|e| e.g == GRADE_DELETED).map(|e| e.w.clone()).collect()
+}
+
 /// Replay a review log (sorted by `(t, w)`) to compute the current FSRS-6 state of every word.
+/// Words with a [`GRADE_DELETED`] tombstone are omitted completely.
 pub fn replay(events: &[ReviewEvent], settings: &SrsSettings) -> HashMap<String, CardState> {
     let settings = settings.clamped();
-    let mut ordered: Vec<&ReviewEvent> = events.iter().collect();
+    let deleted = deleted_words(events);
+    let mut ordered: Vec<&ReviewEvent> = events.iter().filter(|e| !deleted.contains(&e.w)).collect();
     ordered.sort_by(|a, b| a.t.cmp(&b.t).then_with(|| a.w.cmp(&b.w)));
     let mut states: HashMap<String, CardState> = HashMap::new();
     for event in ordered {
@@ -384,7 +393,7 @@ pub fn new_introduced_today(states: &HashMap<String, CardState>, today: u64) -> 
 /// Weekly live adaptation of `settings.alpha` using rolling 7-day actual review counts.
 /// Returns `true` if `settings` changed.
 pub fn adapt_alpha_if_due(events: &[ReviewEvent], today: u64, settings: &mut SrsSettings) -> bool {
-    let Some(earliest) = events.iter().map(|e| study_day(e.t)).min() else {
+    let Some(earliest) = events.iter().filter(|e| e.g != GRADE_DELETED).map(|e| study_day(e.t)).min() else {
         return false;
     };
     if today < earliest.saturating_add(7) {
@@ -398,7 +407,7 @@ pub fn adapt_alpha_if_due(events: &[ReviewEvent], today: u64, settings: &mut Srs
         .iter()
         .filter(|e| {
             let d = study_day(e.t);
-            d >= window_start && d < today
+            e.g != GRADE_DELETED && d >= window_start && d < today
         })
         .count();
     // Skip inactive weeks so taking a break does not artificially deflate alpha
@@ -583,5 +592,40 @@ mod tests {
         }
         assert!(adapt_alpha_if_due(&light, start_day + 7, &mut light_settings));
         assert!(light_settings.alpha < 8.0);
+    }
+
+    #[test]
+    fn deleted_tombstone_removes_card_across_replay_sync_and_alpha() {
+        let settings = SrsSettings::default();
+        let t0 = day_ms(100, 10);
+        let t1 = day_ms(102, 10);
+        let t2 = day_ms(108, 10);
+
+        let dev_a = vec![
+            ReviewEvent { t: t0, w: "猫".into(), g: GRADE_GOOD, m: None, b: Some("h1".into()), c: Some(0) },
+            ReviewEvent { t: t1, w: "犬".into(), g: GRADE_AGAIN, m: None, b: Some("h1".into()), c: Some(0) },
+            ReviewEvent { t: t2, w: "猫".into(), g: GRADE_DELETED, m: None, b: None, c: None },
+        ];
+        let dev_b = vec![
+            ReviewEvent { t: t0, w: "猫".into(), g: GRADE_GOOD, m: None, b: Some("h1".into()), c: Some(0) },
+            ReviewEvent { t: t1 + 500, w: "猫".into(), g: GRADE_GOOD, m: None, b: Some("h1".into()), c: Some(0) },
+        ];
+
+        let merged = merge_reviews(&dev_a, &dev_b);
+        let roundtrip = decode_jsonl(&encode_jsonl(&merged));
+        assert_eq!(roundtrip, merged);
+
+        let deleted = deleted_words(&roundtrip);
+        assert!(deleted.contains("猫"));
+        assert!(!deleted.contains("犬"));
+
+        let states = replay(&roundtrip, &settings);
+        assert!(!states.contains_key("猫"));
+        assert!(states.contains_key("犬"));
+
+        // Tombstones alone do not trigger alpha adaptation
+        let mut s = SrsSettings::default();
+        let only_deleted = vec![ReviewEvent { t: t0, w: "猫".into(), g: GRADE_DELETED, m: None, b: None, c: None }];
+        assert!(!adapt_alpha_if_due(&only_deleted, 200, &mut s));
     }
 }

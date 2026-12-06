@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui};
-use jpfe::tokenizer::{JapaneseTokenizer, ParsedWord, WordKind};
+use jpfe::tokenizer::{base_word_of_key, JapaneseTokenizer, ParsedWord, WordKind};
 
 use crate::book::Book;
 use crate::reader::{self, Lookup, WordDisplay};
@@ -252,6 +252,9 @@ pub enum FlashcardAction {
         grade: u8,
         history_index: usize,
     },
+    Delete {
+        word: String,
+    },
 }
 
 pub struct Flashcards {
@@ -259,6 +262,7 @@ pub struct Flashcards {
     pub book: u64,
     cache: ChapterCache,
     states: HashMap<String, CardState>,
+    deleted: HashSet<String>,
     states_key: Option<(u64, SrsSettingsKey)>,
     history: Vec<HistoryEntry>,
     history_seeded: bool,
@@ -270,6 +274,9 @@ pub struct Flashcards {
     relearn_cooldown: HashMap<String, u32>,
     drag: Option<SwipeDrag>,
     kanji_popup: Option<reader::KanjiPopup>,
+    pending_delete: Option<(String, String)>,
+    #[cfg(test)]
+    last_delete_btn_rect: Rect,
     popups: u64,
     hint_dismissed: bool,
 }
@@ -299,6 +306,7 @@ impl Flashcards {
             book,
             cache: ChapterCache::default(),
             states: HashMap::new(),
+            deleted: HashSet::new(),
             states_key: None,
             history: Vec::new(),
             history_seeded: false,
@@ -310,6 +318,9 @@ impl Flashcards {
             relearn_cooldown: HashMap::new(),
             drag: None,
             kanji_popup: None,
+            pending_delete: None,
+            #[cfg(test)]
+            last_delete_btn_rect: Rect::NOTHING,
             popups: 0,
             hint_dismissed: false,
         }
@@ -322,6 +333,7 @@ impl Flashcards {
             self.current = None;
             self.current_revealed = false;
             self.kanji_popup = None;
+            self.pending_delete = None;
             self.drag = None;
         }
     }
@@ -330,6 +342,7 @@ impl Flashcards {
     pub fn sync_events(&mut self, events: &[ReviewEvent], events_version: u64, srs_settings: &SrsSettings) {
         let key = (events_version, SrsSettingsKey::from(srs_settings));
         if self.states_key != Some(key) {
+            self.deleted = srs::deleted_words(events);
             self.states = srs::replay(events, srs_settings);
             self.states_key = Some(key);
             if !self.history_seeded {
@@ -342,7 +355,10 @@ impl Flashcards {
 
     fn seed_history(&mut self, events: &[ReviewEvent]) {
         self.history_seeded = true;
-        let mut ordered: Vec<&ReviewEvent> = events.iter().collect();
+        let mut ordered: Vec<&ReviewEvent> = events
+            .iter()
+            .filter(|e| e.g != srs::GRADE_DELETED && !self.deleted.contains(&e.w))
+            .collect();
         ordered.sort_by(|a, b| a.t.cmp(&b.t).then_with(|| a.w.cmp(&b.w)));
         let start = ordered.len().saturating_sub(MAX_HISTORY);
         self.history = ordered[start..]
@@ -353,10 +369,16 @@ impl Flashcards {
     }
 
     fn reconcile_history(&mut self, events: &[ReviewEvent]) {
+        self.history.retain(|entry| !self.deleted.contains(&entry.word));
         // Keep history entries up to date with any remote overwrites, and append any newly synced events
         for entry in &mut self.history {
             if let Some(ev) = events.iter().find(|e| e.t == entry.t && e.w == entry.word) {
                 entry.grade = ev.g;
+            }
+        }
+        if let Some(cursor) = self.history_cursor {
+            if cursor >= self.history.len() {
+                self.history_cursor = None;
             }
         }
         if self.history.is_empty() && !events.is_empty() {
@@ -412,23 +434,58 @@ impl Flashcards {
         self.hint_dismissed = true;
     }
 
+    /// Remove a permanently deleted card from local session state, history, and current queue.
+    pub fn on_deleted(&mut self, word: &str) {
+        self.deleted.insert(word.to_string());
+        self.states.remove(word);
+        self.relearn_cooldown.remove(word);
+        let prev_cursor = self.history_cursor;
+        let mut removed_before_or_at = 0usize;
+        let mut idx = 0usize;
+        self.history.retain(|entry| {
+            let keep = entry.word != word;
+            if !keep && prev_cursor.is_some_and(|c| idx <= c) {
+                removed_before_or_at += 1;
+            }
+            idx += 1;
+            keep
+        });
+        self.history_cursor = match prev_cursor {
+            Some(_) if self.history.is_empty() => None,
+            Some(c) => {
+                let adjusted = c.saturating_sub(removed_before_or_at);
+                (adjusted < self.history.len()).then_some(adjusted)
+            }
+            None => None,
+        };
+        if self.current.as_ref().is_some_and(|c| c.word == word) {
+            self.current = None;
+            self.current_revealed = false;
+        }
+        self.kanji_popup = None;
+        self.drag = None;
+        self.pending_delete = None;
+    }
+
     /// Ensure `self.current` holds the next card to study (if any).
     fn ensure_current(
         &mut self,
         books: &[Book],
         generation: u64,
         tokenizer: Option<&mut JapaneseTokenizer>,
+        lookup: Option<&Lookup>,
         srs_settings: &SrsSettings,
         now_ms: u64,
     ) {
         let today = srs::study_day(now_ms);
-        // Validate pinned card if its origin is no longer valid (e.g. overwritten in history)
+        // Validate pinned card if its origin is no longer valid (e.g. overwritten in history or deleted)
         if let Some(active) = &self.current {
-            let still_valid = match active.kind {
-                CardOrigin::Relearning => self.states.get(&active.word).is_some_and(|s| s.relearning),
-                CardOrigin::Due => self.states.get(&active.word).is_some_and(|s| !s.relearning && s.due_day <= today),
-                CardOrigin::New { .. } => !self.states.contains_key(&active.word),
-            };
+            let still_valid = !self.deleted.contains(&active.word)
+                && match active.kind {
+                    CardOrigin::Relearning => self.states.get(&active.word).is_some_and(|s| s.relearning),
+                    CardOrigin::Due => self.states.get(&active.word).is_some_and(|s| !s.relearning && s.due_day <= today),
+                    CardOrigin::New { .. } => !self.states.contains_key(&active.word),
+                };
             if !still_valid {
                 self.current = None;
                 self.current_revealed = false;
@@ -437,7 +494,7 @@ impl Flashcards {
         if self.current.is_some() {
             return;
         }
-        self.current = self.pick_next_card(books, generation, tokenizer, srs_settings, now_ms);
+        self.current = self.pick_next_card(books, generation, tokenizer, lookup, srs_settings, now_ms);
         self.current_revealed = false;
     }
 
@@ -446,6 +503,7 @@ impl Flashcards {
         books: &[Book],
         generation: u64,
         tokenizer: Option<&mut JapaneseTokenizer>,
+        lookup: Option<&Lookup>,
         srs_settings: &SrsSettings,
         now_ms: u64,
     ) -> Option<ActiveCard> {
@@ -485,21 +543,26 @@ impl Flashcards {
         let quota = srs::daily_new_quota(&self.states, today, srs_settings) + self.extra_new_today;
         let introduced = srs::new_introduced_today(&self.states, today);
         if introduced < quota {
-            if let (Some(book), Some(tok)) = (books.iter().find(|b| b.id == self.book), tokenizer) {
+            if let (Some(book), Some(tok), Some(lookup)) = (books.iter().find(|b| b.id == self.book), tokenizer, lookup) {
                 let known_elsewhere: HashSet<&str> = books.iter().flat_map(|b| b.learned_words()).collect();
                 let start_chapter = book.learned.map_or(0, |pos| pos + 1);
                 for ch in start_chapter..book.chapters.len() {
-                    let has_unseen = book.words[ch]
-                        .iter()
-                        .any(|w| !self.states.contains_key(w.as_str()) && !known_elsewhere.contains(w.as_str()));
+                    let has_unseen = book.words[ch].iter().any(|w| {
+                        !self.deleted.contains(w.as_str())
+                            && !self.states.contains_key(w.as_str())
+                            && !known_elsewhere.contains(w.as_str())
+                            && lookup.words.contains(base_word_of_key(w))
+                    });
                     if !has_unseen {
                         continue;
                     }
                     let list = self.cache.chapter_words(book, ch, tok, generation);
-                    if let Some(ctx) = list
-                        .iter()
-                        .find(|c| !self.states.contains_key(&c.key) && !known_elsewhere.contains(c.key.as_str()))
-                    {
+                    if let Some(ctx) = list.iter().find(|c| {
+                        !self.deleted.contains(&c.key)
+                            && !self.states.contains_key(&c.key)
+                            && !known_elsewhere.contains(c.key.as_str())
+                            && lookup.words.has_definition(&c.parsed.base_word, &c.parsed.pronunciation, &c.parsed.pos)
+                    }) {
                         return Some(ActiveCard {
                             word: ctx.key.clone(),
                             kind: CardOrigin::New { chapter: ch },
@@ -561,19 +624,24 @@ impl Flashcards {
         synthetic_context(word_key, active_book)
     }
 
-    fn due_and_new_counts(&self, books: &[Book], srs_settings: &SrsSettings, now_ms: u64) -> (usize, usize, usize) {
+    fn due_and_new_counts(&self, books: &[Book], lookup: Option<&Lookup>, srs_settings: &SrsSettings, now_ms: u64) -> (usize, usize, usize) {
         let today = srs::study_day(now_ms);
         let due_count = self.states.values().filter(|s| s.relearning || s.due_day <= today).count();
         let quota = srs::daily_new_quota(&self.states, today, srs_settings) + self.extra_new_today;
         let introduced = srs::new_introduced_today(&self.states, today);
         let mut new_left = quota.saturating_sub(introduced);
-        if let Some(book) = books.iter().find(|b| b.id == self.book) {
+        if let (Some(book), Some(lookup)) = (books.iter().find(|b| b.id == self.book), lookup) {
             let known_elsewhere: HashSet<&str> = books.iter().flat_map(|b| b.learned_words()).collect();
             let start = book.learned.map_or(0, |p| p + 1);
             let available: usize = book.words[start..]
                 .iter()
                 .flat_map(|ws| ws.iter())
-                .filter(|w| !self.states.contains_key(w.as_str()) && !known_elsewhere.contains(w.as_str()))
+                .filter(|w| {
+                    !self.deleted.contains(w.as_str())
+                        && !self.states.contains_key(w.as_str())
+                        && !known_elsewhere.contains(w.as_str())
+                        && lookup.words.contains(base_word_of_key(w))
+                })
                 .take(new_left)
                 .count();
             new_left = available;
@@ -607,10 +675,10 @@ impl Flashcards {
             }
         }
         if self.history_cursor.is_none() {
-            self.ensure_current(books, generation, tokenizer.as_deref_mut(), srs_settings, now_ms);
+            self.ensure_current(books, generation, tokenizer.as_deref_mut(), lookup, srs_settings, now_ms);
         }
 
-        let (due_count, new_left, _quota) = self.due_and_new_counts(books, srs_settings, now_ms);
+        let (due_count, new_left, _quota) = self.due_and_new_counts(books, lookup, srs_settings, now_ms);
 
         // Navigation & status strip: ‹ › Current + status counter
         ui.horizontal_wrapped(|ui| {
@@ -623,6 +691,7 @@ impl Flashcards {
                 });
                 self.history_revealed = true;
                 self.kanji_popup = None;
+                self.pending_delete = None;
                 self.drag = None;
             }
             if ui.add_enabled(can_next, egui::Button::new("›")).on_hover_text("Next reviewed card").clicked() {
@@ -632,11 +701,13 @@ impl Flashcards {
                 };
                 self.history_revealed = true;
                 self.kanji_popup = None;
+                self.pending_delete = None;
                 self.drag = None;
             }
             if ui.add_enabled(can_next, egui::Button::new("Current")).on_hover_text("Return to current card").clicked() {
                 self.history_cursor = None;
                 self.kanji_popup = None;
+                self.pending_delete = None;
                 self.drag = None;
             }
             ui.add_space(6.0);
@@ -700,24 +771,31 @@ impl Flashcards {
 
         let revealed = if history_info.is_some() { self.history_revealed } else { self.current_revealed };
         let body = reader::popup_body(font_size);
+        let modal_open = show_settings || self.pending_delete.is_some();
 
-        // Keyboard shortcuts (ignored when settings open or a widget owns keyboard input)
+        // Keyboard shortcuts (ignored when settings/confirm modal open or a widget owns keyboard input)
         if !show_settings && !ctx.egui_wants_keyboard_input() {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.kanji_popup = None;
-            }
-            if ctx.input(|i| i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter)) {
-                if history_info.is_some() {
-                    self.history_revealed = !self.history_revealed;
+                if self.pending_delete.is_some() {
+                    self.pending_delete = None;
                 } else {
-                    self.current_revealed = !self.current_revealed;
+                    self.kanji_popup = None;
                 }
             }
-            if self.kanji_popup.is_none() {
-                let (left, right) = ctx.input(|i| (i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight)));
-                if left != right {
-                    let grade = if left { GRADE_AGAIN } else { GRADE_GOOD };
-                    action = Some(make_action(&word_key, grade, &word_ctx, &history_info));
+            if !modal_open {
+                if ctx.input(|i| i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter)) {
+                    if history_info.is_some() {
+                        self.history_revealed = !self.history_revealed;
+                    } else {
+                        self.current_revealed = !self.current_revealed;
+                    }
+                }
+                if self.kanji_popup.is_none() {
+                    let (left, right) = ctx.input(|i| (i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight)));
+                    if left != right {
+                        let grade = if left { GRADE_AGAIN } else { GRADE_GOOD };
+                        action = Some(make_action(&word_key, grade, &word_ctx, &history_info));
+                    }
                 }
             }
         }
@@ -732,6 +810,8 @@ impl Flashcards {
         let card_outer_h = (area.height() - buttons_h - gap - bottom_pad).max(180.0);
 
         let mut card_rect = Rect::NOTHING;
+        let mut delete_btn_rect = Rect::NOTHING;
+        let mut delete_clicked = false;
         let mut clicked_kanji: Option<char> = None;
         let mut flip_requested = false;
         let mut swipe_grade: Option<u8> = None;
@@ -765,13 +845,29 @@ impl Flashcards {
                 ui.set_width(inner_w);
                 ui.set_min_height(inner_h);
                 if !revealed {
-                    // Front of card
-                    let (front_rect, resp) = ui.allocate_exact_size(vec2(inner_w, inner_h), Sense::click_and_drag());
+                    // Front of card: header row with centered badge and subtle top-right delete icon
+                    let header_h = 26.0;
+                    let (header_rect, _) = ui.allocate_exact_size(vec2(inner_w, header_h), Sense::hover());
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(header_rect), |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(&badge_text).small().color(palette.secondary_text));
+                        });
+                    });
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(header_rect), |ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let del_resp = delete_card_button(ui, palette);
+                            delete_btn_rect = del_resp.rect;
+                            if del_resp.clicked() {
+                                delete_clicked = true;
+                            }
+                        });
+                    });
+                    let body_h = (inner_h - header_h).max(114.0);
+                    let (front_rect, resp) = ui.allocate_exact_size(vec2(inner_w, body_h), Sense::click_and_drag());
                     ui.scope_builder(egui::UiBuilder::new().max_rect(front_rect), |ui| {
                         ui.vertical_centered(|ui| {
-                            ui.add_space(8.0);
-                            ui.label(RichText::new(&badge_text).small().color(palette.secondary_text));
-                            ui.add_space(((inner_h - 110.0) * 0.45).max(16.0));
+                            ui.add_space(((body_h - 90.0) * 0.45).max(12.0));
                             ui.label(RichText::new(&word_ctx.display_word).size((font_size * 2.4).clamp(36.0, 64.0)));
                             if !self.hint_dismissed {
                                 ui.add_space(18.0);
@@ -781,22 +877,36 @@ impl Flashcards {
                     });
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
                         && self.drag.is_none_or(|d| d.locked != Some(true))
+                        && !delete_clicked
+                        && !modal_open
                     {
                         flip_requested = true;
                     }
                 } else {
-                    // Back of card: optional history banner, dictionary window, then first sentence at bottom
+                    // Back of card: optional history banner + top-right delete icon, dictionary window, then first sentence at bottom
                     let card_inner_bottom = ui.cursor().top() + inner_h;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(&badge_text).small().color(palette.secondary_text));
-                        if let Some((_, ref entry)) = history_info {
-                            let label = if entry.grade == GRADE_AGAIN {
-                                RichText::new("Swipe or ← / → to overwrite").small().color(palette.orange)
-                            } else {
-                                RichText::new("Swipe or ← / → to overwrite").small().color(palette.secondary_text)
-                            };
-                            ui.label(label);
-                        }
+                    ui.horizontal(|ui| {
+                        let left_w = (inner_w - 30.0).max(100.0);
+                        ui.allocate_ui_with_layout(vec2(left_w, 26.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(&badge_text).small().color(palette.secondary_text));
+                                if let Some((_, ref entry)) = history_info {
+                                    let label = if entry.grade == GRADE_AGAIN {
+                                        RichText::new("Swipe or ← / → to overwrite").small().color(palette.orange)
+                                    } else {
+                                        RichText::new("Swipe or ← / → to overwrite").small().color(palette.secondary_text)
+                                    };
+                                    ui.label(label);
+                                }
+                            });
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let del_resp = delete_card_button(ui, palette);
+                            delete_btn_rect = del_resp.rect;
+                            if del_resp.clicked() {
+                                delete_clicked = true;
+                            }
+                        });
                     });
                     ui.separator();
 
@@ -948,34 +1058,46 @@ impl Flashcards {
 
         // Action buttons pinned cleanly above the bottom edge of the viewport
         ui.scope_builder(egui::UiBuilder::new().max_rect(buttons_rect), |ui| {
-            ui.horizontal(|ui| {
-                if !revealed {
-                    if ui.add_sized([card_width, buttons_h], theme::primary_button("Show answer (Space)", palette)).clicked() {
-                        flip_requested = true;
+            ui.add_enabled_ui(!modal_open, |ui| {
+                ui.horizontal(|ui| {
+                    if !revealed {
+                        if ui.add_sized([card_width, buttons_h], theme::primary_button("Show answer (Space)", palette)).clicked() {
+                            flip_requested = true;
+                        }
+                    } else {
+                        let card_state = self.states.get(&word_key);
+                        let good_hint = srs::preview_next_interval(card_state, &word_key, GRADE_GOOD, now_ms, srs_settings);
+                        let again_hint = srs::preview_next_interval(card_state, &word_key, GRADE_AGAIN, now_ms, srs_settings);
+                        let half = ((card_width - 8.0) / 2.0).max(100.0);
+                        let wrong_btn = egui::Button::new(format!("← Wrong ({again_hint})"))
+                            .stroke(Stroke::new(1.0, Color32::from_rgb(0xE0, 0x4F, 0x5F)));
+                        if ui.add_sized([half, buttons_h], wrong_btn).clicked() {
+                            button_grade = Some(GRADE_AGAIN);
+                        }
+                        let right_btn = egui::Button::new(
+                            RichText::new(format!("Correct ({good_hint}) →")).color(Color32::WHITE),
+                        )
+                        .fill(palette.green)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(6));
+                        if ui.add_sized([half, buttons_h], right_btn).clicked() {
+                            button_grade = Some(GRADE_GOOD);
+                        }
                     }
-                } else {
-                    let card_state = self.states.get(&word_key);
-                    let good_hint = srs::preview_next_interval(card_state, &word_key, GRADE_GOOD, now_ms, srs_settings);
-                    let again_hint = srs::preview_next_interval(card_state, &word_key, GRADE_AGAIN, now_ms, srs_settings);
-                    let half = ((card_width - 8.0) / 2.0).max(100.0);
-                    let wrong_btn = egui::Button::new(format!("← Wrong ({again_hint})"))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(0xE0, 0x4F, 0x5F)));
-                    if ui.add_sized([half, buttons_h], wrong_btn).clicked() {
-                        button_grade = Some(GRADE_AGAIN);
-                    }
-                    let right_btn = egui::Button::new(
-                        RichText::new(format!("Correct ({good_hint}) →")).color(Color32::WHITE),
-                    )
-                    .fill(palette.green)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(6));
-                    if ui.add_sized([half, buttons_h], right_btn).clicked() {
-                        button_grade = Some(GRADE_GOOD);
-                    }
-                }
+                });
             });
         });
         ui.advance_cursor_after_rect(area);
+
+        if delete_clicked {
+            self.pending_delete = Some((word_key.clone(), word_ctx.display_word.clone()));
+            self.drag = None;
+            self.kanji_popup = None;
+        }
+        #[cfg(test)]
+        {
+            self.last_delete_btn_rect = delete_btn_rect;
+        }
 
         if flip_requested {
             if history_info.is_some() {
@@ -986,7 +1108,7 @@ impl Flashcards {
         }
 
         // Swipe & click gesture tracking on the card body (front or back)
-        if self.kanji_popup.is_none() {
+        if self.kanji_popup.is_none() && self.pending_delete.is_none() {
             let (pressed, down, clicked, origin, pos, release_pos) = ctx.input(|i| {
                 (
                     i.pointer.primary_pressed(),
@@ -997,8 +1119,10 @@ impl Flashcards {
                     i.pointer.interact_pos().or(i.pointer.latest_pos()),
                 )
             });
-            if pressed && !show_settings {
-                if let Some(orig) = origin.filter(|o| card_rect.contains(*o) && ctx.layer_id_at(*o) == Some(ui.layer_id())) {
+            if pressed && !show_settings && !delete_clicked {
+                if let Some(orig) = origin.filter(|o| {
+                    card_rect.contains(*o) && !delete_btn_rect.contains(*o) && ctx.layer_id_at(*o) == Some(ui.layer_id())
+                }) {
                     self.drag = Some(SwipeDrag { origin: orig, delta: egui::Vec2::ZERO, locked: None });
                 }
             } else if down {
@@ -1027,13 +1151,16 @@ impl Flashcards {
                 } else if drag.locked.is_none()
                     && revealed
                     && !show_settings
+                    && !delete_clicked
                     && clicked_kanji.is_none()
                     && action.is_none()
                     && button_grade.is_none()
                 {
                     let same_spot = release_pos.is_some_and(|p| p.distance(drag.origin) <= 6.0);
                     if (clicked || same_spot)
-                        && release_pos.is_some_and(|p| card_rect.contains(p) && ctx.layer_id_at(p) == Some(ui.layer_id()))
+                        && release_pos.is_some_and(|p| {
+                            card_rect.contains(p) && !delete_btn_rect.contains(p) && ctx.layer_id_at(p) == Some(ui.layer_id())
+                        })
                     {
                         if history_info.is_some() {
                             self.history_revealed = false;
@@ -1045,7 +1172,7 @@ impl Flashcards {
             }
         } else {
             self.drag = None;
-            if !show_settings && clicked_kanji.is_none() {
+            if self.kanji_popup.is_some() && !modal_open && clicked_kanji.is_none() && !delete_clicked {
                 let clicked_card = ctx.input(|i| {
                     i.pointer
                         .primary_clicked()
@@ -1062,6 +1189,62 @@ impl Flashcards {
 
         if let Some(grade) = swipe_grade.or(button_grade) {
             action = Some(make_action(&word_key, grade, &word_ctx, &history_info));
+        }
+
+        // Permanent delete confirmation modal
+        if let Some((del_key, del_display)) = self.pending_delete.clone() {
+            let screen = ctx.content_rect();
+            egui::Area::new(egui::Id::unique("flashcard-delete-scrim"))
+                .order(egui::Order::Middle)
+                .fixed_pos(screen.min)
+                .interactable(true)
+                .show(&ctx, |ui| {
+                    let (_, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                    ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(90));
+                    if resp.clicked() {
+                        // Keep modal explicit until user confirms or cancels
+                    }
+                });
+
+            let mut open = true;
+            let mut cancel = false;
+            let mut confirm = false;
+            let modal_w = 320.0_f32.min((screen.width() - 32.0).max(220.0));
+            egui::Window::new("Delete card?")
+                .id(egui::Id::unique("flashcard-delete-confirm"))
+                .order(egui::Order::Foreground)
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .default_width(modal_w)
+                .max_width(modal_w)
+                .show(&ctx, |ui| {
+                    ui.label(format!("Permanently delete 「{del_display}」 from your flashcard deck?"));
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("This word will not appear in your flashcards again.").small().color(palette.secondary_text));
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let del_btn = egui::Button::new(RichText::new("Delete permanently").color(Color32::WHITE))
+                                .fill(Color32::from_rgb(0xE0, 0x4F, 0x5F))
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(6));
+                            if ui.add(del_btn).clicked() {
+                                confirm = true;
+                            }
+                        });
+                    });
+                });
+            if confirm {
+                self.pending_delete = None;
+                action = Some(FlashcardAction::Delete { word: del_key });
+            } else if cancel || !open {
+                self.pending_delete = None;
+            }
         }
 
         // Kanji popup handling (same KANJIDIC window as the reader)
@@ -1145,6 +1328,41 @@ impl Flashcards {
     }
 }
 
+/// Minimalist light-grey trashbin icon button for permanently deleting a card.
+fn delete_card_button(ui: &mut Ui, palette: Palette) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered() || resp.is_pointer_button_down_on();
+        let color = if hovered {
+            Color32::from_rgb(0xE0, 0x4F, 0x5F)
+        } else {
+            palette.secondary_text.gamma_multiply(0.50)
+        };
+        let stroke = Stroke::new(1.25, color);
+        let cx = rect.center().x;
+        let cy = rect.center().y;
+        let painter = ui.painter();
+        // Lid handle & lid bar
+        painter.line_segment([pos2(cx - 2.0, cy - 6.5), pos2(cx + 2.0, cy - 6.5)], stroke);
+        painter.line_segment([pos2(cx - 5.5, cy - 4.5), pos2(cx + 5.5, cy - 4.5)], stroke);
+        // Tapered bin body
+        painter.add(egui::Shape::closed_line(
+            vec![
+                pos2(cx - 4.2, cy - 4.5),
+                pos2(cx + 4.2, cy - 4.5),
+                pos2(cx + 3.4, cy + 6.5),
+                pos2(cx - 3.4, cy + 6.5),
+            ],
+            stroke,
+        ));
+        // Inner vertical ribs
+        painter.line_segment([pos2(cx - 1.3, cy - 2.0), pos2(cx - 1.1, cy + 4.2)], Stroke::new(1.0, color));
+        painter.line_segment([pos2(cx + 1.3, cy - 2.0), pos2(cx + 1.1, cy + 4.2)], Stroke::new(1.0, color));
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Delete card permanently")
+}
+
 fn make_action(word: &str, grade: u8, ctx: &WordContext, history_info: &Option<(usize, HistoryEntry)>) -> FlashcardAction {
     match history_info {
         Some((history_index, entry)) => FlashcardAction::Overwrite {
@@ -1212,7 +1430,7 @@ mod tests {
         let saved = SavedBook { id: 0, name: "Test".into(), file_name: "test.epub".into(), learned, hash: Some("h0".into()), modified: 1 };
         let mut pending = PendingBook::parse_chapters_for_test(saved, chs);
         while !pending.step(&mut tok, false, web_time::Instant::now() + web_time::Duration::from_secs(10)).unwrap() {}
-        pending.finish(&Settings { target_percentage: 100.0, min_book_count: 1, min_chapters: 1, ..Settings::default() })
+        pending.finish(&Settings { target_percentage: 100.0, min_book_count: 1, min_chapters: 1, ..Settings::default() }, None)
     }
 
     #[test]
@@ -1236,6 +1454,7 @@ mod tests {
     #[test]
     fn starts_from_chapter_after_learned_up_to() {
         let mut tok = tokenizer();
+        let lookup = Lookup::embedded();
         let book = make_book(
             &[
                 ("第0話", "犬がいる。"),
@@ -1247,7 +1466,7 @@ mod tests {
         let mut fc = Flashcards::new(book.id);
         let settings = SrsSettings::default();
         let now_ms = 1_800_000_000_000;
-        let next = fc.pick_next_card(&[book], 1, Some(&mut tok), &settings, now_ms).unwrap();
+        let next = fc.pick_next_card(&[book], 1, Some(&mut tok), Some(&lookup), &settings, now_ms).unwrap();
         assert_eq!(next.word, "鳥");
         assert_eq!(next.kind, CardOrigin::New { chapter: 2 });
     }
@@ -1407,5 +1626,105 @@ mod tests {
             .map(|(_, y)| *y)
             .unwrap();
         assert!(dj_used_y > dj_sent_y, "'as used here' must appear below example sentence: {dj_items:?}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn find_text_rect(shape: &egui::epaint::Shape, needle: &str) -> Option<Rect> {
+        match shape {
+            egui::epaint::Shape::Text(text) if text.galley.text().contains(needle) => {
+                Some(Rect::from_min_size(text.pos, text.galley.size()))
+            }
+            egui::epaint::Shape::Vec(shapes) => shapes.iter().find_map(|s| find_text_rect(s, needle)),
+            _ => None,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn delete_button_opens_confirmation_and_permanently_deletes_card() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+
+        let mut tok = tokenizer();
+        let lookup = Lookup::embedded();
+        let book = make_book(&[("第1話", "ズビャグォンが走る。犬が歩く。")], None);
+        let books = [book];
+        let settings = SrsSettings::default();
+        let now_ms = 1_800_000_000_000;
+        let palette = Palette::of(&egui::Visuals::light());
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+
+        // 1. Undefined word is never introduced as a new card
+        let mut fc = Flashcards::new(books[0].id);
+        let picked = fc.pick_next_card(&books, 1, Some(&mut tok), Some(&lookup), &settings, now_ms).unwrap();
+        assert_eq!(picked.word, "走る");
+
+        // 2. Legacy undefined word in user's review log can be permanently deleted via the top-right trashbin
+        let mut log = vec![
+            ReviewEvent { t: now_ms - 1000, w: "ズビャグォン".into(), g: GRADE_AGAIN, m: None, b: Some("h0".into()), c: Some(0) },
+        ];
+        fc.sync_events(&log, 1, &settings);
+
+        let mut run = |fc: &mut Flashcards, time: f64, events: Vec<Event>| -> (Option<FlashcardAction>, Vec<egui::epaint::ClippedShape>) {
+            let input = RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 700.0))),
+                events,
+                ..Default::default()
+            };
+            let mut act = None;
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    act = fc.ui(ui, &books, 1, Some(&mut tok), Some(&lookup), &settings, now_ms, 20.0, reader::DEFAULT_PITCH_GAP, palette, false);
+                });
+            });
+            output.textures_delta.clear();
+            (act, output.shapes)
+        };
+
+        // Render initial front card ("ズビャグォン" is due/relearning)
+        run(&mut fc, 1.0, vec![]);
+        assert_eq!(fc.current.as_ref().map(|c| c.word.as_str()), Some("ズビャグォン"));
+        assert!(!fc.current_revealed);
+
+        // Click the top-right trashbin inside the card
+        let trash_pos = fc.last_delete_btn_rect.center();
+        run(&mut fc, 1.05, vec![Event::PointerMoved(trash_pos)]);
+        run(&mut fc, 1.1, vec![Event::PointerButton { pos: trash_pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        run(&mut fc, 1.2, vec![Event::PointerButton { pos: trash_pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        assert!(fc.pending_delete.is_some(), "clicking top-right trashbin must open confirmation");
+        assert!(!fc.current_revealed, "clicking trashbin must not flip the card");
+        let (_, shapes) = run(&mut fc, 1.22, vec![]);
+
+        // Cancel keeps the card
+        let cancel_rect = shapes.iter().find_map(|s| find_text_rect(&s.shape, "Cancel")).unwrap();
+        let cancel_pos = cancel_rect.center();
+        run(&mut fc, 1.25, vec![Event::PointerMoved(cancel_pos)]);
+        run(&mut fc, 1.3, vec![Event::PointerButton { pos: cancel_pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        let (act, _) = run(&mut fc, 1.4, vec![Event::PointerButton { pos: cancel_pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        assert!(act.is_none());
+        assert!(fc.pending_delete.is_none());
+        assert_eq!(fc.current.as_ref().map(|c| c.word.as_str()), Some("ズビャグォン"));
+
+        // Re-open trashbin and click "Delete permanently"
+        run(&mut fc, 1.45, vec![Event::PointerMoved(trash_pos)]);
+        run(&mut fc, 1.5, vec![Event::PointerButton { pos: trash_pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        run(&mut fc, 1.6, vec![Event::PointerButton { pos: trash_pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        let (_, shapes) = run(&mut fc, 1.62, vec![]);
+        let confirm_rect = shapes.iter().find_map(|s| find_text_rect(&s.shape, "Delete permanently")).unwrap();
+        let confirm_pos = confirm_rect.center();
+        run(&mut fc, 1.65, vec![Event::PointerMoved(confirm_pos)]);
+        run(&mut fc, 1.7, vec![Event::PointerButton { pos: confirm_pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        let (act, _) = run(&mut fc, 1.8, vec![Event::PointerButton { pos: confirm_pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        assert_eq!(act, Some(FlashcardAction::Delete { word: "ズビャグォン".into() }));
+
+        // Applying tombstone removes it from states, history, and future pick_next_card calls
+        log.push(ReviewEvent { t: now_ms, w: "ズビャグォン".into(), g: srs::GRADE_DELETED, m: None, b: None, c: None });
+        fc.on_deleted("ズビャグォン");
+        fc.sync_events(&log, 2, &settings);
+        assert!(!fc.states.contains_key("ズビャグォン"));
+        assert!(!fc.history.iter().any(|h| h.word == "ズビャグォン"));
+        let next = fc.pick_next_card(&books, 1, Some(&mut tok), Some(&lookup), &settings, now_ms).unwrap();
+        assert_ne!(next.word, "ズビャグォン");
     }
 }

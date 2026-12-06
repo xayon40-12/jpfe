@@ -3,6 +3,7 @@
 pub mod dictionary;
 pub mod epub;
 pub mod frequency;
+pub mod missing;
 pub mod models;
 pub mod pdf;
 pub mod tokenizer;

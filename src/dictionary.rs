@@ -184,6 +184,22 @@ impl Definitions {
         entries
     }
 
+    /// Whether JMdict has at least one entry spelled or read `word`.
+    pub fn contains(&self, word: &str) -> bool {
+        find_sorted(&self.text, &self.index, word).is_some()
+    }
+
+    /// Whether a word has a JMdict entry, matching the reader's grammar contraction fallback (`ん` → `の`).
+    pub fn has_definition(&self, base_word: &str, pronunciation: &str, pos: &str) -> bool {
+        if self.contains(base_word) {
+            return true;
+        }
+        matches!(pos, "助詞" | "助動詞")
+            && !pronunciation.is_empty()
+            && pronunciation != base_word
+            && self.contains(pronunciation)
+    }
+
     /// What a tag means ("noun", "Godan verb with 'ru' ending"…), or the tag itself if unknown.
     pub fn tag<'a>(&'a self, code: &'a str) -> &'a str {
         self.tags.get(code).map_or(code, String::as_str)
@@ -544,6 +560,26 @@ mod tests {
         assert!(definitions.lookup("下手").is_empty());
         assert_eq!(definitions.tag("n"), "noun");
         assert_eq!(definitions.tag("vs-i"), "vs-i");
+    }
+
+    #[test]
+    fn contains_and_has_definition_checks_words_and_grammar_contractions() {
+        let definitions = Definitions::parse(
+            "# JMdict 1.0\n#tags\tn=noun\tprt=particle\n\
+            猫*\tねこ*\tn|cat\n\
+            \tの*\tprt|possessive particle\n\
+            #index\nねこ\t0\nの\t1\n猫\t0\n",
+        )
+        .unwrap();
+        assert!(definitions.contains("猫"));
+        assert!(definitions.contains("ねこ"));
+        assert!(!definitions.contains("ズビャグォン"));
+
+        assert!(definitions.has_definition("猫", "ねこ", "名詞"));
+        assert!(!definitions.has_definition("ズビャグォン", "ずびゃぐぉん", "名詞"));
+        // Grammar contraction fallback: ん -> の
+        assert!(definitions.has_definition("ん", "の", "助詞"));
+        assert!(!definitions.has_definition("ん", "の", "名詞"));
     }
 
     #[test]

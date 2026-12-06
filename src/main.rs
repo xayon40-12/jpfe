@@ -4,13 +4,14 @@ use std::time::Instant;
 use anyhow::{bail, Result};
 use clap::{Parser, ValueEnum};
 
+use jpfe::dictionary::Definitions;
 use jpfe::epub::extract_epub_chapters;
 use jpfe::exporter::{export_chapter_entries, pad, ExportFormat};
 use jpfe::frequency::{FrequencyAnalyzer, ListOptions};
 use jpfe::models::{vocabulary_ratio, ChapterStat};
 use jpfe::pdf::extract_pdf_chapters;
 use jpfe::statistics::export_statistics;
-use jpfe::tokenizer::JapaneseTokenizer;
+use jpfe::tokenizer::{base_word_of_key, JapaneseTokenizer};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum ReadingFormat {
@@ -170,6 +171,7 @@ fn main() -> Result<()> {
         t_tokenize.elapsed()
     );
 
+    let definitions = Definitions::embedded();
     let show_first_seen = args.show_previous_words || args.show_first_appearance;
     let options = ListOptions {
         target_percentage: args.target_percentage,
@@ -177,7 +179,11 @@ fn main() -> Result<()> {
         min_chapters: args.min_chapters,
         hide_previous_words,
     };
-    let analyze = |i: usize| analyzer.analyze_chapter(i, &tokenized_chapters[i], &options, args.include_particles);
+    let analyze = |i: usize| {
+        let mut entries = analyzer.analyze_chapter(i, &tokenized_chapters[i], &options, args.include_particles);
+        entries.retain(|e| definitions.has_definition(base_word_of_key(&e.key), &e.pronunciation, &e.pos));
+        entries
+    };
     // Vocabulary-ratio baseline: the first chapter (the prologue if there is one, otherwise chapter 1)
     let baseline_ratio = vocabulary_ratio(analyze(0).len(), char_counts[0]);
     let filter_mode_desc = if hide_previous_words {

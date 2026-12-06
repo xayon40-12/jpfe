@@ -38,8 +38,8 @@ Items 1–4 from the audit are resolved (4-kanji `名詞` idioms like `五体投
   - `言わずもがな` (`57x`) is already fixed.
   - Remaining: `青みがかった` (`10x` — UniDic tags noun `青み` as verb `青む` + `がかった`).
 - **Item 6 — UniDic grouping mismatches:**
-  - **`凛と` (`63x`) — has a stable tokenizer rule:** UniDic emits `凛と` as a single `副詞`, while JMdict only has `凛`/`凜` (`adj-t`/`n`, without `と`). For an undefined `副詞` ending in `と`, stripping `と` when the stem (`凛`) is in JMdict resolves it cleanly (or splitting into `凛` + `と` if needed for spans/readings).
-  - **`秒間` (`37x` in `一秒間`)**: JMdict has `秒` and `間` separately, not `秒間`. Better handled by constituent breakdown or Wiktionary.
+  - **`凛と` (`63x`) / `ずいと` (`11x`) — resolved:** `src/tokenizer.rs` splits an undefined `副詞` ending in `と` into stem + particle `と` when JMdict has the stem with CJK kanji or as an adverb (`凛` + `と`, `ずい` + `と`), avoiding non-kanji noun false positives (`じと`, `びくと`).
+  - **`秒間` (`37x` in `一秒間`)**: JMdict has `秒` and `間` separately, not `秒間`. Now covered in the reader/flashcard UI by the sub-word decomposition fallback, or optionally by Wiktionary.
 - **Item 7 — Full-width / ASCII gaming terms:**
   - Mostly status screens in `蜘蛛ですが.pdf`: `ＬＶ` (`3,052x`), `ｕｐ` (`344x`), `ｎｅｗ` (`141x`). Not in JMdict even in half-width (`JMdict` only has `レベル`, `アップ`, `ニュー`). Decide whether to skip/classify Latin tokens in the reader or look them up in Wiktionary.
 - **Item 8 — Slurred contractions & dialect forms:**
@@ -47,19 +47,13 @@ Items 1–4 from the audit are resolved (4-kanji `名詞` idioms like `五体投
   - Generic rewrite rules in the tokenizer would be fragile on stutters and dialogue; better left to Wiktionary or accepted as dialect.
 - **Minor leftovers:** `ひとめぐり` (`5x` in `Re:ゼロ`, `一巡り` reading that is neither `uk` nor `common`; `一` is `数詞`), `うぅ` (`73x`, vocalization not in JMdict).
 
-## 3. Lightweight Fallback (No Extra Dictionary Needed)
+## 3. Lightweight Fallback & Unknown-Word Filtering / Export (Implemented)
 
-When `entries.is_empty()` in `viewer/src/reader.rs` (`word_ui`, around line 1759 — also used by `viewer/src/flashcards.rs`), the reader currently shows `"Not in the dictionary."` even though both `Definitions` (`lookup.words`) and `Kanjidic` (`lookup.kanji`) are already in memory on desktop and web.
-
-Proposed two-tier fallback inside `word_ui` (zero extra asset size or memory):
-
-1. **Sub-word decomposition (`Definitions::lookup`):**
-   - For an undefined word of 2+ characters (especially transparent kanji compounds like `剣神`, `闘神`, `紙束`, `鎧姿`, `髪色`, `黒瞳`, `青髪`, `砂風`, `秒間`, `大岩`, `巨猿`), try splitting at character boundaries into 2 valid JMdict words (requiring both halves to exist in `lookup.words`, preferring longer splits / common entries, avoiding 1-hiragana noise).
-   - Display each part with its reading and first gloss(es) under a subtle `"Parts:"` / `"Composed of:"` section instead of only `"Not in the dictionary."` (keeping all kanji clickable).
-2. **Constituent kanji meanings (`Kanjidic::lookup`):**
-   - For any CJK kanji in the undefined word (especially single-kanji prefixes/suffixes like `吸`, `撃`, `閃`, `晶`, `巨`, `殺`, or compounds where one half has no standalone JMdict entry like `瘴毒` or `邪竜`), show each kanji with its `Kanjidic::lookup(c).meanings` inline so the learner immediately sees the meaning without having to click every character one by one.
-
-Note: `viewer/src/usage.rs` can keep `Part` coloring as-is (`Part::of_unidic` fallback), since this is strictly a presentation fallback when JMdict has no whole-word entry.
+- **Lightweight fallback in `viewer/src/reader.rs` (`word_ui` — also used by `viewer/src/flashcards.rs`):**
+  1. **Sub-word decomposition (`decompose_word`):** splits undefined kanji-containing words (2+ chars, avoiding 1-kana noise) at character boundaries into 2 JMdict entries (`剣神`, `闘神`, `紙束`, `髪色`, `秒間`, etc.), displaying each part's clickable kanji, reading, and first gloss under `"Parts"`.
+  2. **Constituent kanji meanings (`Kanjidic::lookup`):** when sub-word decomposition does not match, shows each distinct CJK kanji with clickable link + KANJIDIC2 meanings under `"Kanji"` (covering single-kanji affixes like `閃` and non-decomposable compounds like `瘴毒`).
+- **Definition-only vocabulary lists & flashcards:** `Definitions::contains` / `Definitions::has_definition` (`src/dictionary.rs`) filter both CLI/viewer word lists (`src/main.rs`, `viewer/src/book.rs`) and new SRS flashcard candidates (`viewer/src/flashcards.rs`) to words with a JMdict entry.
+- **In-app unknown-word debug export:** `src/missing.rs` (`UnknownWordScanner`, shared with `tests/missing_definitions.rs`) powers an incremental `"Export unknown words (.tsv)"` button in the Statistics header (`viewer/src/app.rs`), letting users export missing word/sentence pairs from books we do not have locally.
 
 ## 4. Extra Dictionary Options
 
@@ -76,7 +70,7 @@ After the lightweight fallback, evaluate extra dictionaries against `target/miss
 
 ## 5. Suggested Next-Session Plan
 
-1. Add the small `凛と` rule in `src/tokenizer.rs` (undefined `副詞` ending in `と` when the stem is in JMdict) and re-run `missing_definitions` to confirm.
-2. Implement the **sub-word + KANJIDIC2 fallback** in `viewer/src/reader.rs` (`word_ui`) with UI/unit tests (and verify in `flashcards.rs` as well).
+1. *(Done)* Added the `凛と` / `ずいと` rule in `src/tokenizer.rs` and verified against `最果てのパラディン.pdf` (`3,550 → 3,546`, `word` `228 → 227`) and `無職転生.pdf` (`36,021 → 36,017`, `word` `325 → 324`).
+2. *(Done)* Implemented the **sub-word + KANJIDIC2 fallback** in `viewer/src/reader.rs` (`word_ui`) with UI/unit tests, plus definition-only filtering, unknown-word `.tsv` export (`src/missing.rs` + `viewer/src/app.rs`), and flashcard card deletion.
 3. Download/inspect a Kaikki Japanese Wiktionary dump in `target/` (or scratch) and measure hit rate and compressed size on the remaining `word` + `katakana` entries in `target/missing_definitions/*.tsv` before deciding whether to bundle a Wiktionary delta.
 4. Decide on JMnedict only if real-world proper-noun coverage is desired beyond KANJIDIC2 readings.

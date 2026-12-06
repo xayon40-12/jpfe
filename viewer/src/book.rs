@@ -5,11 +5,12 @@ use std::io::{Cursor, Write};
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
+use jpfe::dictionary::Definitions;
 use jpfe::epub::extract_epub_chapters_from_bytes;
 use jpfe::frequency::{BookWord, ChapterCounts, FrequencyAnalyzer, ListOptions, Spelling};
 use jpfe::models::{chapter_file_stem, Chapter, ChapterStat};
 use jpfe::pdf::extract_pdf_chapters_from_bytes;
-use jpfe::tokenizer::{is_katakana_word, JapaneseTokenizer, ParsedWord};
+use jpfe::tokenizer::{base_word_of_key, is_katakana_word, JapaneseTokenizer, ParsedWord};
 #[cfg(test)]
 use jpfe::tokenizer::WordKind;
 use web_time::Instant;
@@ -141,6 +142,8 @@ pub struct Book {
     /// Words to learn in each chapter, as in the CLI's `words/` files, by dictionary form (which matches
     /// them across books however each book spells them; see [`Book::spelling`])
     pub words: Vec<Vec<String>>,
+    /// Whether `words` have already been filtered against JMdict definitions.
+    pub definitions_applied: bool,
     /// Position of the last chapter whose words the reader has learned; `None` before the first one.
     pub learned: Option<usize>,
     /// See [`SavedBook`]
@@ -149,10 +152,17 @@ pub struct Book {
 }
 
 impl Book {
-    fn new(saved: SavedBook, texts: Vec<Chapter>, analyzer: FrequencyAnalyzer, counts: Vec<ChapterCounts>, settings: &Settings) -> Self {
-        let words = word_lists(&analyzer, &counts, settings);
+    fn new(
+        saved: SavedBook,
+        texts: Vec<Chapter>,
+        analyzer: FrequencyAnalyzer,
+        counts: Vec<ChapterCounts>,
+        settings: &Settings,
+        definitions: Option<&Definitions>,
+    ) -> Self {
+        let words = word_lists(&analyzer, &counts, settings, definitions);
         let chapters = texts.iter().map(ChapterInfo::of).collect();
-        Self::with_words(saved, chapters, texts, analyzer, counts, words)
+        Self::with_words(saved, chapters, texts, analyzer, counts, words, definitions.is_some())
     }
 
     fn with_words(
@@ -162,11 +172,12 @@ impl Book {
         analyzer: FrequencyAnalyzer,
         counts: Vec<ChapterCounts>,
         words: Vec<Vec<String>>,
+        definitions_applied: bool,
     ) -> Self {
         let SavedBook { id, name, file_name, learned, hash, modified } = saved;
         // A new build may find fewer chapters than when the progress was saved
         let learned = learned.map(|pos| pos.min(texts.len().saturating_sub(1)));
-        Book { id, file_name, name, chapters, texts, analyzer, counts, words, learned, hash, modified }
+        Book { id, file_name, name, chapters, texts, analyzer, counts, words, definitions_applied, learned, hash, modified }
     }
 
     pub fn saved(&self) -> SavedBook {
@@ -224,6 +235,7 @@ impl Book {
             infos: Vec::with_capacity(chapters),
             counts: Vec::with_capacity(chapters),
             words: Vec::with_capacity(chapters),
+            definitions_applied: true,
             started: Instant::now(),
             work_ms: 0.0,
             longest_ms: 0.0,
@@ -238,8 +250,9 @@ impl Book {
     }
 
     /// Rebuild the word lists for new settings.
-    pub fn apply(&mut self, settings: &Settings) {
-        self.words = word_lists(&self.analyzer, &self.counts, settings);
+    pub fn apply(&mut self, settings: &Settings, definitions: Option<&Definitions>) {
+        self.words = word_lists(&self.analyzer, &self.counts, settings, definitions);
+        self.definitions_applied = definitions.is_some();
     }
 
     /// Start over from the chapter texts, keeping the reader's progress.
@@ -266,6 +279,11 @@ impl Book {
     /// The text of the chapter at `pos`.
     pub fn chapter_text(&self, pos: usize) -> &str {
         self.texts.get(pos).map_or("", |c| c.text.as_str())
+    }
+
+    /// All extracted chapter texts of this book.
+    pub fn chapter_texts(&self) -> &[Chapter] {
+        &self.texts
     }
 
     /// How this book writes a word most often (`word` is its dictionary form).
@@ -411,8 +429,8 @@ impl PendingBook {
         self.counts.push(ChapterCounts::new(tokens, include_particles));
     }
 
-    pub fn finish(self, settings: &Settings) -> Book {
-        Book::new(self.saved, self.chapters, self.analyzer, self.counts, settings)
+    pub fn finish(self, settings: &Settings, definitions: Option<&Definitions>) -> Book {
+        Book::new(self.saved, self.chapters, self.analyzer, self.counts, settings, definitions)
     }
 }
 
@@ -436,6 +454,7 @@ pub struct RestoringBook {
     infos: Vec<ChapterInfo>,
     counts: Vec<ChapterCounts>,
     words: Vec<Vec<String>>,
+    definitions_applied: bool,
     /// For the timeline: when it started, the time spent on it (ms), in how many frames, at most in one
     started: Instant,
     work_ms: f64,
@@ -454,10 +473,10 @@ impl RestoringBook {
 
     /// Decode parts, then build word lists, until `deadline` (one part or list at least): `Some(true)` once the
     /// book is complete, `None` if the stored analysis is damaged.
-    pub fn step(&mut self, deadline: Instant) -> Option<bool> {
+    pub fn step(&mut self, deadline: Instant, definitions: Option<&Definitions>) -> Option<bool> {
         let start = Instant::now();
         let done = loop {
-            let done = self.next()?;
+            let done = self.next(definitions)?;
             if done || Instant::now() >= deadline {
                 break done;
             }
@@ -470,7 +489,7 @@ impl RestoringBook {
     }
 
     /// One part decoded, or one word list built; true once there is nothing left.
-    fn next(&mut self) -> Option<bool> {
+    fn next(&mut self, definitions: Option<&Definitions>) -> Option<bool> {
         let options = self.settings.list_options();
         if self.words_left > 0 {
             let (part, rest) = postcard::take_from_bytes::<Vec<StoredWord>>(&self.bytes[self.at..]).ok()?;
@@ -510,7 +529,8 @@ impl RestoringBook {
                 self.bytes = Vec::new();
             }
         } else if let Some(counts) = self.counts.get(self.words.len()) {
-            self.words.push(word_list(&self.analyzer, self.words.len(), counts, &self.settings, &options));
+            self.words.push(word_list(&self.analyzer, self.words.len(), counts, &self.settings, &options, definitions));
+            self.definitions_applied &= definitions.is_some();
         }
         Some(self.words_left == 0 && self.words.len() == self.titles.len())
     }
@@ -522,7 +542,7 @@ impl RestoringBook {
     }
 
     /// The book, with its lists for `settings` (built again if they changed meanwhile).
-    pub fn finish(self, settings: &Settings) -> Book {
+    pub fn finish(self, settings: &Settings, definitions: Option<&Definitions>) -> Book {
         timeline::note(format!(
             "{}: restored from {} in {:.0} ms of work over {:.1} s ({} frames, at most {:.0} ms in one)",
             self.saved.name,
@@ -532,26 +552,47 @@ impl RestoringBook {
             self.frames,
             self.longest_ms
         ));
-        let mut book = Book::with_words(self.saved, self.infos, self.texts, self.analyzer, self.counts, self.words);
-        if self.settings != *settings {
-            book.apply(settings);
+        let mut book = Book::with_words(
+            self.saved,
+            self.infos,
+            self.texts,
+            self.analyzer,
+            self.counts,
+            self.words,
+            self.definitions_applied,
+        );
+        if self.settings != *settings || (!book.definitions_applied && definitions.is_some()) {
+            book.apply(settings, definitions);
         }
         book
     }
 }
 
-fn word_lists(analyzer: &FrequencyAnalyzer, counts: &[ChapterCounts], s: &Settings) -> Vec<Vec<String>> {
+fn word_lists(
+    analyzer: &FrequencyAnalyzer,
+    counts: &[ChapterCounts],
+    s: &Settings,
+    definitions: Option<&Definitions>,
+) -> Vec<Vec<String>> {
     let options = s.list_options();
-    counts.iter().enumerate().map(|(i, c)| word_list(analyzer, i, c, s, &options)).collect()
+    counts.iter().enumerate().map(|(i, c)| word_list(analyzer, i, c, s, &options, definitions)).collect()
 }
 
 /// The words to learn in chapter `i`.
-fn word_list(analyzer: &FrequencyAnalyzer, i: usize, counts: &ChapterCounts, s: &Settings, options: &ListOptions) -> Vec<String> {
+fn word_list(
+    analyzer: &FrequencyAnalyzer,
+    i: usize,
+    counts: &ChapterCounts,
+    s: &Settings,
+    options: &ListOptions,
+    definitions: Option<&Definitions>,
+) -> Vec<String> {
     analyzer
         .analyze_counts(i, counts, options)
         .into_iter()
         // Like the CLI's other filters, this leaves the coverage cut-off unchanged
         .filter(|e| !(s.hide_katakana_words && is_katakana_word(&e.word)))
+        .filter(|e| definitions.is_none_or(|d| d.has_definition(base_word_of_key(&e.key), &e.pronunciation, &e.pos)))
         .map(|e| e.key)
         .collect()
 }
@@ -573,6 +614,7 @@ mod tests {
             analyzer: FrequencyAnalyzer::from_tokens(&[], &[], false),
             counts: Vec::new(),
             words: words.iter().map(|ws| ws.iter().map(|w| w.to_string()).collect()).collect(),
+            definitions_applied: false,
             learned: None,
             hash: None,
             modified: 0,
@@ -613,17 +655,17 @@ mod tests {
             chapters,
             vec![tokens(&["猫", "猫", "犬"]), tokens(&["猫", "鳥", "パン"])],
         );
-        let mut book = pending.finish(&Settings { min_book_count: 1, min_chapters: 1, ..Settings::default() });
+        let mut book = pending.finish(&Settings { min_book_count: 1, min_chapters: 1, ..Settings::default() }, None);
         assert_eq!(book.words, [vec!["猫", "犬"], vec!["鳥"]]);
         assert_eq!(book.learned, Some(1));
-        book.apply(&Settings { min_book_count: 2, min_chapters: 1, ..Settings::default() });
+        book.apply(&Settings { min_book_count: 2, min_chapters: 1, ..Settings::default() }, None);
         assert_eq!(book.words, [vec!["猫"], Vec::<&str>::new()]);
         let all = Settings { min_book_count: 1, min_chapters: 1, hide_previous_words: false, hide_katakana_words: false, ..Settings::default() };
-        book.apply(&all);
+        book.apply(&all, None);
         assert_eq!(book.words[1], ["猫", "パン", "鳥"]);
-        book.apply(&Settings { min_book_count: 1, min_chapters: 1, hide_katakana_words: true, ..Settings::default() });
+        book.apply(&Settings { min_book_count: 1, min_chapters: 1, hide_katakana_words: true, ..Settings::default() }, None);
         assert_eq!(book.words[1], ["鳥"]);
-        book.apply(&Settings { min_book_count: 1, min_chapters: 1, hide_katakana_words: false, ..Settings::default() });
+        book.apply(&Settings { min_book_count: 1, min_chapters: 1, hide_katakana_words: false, ..Settings::default() }, None);
         assert_eq!(book.words[1], ["パン", "鳥"]);
     }
 
@@ -636,7 +678,7 @@ mod tests {
             vec![tokens(&["猫", "猫", "犬"]), tokens(&["猫", "鳥"])],
         );
         let settings = Settings { min_book_count: 1, min_chapters: 1, ..Settings::default() };
-        let book = pending.finish(&settings);
+        let book = pending.finish(&settings, None);
         let key = CacheKey { build: "b1", dictionary: "d1", include_particles: false };
         let bytes = book.analysis_bytes(&key);
 
@@ -644,21 +686,21 @@ mod tests {
         // past: the words, the two chapters, then the two lists
         let mut restoring = Book::from_analysis(book.saved(), bytes.clone(), &key, &settings).unwrap();
         let mut steps = 1;
-        while !restoring.step(Instant::now()).unwrap() {
+        while !restoring.step(Instant::now(), None).unwrap() {
             steps += 1;
         }
         assert_eq!(steps, 5);
-        let restored = restoring.finish(&settings);
+        let restored = restoring.finish(&settings, None);
         assert_eq!(restored.words, book.words);
         assert_eq!(restored.saved(), book.saved());
         assert_eq!(restored.chapters.len(), 2);
         // Settings changed while it was restored: the lists follow them
         let stricter = Settings { min_book_count: 2, ..settings };
         let mut restoring = Book::from_analysis(book.saved(), bytes.clone(), &key, &settings).unwrap();
-        while !restoring.step(Instant::now()).unwrap() {}
+        while !restoring.step(Instant::now(), None).unwrap() {}
         let mut expected = book;
-        let restored = restoring.finish(&stricter);
-        expected.apply(&stricter);
+        let restored = restoring.finish(&stricter, None);
+        expected.apply(&stricter, None);
         assert_eq!(restored.words, expected.words);
         let book = expected;
 
@@ -672,7 +714,7 @@ mod tests {
         assert!(Book::from_analysis(book.saved(), b"not an analysis".to_vec(), &key, &settings).is_none());
         // Cut short: the header is fine, a later part is not
         let mut cut = Book::from_analysis(book.saved(), bytes[..bytes.len() - 3].to_vec(), &key, &settings).unwrap();
-        assert_eq!((0..10).find_map(|_| match cut.step(Instant::now()) { Some(false) => None, other => Some(other) }), Some(None));
+        assert_eq!((0..10).find_map(|_| match cut.step(Instant::now(), None) { Some(false) => None, other => Some(other) }), Some(None));
     }
 
     #[test]
@@ -714,7 +756,7 @@ mod tests {
             vec![Chapter { index: 1, title: "第1話".into(), text: String::new() }],
             vec![vec![spelled("出来る", "できる"), spelled("出来る", "できる"), spelled("出来る", "出来る")]],
         );
-        let book = pending.finish(&Settings { min_book_count: 1, min_chapters: 1, ..Settings::default() });
+        let book = pending.finish(&Settings { min_book_count: 1, min_chapters: 1, ..Settings::default() }, None);
         // Matched across books by its dictionary form, however this book spells it
         assert_eq!(book.words, [vec!["出来る"]]);
         assert_eq!(book.spelling("出来る"), "できる");
@@ -735,5 +777,42 @@ mod tests {
         let mut text = String::new();
         zip.by_name("words/chapter_00_第0話.txt").unwrap().read_to_string(&mut text).unwrap();
         assert_eq!(text, "猫\n犬\n");
+    }
+
+    #[test]
+    fn excludes_words_without_definition_when_definitions_provided() {
+        let defs = Definitions::parse(
+            "# JMdict 1.0\n#tags\tn=noun\n\
+            猫*\tねこ*\tn|cat\n\
+            犬*\tいぬ*\tn|dog\n\
+            #index\nいぬ\t1\nねこ\t0\n犬\t1\n猫\t0\n",
+        )
+        .unwrap();
+        let chapters = vec![Chapter { index: 0, title: "第0話".into(), text: "本文".into() }];
+        let settings = Settings { min_book_count: 1, min_chapters: 1, hide_katakana_words: false, ..Settings::default() };
+
+        // Restoring without definitions keeps undefined word, then re-applying once definitions load removes it
+        let mut book = pending(
+            SavedBook { id: 0, name: "A".into(), file_name: "A.epub".into(), learned: None, ..SavedBook::default() },
+            chapters,
+            vec![tokens(&["猫", "ズビャグォン", "犬"])],
+        )
+        .finish(&settings, None);
+        assert!(!book.definitions_applied);
+        assert!(book.words[0].contains(&"ズビャグォン".to_string()));
+
+        book.apply(&settings, Some(&defs));
+        assert!(book.definitions_applied);
+        assert!(!book.words[0].contains(&"ズビャグォン".to_string()));
+        assert!(book.words[0].contains(&"猫".to_string()));
+        assert!(book.words[0].contains(&"犬".to_string()));
+
+        let stats = Book::stats(std::slice::from_ref(&book), 0);
+        let mut zip = zip::ZipArchive::new(Cursor::new(stats.words_zip(&book).unwrap())).unwrap();
+        let mut text = String::new();
+        zip.by_index(0).unwrap().read_to_string(&mut text).unwrap();
+        assert!(!text.contains("ズビャグォン"));
+        assert!(text.contains("猫"));
+        assert!(text.contains("犬"));
     }
 }

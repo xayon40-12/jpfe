@@ -76,6 +76,13 @@ pub use native::*;
 #[cfg(target_arch = "wasm32")]
 pub use web::*;
 
+/// Download file type for [`save_file`].
+#[derive(Clone, Copy)]
+pub enum FileKind {
+    Zip,
+    Tsv,
+}
+
 /// Size of the WebAssembly memory, which only grows: the most the page has needed so far (web only).
 pub fn memory_bytes() -> Option<usize> {
     #[cfg(target_arch = "wasm32")]
@@ -153,8 +160,12 @@ mod native {
 
     pub fn reload_page() {}
 
-    pub fn save_file(file_name: &str, bytes: Vec<u8>) -> Result<()> {
-        if let Some(path) = rfd::FileDialog::new().set_file_name(file_name).add_filter("Zip", &["zip"]).save_file() {
+    pub fn save_file(file_name: &str, bytes: Vec<u8>, kind: super::FileKind) -> Result<()> {
+        let (label, ext) = match kind {
+            super::FileKind::Zip => ("Zip", "zip"),
+            super::FileKind::Tsv => ("TSV", "tsv"),
+        };
+        if let Some(path) = rfd::FileDialog::new().set_file_name(file_name).add_filter(label, &[ext]).save_file() {
             std::fs::write(path, bytes)?;
         }
         Ok(())
@@ -337,11 +348,15 @@ mod web {
     }
 
     /// Hand the file to the browser as a download.
-    pub fn save_file(file_name: &str, bytes: Vec<u8>) -> Result<()> {
+    pub fn save_file(file_name: &str, bytes: Vec<u8>, kind: super::FileKind) -> Result<()> {
         let fail = |e: wasm_bindgen::JsValue| anyhow!("{e:?}");
         let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(bytes.as_slice()));
         let options = web_sys::BlobPropertyBag::new();
-        options.set_type("application/zip");
+        let mime = match kind {
+            super::FileKind::Zip => "application/zip",
+            super::FileKind::Tsv => "text/tab-separated-values;charset=utf-8",
+        };
+        options.set_type(mime);
         let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &options).map_err(fail)?;
         let url = web_sys::Url::create_object_url_with_blob(&blob).map_err(fail)?;
         let document = web_sys::window().and_then(|w| w.document()).ok_or_else(|| anyhow!("no document"))?;

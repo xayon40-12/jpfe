@@ -8,7 +8,7 @@ use web_time::{Duration, Instant};
 
 use crate::book::{Book, BookStats, CacheKey, PendingBook, RestoringBook, SavedBook, Settings};
 use crate::flashcards::{FlashcardAction, Flashcards};
-use crate::platform::{self, Inbox, Incoming, WEB_DICTIONARY_FILES};
+use crate::platform::{self, FileKind, Inbox, Incoming, WEB_DICTIONARY_FILES};
 use crate::reader::{self, BookReaderState, Lookup, Reader};
 use crate::srs::{self, ReviewEvent, SrsSettings};
 use crate::state::{stamp, SavedState, ViewState, DEFAULT_LOG_SCALES};
@@ -281,6 +281,16 @@ pub struct ViewerApp {
     /// Web: the dictionary file being unpacked, a little each frame
     #[cfg(target_arch = "wasm32")]
     unpacking: Option<(String, platform::Unpacker)>,
+    /// Incremental unknown-word debug log export in progress
+    unknown_export: Option<UnknownExport>,
+    /// Cached unknown-word TSV from the last finished scan `(book_id, generation, file_name, bytes)`
+    last_unknown_export: Option<(u64, u64, String, Vec<u8>)>,
+}
+
+struct UnknownExport {
+    book_id: u64,
+    book_name: String,
+    scanner: jpfe::missing::UnknownWordScanner,
 }
 
 #[derive(PartialEq)]
@@ -390,6 +400,8 @@ impl ViewerApp {
             frame_started: Instant::now(),
             #[cfg(target_arch = "wasm32")]
             unpacking: None,
+            unknown_export: None,
+            last_unknown_export: None,
         }
     }
 
@@ -796,12 +808,25 @@ impl ViewerApp {
             }
         }
         // Word lists of a restored book, in the frame's time
+        if let Some(defs) = self.lookup.as_ref().map(|l| &l.words) {
+            let mut updated = false;
+            for book in &mut self.books {
+                if !book.definitions_applied {
+                    book.apply(&self.settings, Some(defs));
+                    updated = true;
+                }
+            }
+            if updated {
+                self.generation += 1;
+            }
+        }
         if let Some(book) = self.decoded.first_mut() {
             let deadline = self.frame_started + WORK_PER_FRAME;
-            match timeline::step("restoring a book", || book.step(deadline)) {
+            let definitions = self.lookup.as_ref().map(|l| &l.words);
+            match timeline::step("restoring a book", || book.step(deadline, definitions)) {
                 Some(false) => {}
                 Some(true) => timeline::step("finishing a restored book", || {
-                    let book = self.decoded.remove(0).finish(&self.settings);
+                    let book = self.decoded.remove(0).finish(&self.settings, self.lookup.as_ref().map(|l| &l.words));
                     self.restoring.retain(|b| b.id != book.id);
                     self.insert_book(book);
                 }),
@@ -849,6 +874,32 @@ impl ViewerApp {
         }
 
         let DictionaryState::Ready { tokenizer, .. } = &mut self.dictionary else { return };
+        if let (Some(job), Some(lookup)) = (self.unknown_export.as_mut(), self.lookup.as_ref()) {
+            if let Some(book) = self.books.iter().find(|b| b.id == job.book_id) {
+                let deadline = Instant::now() + WORK_PER_FRAME;
+                match job.scanner.step(book.chapter_texts(), tokenizer, &lookup.words, || Instant::now() >= deadline) {
+                    Ok(false) => {
+                        ctx.request_repaint();
+                    }
+                    Ok(true) => {
+                        let job = self.unknown_export.take().unwrap();
+                        let report = job.scanner.finish();
+                        let bytes = jpfe::missing::format_tsv(&report.entries).into_bytes();
+                        let file_name = format!("{}_unknown_words.tsv", job.book_name);
+                        self.last_unknown_export = Some((job.book_id, self.generation, file_name.clone(), bytes.clone()));
+                        if let Err(e) = platform::save_file(&file_name, bytes, FileKind::Tsv) {
+                            self.errors.push(format!("Export failed: {e:#}"));
+                        }
+                    }
+                    Err(e) => {
+                        self.unknown_export = None;
+                        self.errors.push(format!("Unknown word export failed: {e:#}"));
+                    }
+                }
+            } else {
+                self.unknown_export = None;
+            }
+        }
         let Some(book) = self.pending.first_mut() else { return };
         let started = Instant::now();
         let stepped = timeline::step("analyzing a book", || book.step(tokenizer, self.settings.include_particles, started + WORK_PER_FRAME));
@@ -857,7 +908,8 @@ impl ViewerApp {
             Ok(false) => {}
             Ok(true) => timeline::step("finishing an analysis", || {
                 let start = Instant::now();
-                let book = self.pending.remove(0).finish(&self.settings);
+                let definitions = self.lookup.as_ref().map(|l| &l.words);
+                let book = self.pending.remove(0).finish(&self.settings, definitions);
                 let key = CacheKey { build: BUILD_ID, dictionary: &dictionary, include_particles: self.settings.include_particles };
                 let bytes = book.analysis_bytes(&key);
                 timeline::note(format!("{}: analyzed; word lists and encoding {:.0} ms", book.name, timeline::since(start)));
@@ -1228,6 +1280,8 @@ impl ViewerApp {
 
     /// Queue every loaded or restoring book to be tokenized and analyzed again.
     fn reanalyze_books(&mut self, ctx: &egui::Context) {
+        self.unknown_export = None;
+        self.last_unknown_export = None;
         for book in &mut self.pending {
             book.restart();
         }
@@ -1266,8 +1320,9 @@ impl ViewerApp {
         if retokenize {
             self.reanalyze_books(ctx);
         } else {
+            let definitions = self.lookup.as_ref().map(|l| &l.words);
             for book in &mut self.books {
-                book.apply(&self.settings);
+                book.apply(&self.settings, definitions);
             }
             self.generation += 1;
         }
@@ -1733,6 +1788,13 @@ impl ViewerApp {
                         self.reviews_version += 1;
                         fc.on_overwritten(history_index, grade);
                     }
+                }
+                FlashcardAction::Delete { word } => {
+                    let max_t = self.reviews.iter().map(|e| e.t).max().unwrap_or(0);
+                    let t = now_ms.max(max_t.saturating_add(1));
+                    self.reviews.push(ReviewEvent { t, w: word.clone(), g: srs::GRADE_DELETED, m: None, b: None, c: None });
+                    self.reviews_version += 1;
+                    fc.on_deleted(&word);
                 }
             }
         }
@@ -2205,6 +2267,12 @@ impl ViewerApp {
         if self.place_offer.as_ref().is_some_and(|(book, _)| *book == id) {
             self.place_offer = None;
         }
+        if self.unknown_export.as_ref().is_some_and(|j| j.book_id == id) {
+            self.unknown_export = None;
+        }
+        if self.last_unknown_export.as_ref().is_some_and(|(bid, ..)| *bid == id) {
+            self.last_unknown_export = None;
+        }
         self.sync_reads.remove(&id);
         storage::remove_book(&self.inbox, &self.ctx, id);
     }
@@ -2230,6 +2298,25 @@ impl ViewerApp {
         let names: Vec<String> = self.books.iter().map(|b| b.name.clone()).collect();
         let mut shown = self.shown.min(names.len() - 1);
         let mut download = false;
+        let mut export_unknown = false;
+        let scanning_pct = self
+            .unknown_export
+            .as_ref()
+            .filter(|j| j.book_id == self.books[shown].id)
+            .map(|job| (job.scanner.progress(self.books[shown].chapters.len()) * 100.0).round() as u32);
+        let can_export_unknown = matches!(self.dictionary, DictionaryState::Ready { .. })
+            && self.lookup.is_some()
+            && self.unknown_export.is_none();
+        let unknown_button = |ui: &mut Ui| -> bool {
+            if let Some(pct) = scanning_pct {
+                ui.add_enabled(false, egui::Button::new(format!("Scanning unknown words ({pct}%)…")));
+                false
+            } else {
+                ui.add_enabled(can_export_unknown, egui::Button::new("Export unknown words (.tsv)"))
+                    .on_hover_text("Export words without a dictionary definition and their example sentences as a debug log (.tsv)")
+                    .clicked()
+            }
+        };
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Statistics for").color(palette.secondary_text));
             egui::ComboBox::from_id_salt("shown")
@@ -2244,11 +2331,15 @@ impl ViewerApp {
                     });
                 });
             let button = theme::primary_button("Download word lists (.zip)", palette);
-            download = if stacked {
-                ui.add(button).clicked()
+            if stacked {
+                download = ui.add(button).clicked();
+                export_unknown = unknown_button(ui);
             } else {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.add(button).clicked()).inner
-            };
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    download = ui.add(button).clicked();
+                    export_unknown = unknown_button(ui);
+                });
+            }
         });
         if shown != self.shown {
             self.wanted_shown = None;
@@ -2270,9 +2361,33 @@ impl ViewerApp {
 
         if download {
             let book = &self.books[self.shown];
-            let result = stats.words_zip(book).and_then(|bytes| platform::save_file(&format!("{}_words.zip", book.name), bytes));
+            let result = stats.words_zip(book).and_then(|bytes| platform::save_file(&format!("{}_words.zip", book.name), bytes, FileKind::Zip));
             if let Err(e) = result {
                 self.errors.push(format!("Download failed: {e:#}"));
+            }
+        }
+        if export_unknown {
+            let book = &self.books[self.shown];
+            if let Some((bid, gen, file_name, bytes)) = &self.last_unknown_export {
+                if *bid == book.id && *gen == self.generation {
+                    if let Err(e) = platform::save_file(file_name, bytes.clone(), FileKind::Tsv) {
+                        self.errors.push(format!("Export failed: {e:#}"));
+                    }
+                } else {
+                    self.unknown_export = Some(UnknownExport {
+                        book_id: book.id,
+                        book_name: book.name.clone(),
+                        scanner: jpfe::missing::UnknownWordScanner::new(1),
+                    });
+                    ui.ctx().request_repaint();
+                }
+            } else {
+                self.unknown_export = Some(UnknownExport {
+                    book_id: book.id,
+                    book_name: book.name.clone(),
+                    scanner: jpfe::missing::UnknownWordScanner::new(1),
+                });
+                ui.ctx().request_repaint();
             }
         }
 
@@ -2394,6 +2509,7 @@ fn flashcards_help(ui: &mut Ui, palette: Palette) {
         "Click any kanji in the dictionary to look it up; press Escape to close it.",
         "Swipe left (or press ←) for Wrong; swipe right (or press →) for Correct.",
         "Use ‹ › and Current above the card to revisit reviewed words and swipe again to overwrite.",
+        "Click the trash icon at the top right of a card to permanently delete it from your deck.",
     ];
     for item in items {
         ui.horizontal_top(|ui| {
