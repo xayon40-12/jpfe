@@ -14,7 +14,7 @@ use crate::srs::{self, ReviewEvent, SrsSettings};
 use crate::state::{stamp, SavedState, ViewState, DEFAULT_LOG_SCALES};
 use crate::storage::{self, Key};
 use crate::sync::{self, account::Account, BookRecord, SettingsRecord, SyncDoc};
-use crate::theme::{self, ColorSettings, Palette, ThemeMode};
+use crate::theme::{self, ColorSettings, ColorSpace, LightnessMode, Palette, ThemeMode};
 use crate::timeline;
 
 /// Below this window width the books and the charts are stacked in one column (phones).
@@ -194,7 +194,8 @@ pub struct ViewerApp {
     reader_pitch_gap: f32,
     theme_mode: ThemeMode,
     applied_theme: Option<ThemeMode>,
-    applied_dark: Option<bool>,
+    applied_surface: Option<(ColorSpace, u8, u8)>,
+    applied_page_bg: Option<Color32>,
     color_settings: ColorSettings,
     /// Where the reader was left in each book, by book id
     reader_books: BTreeMap<u64, BookReaderState>,
@@ -342,7 +343,8 @@ impl ViewerApp {
             reader_pitch_gap: reader::DEFAULT_PITCH_GAP,
             theme_mode: ThemeMode::default(),
             applied_theme: Some(ThemeMode::Auto),
-            applied_dark: None,
+            applied_surface: Some((ColorSpace::Okhsl, ColorSettings::default().bg_light, ColorSettings::default().bg_dark)),
+            applied_page_bg: None,
             color_settings: ColorSettings::default(),
             reader_books: BTreeMap::new(),
             view_state: ViewState::default(),
@@ -2422,6 +2424,16 @@ fn color_settings_ui(
 ) {
     let dark = ui.visuals().dark_mode;
 
+    ui.horizontal(|ui| {
+        ui.label("Color space");
+        let mut space = colors.space;
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.selectable_value(&mut space, ColorSpace::Hsl, "HSL");
+            ui.selectable_value(&mut space, ColorSpace::Okhsl, "OKHSL");
+        });
+        colors.set_space(space);
+    });
+
     let snapshot = colors.clamped();
     ui.horizontal(|ui| {
         ui.label("Global hue");
@@ -2437,16 +2449,79 @@ fn color_settings_ui(
         colors.saturation = sat.round().clamp(0.0, 100.0) as u8;
     }
 
-    ui.label(if dark { "Light lightness" } else { "Light lightness (active)" });
-    let mut light_l = f64::from(colors.light_lightness);
-    if numeric_slider(ui, "color-light-l", &mut light_l, 10.0..=75.0, 1.0, 0, "%", palette, numeric_rects) {
-        colors.light_lightness = light_l.round().clamp(10.0, 75.0) as u8;
+    let prev_mode = colors.light_mode;
+    ui.horizontal(|ui| {
+        ui.label("Lightness");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.selectable_value(&mut colors.light_mode, LightnessMode::Separate, "Separate L");
+            ui.selectable_value(&mut colors.light_mode, LightnessMode::Symmetric, "Symmetric d");
+        });
+    });
+    if colors.light_mode != prev_mode {
+        match colors.light_mode {
+            LightnessMode::Symmetric => {
+                let half = ((i16::from(snapshot.dark_lightness) - i16::from(snapshot.light_lightness)) / 2).clamp(0, 35);
+                colors.contrast_split = half as u8;
+            }
+            LightnessMode::Separate => {
+                colors.light_lightness = snapshot.effective_lightness(false).clamp(10, 75);
+                colors.dark_lightness = snapshot.effective_lightness(true).clamp(35, 92);
+            }
+        }
     }
 
-    ui.label(if dark { "Dark lightness (active)" } else { "Dark lightness" });
-    let mut dark_l = f64::from(colors.dark_lightness);
-    if numeric_slider(ui, "color-dark-l", &mut dark_l, 35.0..=92.0, 1.0, 0, "%", palette, numeric_rects) {
-        colors.dark_lightness = dark_l.round().clamp(35.0, 92.0) as u8;
+    match colors.light_mode {
+        LightnessMode::Symmetric => {
+            ui.label("Light/Dark d");
+            let mut split = f64::from(colors.contrast_split);
+            if numeric_slider(ui, "color-split", &mut split, 0.0..=35.0, 1.0, 0, "%", palette, numeric_rects) {
+                colors.contrast_split = split.round().clamp(0.0, 35.0) as u8;
+            }
+            let cur = colors.clamped();
+            let mid = cur.mid_lightness();
+            let l_light = cur.effective_lightness(false);
+            let l_dark = cur.effective_lightness(true);
+            ui.label(
+                RichText::new(format!("Light L = {l_light}% · Mid = {mid}% · Dark L = {l_dark}%"))
+                    .small()
+                    .monospace()
+                    .color(palette.secondary_text),
+            );
+        }
+        LightnessMode::Separate => {
+            ui.label(if dark { "Light lightness" } else { "Light lightness (active)" });
+            let mut light_l = f64::from(colors.light_lightness);
+            if numeric_slider(ui, "color-light-l", &mut light_l, 10.0..=75.0, 1.0, 0, "%", palette, numeric_rects) {
+                colors.light_lightness = light_l.round().clamp(10.0, 75.0) as u8;
+            }
+
+            ui.label(if dark { "Dark lightness (active)" } else { "Dark lightness" });
+            let mut dark_l = f64::from(colors.dark_lightness);
+            if numeric_slider(ui, "color-dark-l", &mut dark_l, 35.0..=92.0, 1.0, 0, "%", palette, numeric_rects) {
+                colors.dark_lightness = dark_l.round().clamp(35.0, 92.0) as u8;
+            }
+        }
+    }
+
+    ui.add_space(2.0);
+    let bg_snap = colors.clamped();
+    let bg_l_hex = theme::hex_string(bg_snap.neutral(i16::from(bg_snap.bg_light)));
+    let bg_d_hex = theme::hex_string(bg_snap.neutral(i16::from(bg_snap.bg_dark)));
+    ui.horizontal(|ui| {
+        ui.label("Backgrounds");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(format!("Light {bg_l_hex} · Dark {bg_d_hex}")).small().monospace().color(palette.secondary_text));
+        });
+    });
+    ui.label(if dark { "Light bg" } else { "Light bg (active)" });
+    let mut bg_light = f64::from(colors.bg_light);
+    if numeric_slider(ui, "color-bg-light", &mut bg_light, 70.0..=100.0, 1.0, 0, "%", palette, numeric_rects) {
+        colors.bg_light = bg_light.round().clamp(70.0, 100.0) as u8;
+    }
+    ui.label(if dark { "Dark bg (active)" } else { "Dark bg" });
+    let mut bg_dark = f64::from(colors.bg_dark);
+    if numeric_slider(ui, "color-bg-dark", &mut bg_dark, 0.0..=45.0, 1.0, 0, "%", palette, numeric_rects) {
+        colors.bg_dark = bg_dark.round().clamp(0.0, 45.0) as u8;
     }
 
     ui.add_space(4.0);
@@ -2503,7 +2578,6 @@ fn hue_button_grid(
     dark: bool,
     global: bool,
 ) {
-    let active_l = if dark { snapshot.dark_lightness } else { snapshot.light_lightness };
     let cols = 6usize;
     let spacing = 6.0;
     let btn_w = ((ui.available_width() - spacing * (cols as f32 - 1.0)) / cols as f32).max(38.0);
@@ -2513,7 +2587,7 @@ fn hue_button_grid(
         ui.horizontal(|ui| {
             for &opt in row {
                 let bg = if global {
-                    theme::hsl_to_color32(opt, snapshot.saturation, active_l)
+                    snapshot.swatch_color(opt, dark)
                 } else {
                     snapshot.color(opt, dark)
                 };
@@ -2908,10 +2982,16 @@ impl eframe::App for ViewerApp {
             ctx.request_repaint();
             self.applied_theme = Some(self.theme_mode);
         }
+        let surface_key = (self.color_settings.space, self.color_settings.bg_light, self.color_settings.bg_dark);
+        if self.applied_surface != Some(surface_key) {
+            theme::apply_visuals(&ctx, self.color_settings);
+            ctx.request_repaint();
+            self.applied_surface = Some(surface_key);
+        }
         let palette = Palette::for_theme(ui.visuals(), self.color_settings);
-        if self.applied_dark != Some(ui.visuals().dark_mode) {
-            platform::sync_page_theme(ui.visuals().dark_mode);
-            self.applied_dark = Some(ui.visuals().dark_mode);
+        if self.applied_page_bg != Some(palette.content) {
+            platform::sync_page_theme(palette.content);
+            self.applied_page_bg = Some(palette.content);
         }
         // While inspecting a chart, dragging moves the hover instead of scrolling
         let scrolling = if self.inspecting.active {
@@ -3193,7 +3273,12 @@ mod tests {
         assert_eq!(state.theme_mode, ThemeMode::Auto);
         assert_eq!(state.colors, ColorSettings::default());
         state.theme_mode = ThemeMode::Dark;
+        state.colors.space = ColorSpace::Hsl;
+        state.colors.light_mode = LightnessMode::Separate;
         state.colors.hue = 90;
+        state.colors.contrast_split = 12;
+        state.colors.bg_light = 92;
+        state.colors.bg_dark = 22;
         state.colors.pitch_shift = 120;
 
         let loaded = SavedState::load(Some(&serde_json::to_vec(&state).unwrap()));
@@ -3206,20 +3291,31 @@ mod tests {
 
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx);
-        let mut colors = ColorSettings::default();
-        let palette = Palette::for_theme(&egui::Visuals::light(), colors);
+        let mut sym_colors = ColorSettings::default();
+        let palette = Palette::for_theme(&egui::Visuals::light(), sym_colors);
         let mut rects = Vec::new();
         let input = RawInput {
             screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(380.0, 600.0))),
             ..Default::default()
         };
-        let mut out = ctx.run_ui(input, |ui| {
+        let mut out = ctx.run_ui(input.clone(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                color_settings_ui(ui, &mut colors, palette, &mut rects);
+                color_settings_ui(ui, &mut sym_colors, palette, &mut rects);
             });
         });
         out.textures_delta.clear();
-        assert_eq!(rects.len(), 3, "expected 3 numeric input rects (saturation, light L, dark L)");
+        assert_eq!(rects.len(), 4, "expected 4 numeric input rects in symmetric mode (saturation, d, bg_light, bg_dark)");
         assert!(rects.iter().all(|&(_, decimal)| !decimal));
+
+        let mut sep_colors = ColorSettings { light_mode: LightnessMode::Separate, ..ColorSettings::default() };
+        let mut sep_rects = Vec::new();
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                color_settings_ui(ui, &mut sep_colors, palette, &mut sep_rects);
+            });
+        });
+        out.textures_delta.clear();
+        assert_eq!(sep_rects.len(), 5, "expected 5 numeric input rects in separate mode (saturation, light L, dark L, bg_light, bg_dark)");
+        assert!(sep_rects.iter().all(|&(_, decimal)| !decimal));
     }
 }

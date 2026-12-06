@@ -26,13 +26,13 @@
       --shadow: 0 4px 16px rgba(0, 0, 0, 0.10);
 
       --body: 16px;
-      --c-grammar: #156BC1;
-      --c-accent: #1515C1;
-      --c-reading: #6B15C1;
-      --c-pitch: #C115C1;
-      --c-onyomi: #C1156B;
-      --c-marker: #C11515;
-      --c-accent-bg: rgba(21, 21, 193, 0.14);
+      --c-grammar: #1C7CB3;
+      --c-accent: #4C67E0;
+      --c-reading: #8C44E1;
+      --c-pitch: #B829B2;
+      --c-onyomi: #CA2770;
+      --c-marker: #C54031;
+      --c-accent-bg: rgba(76, 103, 224, 0.14);
     }
 
     html[data-theme="dark"] {
@@ -821,7 +821,7 @@
       <div class="panel-header">
         <div>
           <h1 class="panel-title">Color Palette Tuner</h1>
-          <p class="panel-sub">Global H, S, Light/Dark L + 30° role shifts</p>
+          <p class="panel-sub">Global H, S, symmetric d + 30° role shifts (OKHSL / HSL)</p>
         </div>
         <div class="segmented" role="group" aria-label="Appearance mode">
           <button type="button" id="modeLightBtn">☀ Light</button>
@@ -831,12 +831,16 @@
 
       <div class="section-card">
         <div class="section-title">
-          <span>Global Hue, Saturation &amp; Lightness</span>
+          <span>Color Space &amp; Globals</span>
+          <div class="segmented" role="group" aria-label="Color space">
+            <button type="button" id="spaceOkhslBtn">OKHSL</button>
+            <button type="button" id="spaceHslBtn">HSL</button>
+          </div>
         </div>
 
         <div class="global-hue-head">
           <span class="slider-label">Global Hue</span>
-          <span class="shift-tag" id="globalHueVal">240°</span>
+          <span class="shift-tag" id="globalHueVal">270°</span>
         </div>
         <div class="shift-grid" id="globalHueGrid" role="radiogroup" aria-label="Global hue"></div>
 
@@ -849,20 +853,70 @@
           </div>
         </div>
 
-        <div class="slider-row" id="lightRow">
-          <label class="slider-label" for="lightRange">Light L<span class="mode-pill" id="lightActivePill">active</span></label>
-          <input id="lightRange" type="range" min="10" max="75" step="1" />
+        <div class="global-hue-head">
+          <span class="slider-label">Lightness</span>
+          <div class="segmented" role="group" aria-label="Lightness mode">
+            <button type="button" id="lightSymBtn">Symmetric d</button>
+            <button type="button" id="lightSepBtn">Separate L</button>
+          </div>
+        </div>
+
+        <div id="symmetricControls">
+          <div class="slider-row" id="splitRow">
+            <label class="slider-label" for="splitRange">Light/Dark d</label>
+            <input id="splitRange" type="range" min="0" max="35" step="1" />
+            <div class="num-wrap">
+              <input id="splitNum" type="number" min="0" max="35" step="1" />
+              <span class="num-unit">%</span>
+            </div>
+          </div>
+
+          <div class="global-hue-head">
+            <span class="shift-tag" id="lightReadout">Light L = 49%</span>
+            <span class="shift-tag" id="midReadout">Mid = 58%</span>
+            <span class="shift-tag" id="darkReadout">Dark L = 67%</span>
+          </div>
+        </div>
+
+        <div id="separateControls">
+          <div class="slider-row" id="lightRow">
+            <label class="slider-label" for="lightRange">Light L<span class="mode-pill" id="lightActivePill">active</span></label>
+            <input id="lightRange" type="range" min="10" max="75" step="1" />
+            <div class="num-wrap">
+              <input id="lightNum" type="number" min="10" max="75" step="1" />
+              <span class="num-unit">%</span>
+            </div>
+          </div>
+
+          <div class="slider-row" id="darkRow">
+            <label class="slider-label" for="darkRange">Dark L<span class="mode-pill" id="darkActivePill">active</span></label>
+            <input id="darkRange" type="range" min="35" max="92" step="1" />
+            <div class="num-wrap">
+              <input id="darkNum" type="number" min="35" max="92" step="1" />
+              <span class="num-unit">%</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="global-hue-head">
+          <span class="slider-label">Backgrounds</span>
+          <span class="shift-tag" id="bgHexReadout">Light #FFFFFF · Dark #252525</span>
+        </div>
+
+        <div class="slider-row" id="bgLightRow">
+          <label class="slider-label" for="bgLightRange">Light bg</label>
+          <input id="bgLightRange" type="range" min="70" max="100" step="1" />
           <div class="num-wrap">
-            <input id="lightNum" type="number" min="10" max="75" step="1" />
+            <input id="bgLightNum" type="number" min="70" max="100" step="1" />
             <span class="num-unit">%</span>
           </div>
         </div>
 
-        <div class="slider-row" id="darkRow">
-          <label class="slider-label" for="darkRange">Dark L<span class="mode-pill" id="darkActivePill">active</span></label>
-          <input id="darkRange" type="range" min="35" max="92" step="1" />
+        <div class="slider-row" id="bgDarkRow">
+          <label class="slider-label" for="bgDarkRange">Dark bg</label>
+          <input id="bgDarkRange" type="range" min="0" max="45" step="1" />
           <div class="num-wrap">
-            <input id="darkNum" type="number" min="35" max="92" step="1" />
+            <input id="bgDarkNum" type="number" min="0" max="45" step="1" />
             <span class="num-unit">%</span>
           </div>
         </div>
@@ -1062,14 +1116,27 @@
 
     const state = {
       dark: false,
-      hue: 240,
-      s: 80,
-      lLight: 42,
-      lDark: 68,
+      space: "okhsl",
+      lightMode: "symmetric",
+      hue: 270,
+      s: 85,
+      d: 9,
+      lLight: 49,
+      lDark: 67,
+      bgLight: 100,
+      bgDark: 16,
       shifts: { grammar: 330, accent: 0, reading: 30, pitch: 60, onyomi: 90, marker: 120 },
       fontSize: 16,
       gapRatio: 0.10,
     };
+
+    function midL() {
+      return Math.round((state.bgLight + state.bgDark) / 2);
+    }
+
+    function greyRgb(lPct) {
+      return colorToRgb(0, 0, Math.max(0, Math.min(100, lPct)));
+    }
 
     const SMALL_KANA = new Set([..."ゃゅょぁぃぅぇぉゎャュョァィゥェォヮヵヶ"]);
     const measureCanvas = document.createElement("canvas");
@@ -1209,7 +1276,199 @@
       }
     }
 
-    // Color math: HSL <-> RGB <-> Hex + WCAG contrast
+    // Color math: OKHSL -> sRGB -> Hex + WCAG contrast (Bjorn Ottosson's OKLab/OKHSL)
+    function toe(x) {
+      const k1 = 0.206;
+      const k2 = 0.03;
+      const k3 = (1 + k1) / (1 + k2);
+      return 0.5 * (k3 * x - k1 + Math.sqrt((k3 * x - k1) * (k3 * x - k1) + 4 * k2 * k3 * x));
+    }
+
+    function toeInv(x) {
+      const k1 = 0.206;
+      const k2 = 0.03;
+      const k3 = (1 + k1) / (1 + k2);
+      return (x * x + k1 * x) / (k3 * (x + k2));
+    }
+
+    function oklabToLinearSrgb(L, a, b) {
+      const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
+      const m_ = L - 0.1055613458 * a - 0.0638541728 * b;
+      const s_ = L - 0.0894841775 * a - 1.2914855480 * b;
+      const l = l_ * l_ * l_;
+      const m = m_ * m_ * m_;
+      const s = s_ * s_ * s_;
+      return [
+        +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+        -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+        -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s,
+      ];
+    }
+
+    function linearToSrgbChannel(c) {
+      const clamped = Math.max(0, Math.min(1, c));
+      return clamped <= 0.0031308 ? 12.92 * clamped : 1.055 * Math.pow(clamped, 1 / 2.4) - 0.055;
+    }
+
+    function computeMaxSaturation(a, b) {
+      let k0, k1, k2, k3, k4, wl, wm, ws;
+      if (-1.88170328 * a - 0.80936493 * b > 1) {
+        k0 = +1.19086277; k1 = +1.76576728; k2 = +0.59662641; k3 = +0.75515197; k4 = +0.56771245;
+        wl = +4.0767416621; wm = -3.3077115913; ws = +0.2309699292;
+      } else if (1.81444104 * a - 1.19445276 * b > 1) {
+        k0 = +0.73956515; k1 = -0.45954404; k2 = +0.08285427; k3 = +0.12541070; k4 = +0.14503204;
+        wl = -1.2684380046; wm = +2.6097574011; ws = -0.3413193965;
+      } else {
+        k0 = +1.35733652; k1 = -0.00915799; k2 = -1.15130210; k3 = -0.50559606; k4 = +0.00692167;
+        wl = -0.0041960863; wm = -0.7034186147; ws = +1.7076147010;
+      }
+      let S = k0 + k1 * a + k2 * b + k3 * a * a + k4 * a * b;
+      const k_l = +0.3963377774 * a + 0.2158037573 * b;
+      const k_m = -0.1055613458 * a - 0.0638541728 * b;
+      const k_s = -0.0894841775 * a - 1.2914855480 * b;
+      {
+        const l_ = 1 + S * k_l;
+        const m_ = 1 + S * k_m;
+        const s_ = 1 + S * k_s;
+        const l = l_ * l_ * l_;
+        const m = m_ * m_ * m_;
+        const s = s_ * s_ * s_;
+        const l_dS = 3 * k_l * l_ * l_;
+        const m_dS = 3 * k_m * m_ * m_;
+        const s_dS = 3 * k_s * s_ * s_;
+        const l_dS2 = 6 * k_l * k_l * l_;
+        const m_dS2 = 6 * k_m * k_m * m_;
+        const s_dS2 = 6 * k_s * k_s * s_;
+        const f = wl * l + wm * m + ws * s;
+        const f1 = wl * l_dS + wm * m_dS + ws * s_dS;
+        const f2 = wl * l_dS2 + wm * m_dS2 + ws * s_dS2;
+        S = S - f * f1 / (f1 * f1 - 0.5 * f * f2);
+      }
+      return S;
+    }
+
+    function findCusp(a, b) {
+      const S_cusp = computeMaxSaturation(a, b);
+      const rgb = oklabToLinearSrgb(1, S_cusp * a, S_cusp * b);
+      const L_cusp = Math.cbrt(1 / Math.max(rgb[0], rgb[1], rgb[2]));
+      return { L: L_cusp, C: L_cusp * S_cusp };
+    }
+
+    function findGamutIntersection(a, b, L1, C1, L0, cusp) {
+      let t;
+      if (((L1 - L0) * cusp.C - (cusp.L - L0) * C1) <= 0) {
+        t = cusp.C * L0 / (C1 * cusp.L + cusp.C * (L0 - L1));
+      } else {
+        t = cusp.C * (L0 - 1) / (C1 * (cusp.L - 1) + cusp.C * (L0 - L1));
+        const dL = L1 - L0;
+        const dC = C1;
+        const k_l = +0.3963377774 * a + 0.2158037573 * b;
+        const k_m = -0.1055613458 * a - 0.0638541728 * b;
+        const k_s = -0.0894841775 * a - 1.2914855480 * b;
+        const l_dt = dL + dC * k_l;
+        const m_dt = dL + dC * k_m;
+        const s_dt = dL + dC * k_s;
+        const L = L0 * (1 - t) + t * L1;
+        const C = t * C1;
+        const l_ = L + C * k_l;
+        const m_ = L + C * k_m;
+        const s_ = L + C * k_s;
+        const l = l_ * l_ * l_;
+        const m = m_ * m_ * m_;
+        const s = s_ * s_ * s_;
+        const ldt = 3 * l_dt * l_ * l_;
+        const mdt = 3 * m_dt * m_ * m_;
+        const sdt = 3 * s_dt * s_ * s_;
+        const ldt2 = 6 * l_dt * l_dt * l_;
+        const mdt2 = 6 * m_dt * m_dt * m_;
+        const sdt2 = 6 * s_dt * s_dt * s_;
+        const r = +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s - 1;
+        const r1 = +4.0767416621 * ldt - 3.3077115913 * mdt + 0.2309699292 * sdt;
+        const r2 = +4.0767416621 * ldt2 - 3.3077115913 * mdt2 + 0.2309699292 * sdt2;
+        const u_r = r1 / (r1 * r1 - 0.5 * r * r2);
+        let t_r = -r * u_r;
+        const g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s - 1;
+        const g1 = -1.2684380046 * ldt + 2.6097574011 * mdt - 0.3413193965 * sdt;
+        const g2 = -1.2684380046 * ldt2 + 2.6097574011 * mdt2 - 0.3413193965 * sdt2;
+        const u_g = g1 / (g1 * g1 - 0.5 * g * g2);
+        let t_g = -g * u_g;
+        const b0 = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s - 1;
+        const b1 = -0.0041960863 * ldt - 0.7034186147 * mdt + 1.7076147010 * sdt;
+        const b2 = -0.0041960863 * ldt2 - 0.7034186147 * mdt2 + 1.7076147010 * sdt2;
+        const u_b = b1 / (b1 * b1 - 0.5 * b0 * b2);
+        let t_b = -b0 * u_b;
+        t_r = u_r >= 0 ? t_r : 1e5;
+        t_g = u_g >= 0 ? t_g : 1e5;
+        t_b = u_b >= 0 ? t_b : 1e5;
+        t += Math.min(t_r, t_g, t_b);
+      }
+      return t;
+    }
+
+    function getStMid(a, b) {
+      const S = 0.11516993 + 1 / (
+        +7.44778970 + 4.15901240 * b
+        + a * (-2.19557347 + 1.75198401 * b
+        + a * (-2.13704948 - 10.02301043 * b
+        + a * (-4.24894561 + 5.38770819 * b + 4.69891013 * a)))
+      );
+      const T = 0.11239642 + 1 / (
+        +1.61320320 - 0.68124379 * b
+        + a * (+0.40370612 + 0.90148123 * b
+        + a * (-0.27087943 + 0.61223990 * b
+        + a * (+0.00299215 - 0.45399568 * b - 0.14661872 * a)))
+      );
+      return { S, T };
+    }
+
+    function getCs(L, a_, b_) {
+      const cusp = findCusp(a_, b_);
+      const C_max = findGamutIntersection(a_, b_, L, 1, L, cusp);
+      const ST_max = { S: cusp.C / cusp.L, T: cusp.C / (1 - cusp.L) };
+      const ST_mid = getStMid(a_, b_);
+      const C_a = L * ST_mid.S;
+      const C_b = (1 - L) * ST_mid.T;
+      const k = C_max / Math.min(L * ST_max.S, (1 - L) * ST_max.T);
+      const C_mid = 0.9 * k * Math.sqrt(Math.sqrt(1 / (1 / (C_a * C_a * C_a * C_a) + 1 / (C_b * C_b * C_b * C_b))));
+      const C0_a = L * 0.4;
+      const C0_b = (1 - L) * 0.8;
+      const C_0 = Math.sqrt(1 / (1 / (C0_a * C0_a) + 1 / (C0_b * C0_b)));
+      return [C_0, C_mid, C_max];
+    }
+
+    function okhslToRgb(hDeg, sPct, lPct) {
+      const l = Math.max(0, Math.min(1, lPct / 100));
+      const s = Math.max(0, Math.min(1, sPct / 100));
+      if (l >= 1) return [255, 255, 255];
+      if (l <= 0) return [0, 0, 0];
+      const hRad = (((hDeg % 360) + 360) % 360) * Math.PI / 180;
+      const a_ = Math.cos(hRad);
+      const b_ = Math.sin(hRad);
+      const L = toeInv(l);
+      const [C_0, C_mid, C_max] = getCs(L, a_, b_);
+      const mid = 0.8;
+      const mid_inv = 1.25;
+      let C;
+      if (s < mid) {
+        const t = mid_inv * s;
+        const k1 = mid * C_0;
+        const k2 = 1 - k1 / C_mid;
+        C = t * k1 / (1 - k2 * t);
+      } else {
+        const t = (s - mid) / (1 - mid);
+        const k0 = C_mid;
+        const k1 = (1 - mid) * C_mid * C_mid * mid_inv * mid_inv / C_0;
+        const k2 = 1 - k1 / (C_max - C_mid);
+        C = k0 + t * k1 / (1 - k2 * t);
+      }
+      const lin = oklabToLinearSrgb(L, C * a_, C * b_);
+      return [
+        Math.round(linearToSrgbChannel(lin[0]) * 255),
+        Math.round(linearToSrgbChannel(lin[1]) * 255),
+        Math.round(linearToSrgbChannel(lin[2]) * 255),
+      ];
+    }
+
     function hslToRgb(h, s, l) {
       const hue = (((h % 360) + 360) % 360) / 360;
       const sat = Math.max(0, Math.min(100, s)) / 100;
@@ -1234,6 +1493,10 @@
         Math.round(hue2rgb(hue) * 255),
         Math.round(hue2rgb(hue - 1 / 3) * 255),
       ];
+    }
+
+    function colorToRgb(h, s, l) {
+      return state.space === "okhsl" ? okhslToRgb(h, s, l) : hslToRgb(h, s, l);
     }
 
     function rgbToHex(r, g, b) {
@@ -1382,10 +1645,50 @@
 
       document.getElementById("modeLightBtn").classList.toggle("active", !state.dark);
       document.getElementById("modeDarkBtn").classList.toggle("active", state.dark);
-      document.getElementById("lightRow").classList.toggle("active-mode", !state.dark);
-      document.getElementById("darkRow").classList.toggle("active-mode", state.dark);
-      document.getElementById("lightActivePill").style.display = state.dark ? "none" : "inline-block";
-      document.getElementById("darkActivePill").style.display = state.dark ? "inline-block" : "none";
+      document.getElementById("spaceOkhslBtn").classList.toggle("active", state.space === "okhsl");
+      document.getElementById("spaceHslBtn").classList.toggle("active", state.space === "hsl");
+
+      const isSym = state.lightMode === "symmetric";
+      document.getElementById("lightSymBtn").classList.toggle("active", isSym);
+      document.getElementById("lightSepBtn").classList.toggle("active", !isSym);
+      document.getElementById("symmetricControls").style.display = isSym ? "flex" : "none";
+      document.getElementById("symmetricControls").style.flexDirection = "column";
+      document.getElementById("symmetricControls").style.gap = "9px";
+      document.getElementById("separateControls").style.display = isSym ? "none" : "flex";
+      document.getElementById("separateControls").style.flexDirection = "column";
+      document.getElementById("separateControls").style.gap = "9px";
+
+      const mid = midL();
+      if (isSym) {
+        state.lLight = Math.max(0, mid - state.d);
+        state.lDark = Math.min(100, mid + state.d);
+      }
+
+      const lLight = state.lLight;
+      const lDark = state.lDark;
+      const bgLightRgb = greyRgb(state.bgLight);
+      const bgDarkRgb = greyRgb(state.bgDark);
+      const bgLightHex = rgbToHex(...bgLightRgb);
+      const bgDarkHex = rgbToHex(...bgDarkRgb);
+
+      const rootStyle = document.documentElement.style;
+      if (state.dark) {
+        rootStyle.setProperty("--bg-card", bgDarkHex);
+        rootStyle.setProperty("--bg-page", rgbToHex(...greyRgb(state.bgDark - 5)));
+        rootStyle.setProperty("--bg-sidebar", rgbToHex(...greyRgb(state.bgDark - 2)));
+        rootStyle.setProperty("--bg-control", rgbToHex(...greyRgb(state.bgDark + 6)));
+        rootStyle.setProperty("--bg-control-hover", rgbToHex(...greyRgb(state.bgDark + 10)));
+        rootStyle.setProperty("--sep", rgbToHex(...greyRgb(state.bgDark + 7)));
+        rootStyle.setProperty("--border-control", rgbToHex(...greyRgb(state.bgDark + 13)));
+      } else {
+        rootStyle.setProperty("--bg-card", bgLightHex);
+        rootStyle.setProperty("--bg-page", rgbToHex(...greyRgb(state.bgLight - 3)));
+        rootStyle.setProperty("--bg-sidebar", rgbToHex(...greyRgb(state.bgLight - 5)));
+        rootStyle.setProperty("--bg-control", bgLightHex);
+        rootStyle.setProperty("--bg-control-hover", rgbToHex(...greyRgb(state.bgLight - 4)));
+        rootStyle.setProperty("--sep", rgbToHex(...greyRgb(state.bgLight - 12)));
+        rootStyle.setProperty("--border-control", rgbToHex(...greyRgb(state.bgLight - 20)));
+      }
 
       const setVal = (id, v) => {
         const el = document.getElementById(id);
@@ -1394,21 +1697,37 @@
       document.getElementById("globalHueVal").textContent = `${state.hue}°`;
       document.getElementById("satRange").value = state.s;
       setVal("satNum", state.s);
-      document.getElementById("lightRange").value = state.lLight;
-      setVal("lightNum", state.lLight);
-      document.getElementById("darkRange").value = state.lDark;
-      setVal("darkNum", state.lDark);
+      document.getElementById("splitRange").value = state.d;
+      setVal("splitNum", state.d);
+      document.getElementById("lightReadout").textContent = `Light L = ${lLight}%${state.dark ? "" : " (active)"}`;
+      document.getElementById("midReadout").textContent = `Mid = ${mid}%`;
+      document.getElementById("darkReadout").textContent = `Dark L = ${lDark}%${state.dark ? " (active)" : ""}`;
+      document.getElementById("lightRange").value = lLight;
+      setVal("lightNum", lLight);
+      document.getElementById("darkRange").value = lDark;
+      setVal("darkNum", lDark);
+      document.getElementById("bgLightRange").value = state.bgLight;
+      setVal("bgLightNum", state.bgLight);
+      document.getElementById("bgDarkRange").value = state.bgDark;
+      setVal("bgDarkNum", state.bgDark);
+      document.getElementById("bgHexReadout").textContent = `Light ${bgLightHex} · Dark ${bgDarkHex}`;
+      document.getElementById("bgLightRow").classList.toggle("active-mode", !state.dark);
+      document.getElementById("bgDarkRow").classList.toggle("active-mode", state.dark);
+      document.getElementById("lightRow").classList.toggle("active-mode", !state.dark);
+      document.getElementById("darkRow").classList.toggle("active-mode", state.dark);
+      document.getElementById("lightActivePill").style.display = state.dark ? "none" : "inline-block";
+      document.getElementById("darkActivePill").style.display = state.dark ? "inline-block" : "none";
       document.getElementById("fontRange").value = state.fontSize;
       setVal("fontNum", state.fontSize);
       document.getElementById("gapRange").value = state.gapRatio.toFixed(2);
       setVal("gapNum", state.gapRatio.toFixed(2));
 
-      const activeL = state.dark ? state.lDark : state.lLight;
-      const cardBg = state.dark ? [0x2A, 0x2A, 0x2C] : [0xFF, 0xFF, 0xFF];
+      const activeL = state.dark ? lDark : lLight;
+      const cardBg = state.dark ? bgDarkRgb : bgLightRgb;
 
       for (const btn of globalHueButtons) {
         const btnHue = Number(btn.dataset.hue);
-        const btnRgb = hslToRgb(btnHue, state.s, activeL);
+        const btnRgb = colorToRgb(btnHue, state.s, activeL);
         const btnHex = rgbToHex(...btnRgb);
         const isSelected = btnHue === state.hue;
         btn.classList.toggle("active", isSelected);
@@ -1420,8 +1739,8 @@
       for (const role of ROLES) {
         const shift = state.shifts[role.id];
         const hue = (state.hue + shift) % 360;
-        const rgbLight = hslToRgb(hue, state.s, state.lLight);
-        const rgbDark = hslToRgb(hue, state.s, state.lDark);
+        const rgbLight = colorToRgb(hue, state.s, lLight);
+        const rgbDark = colorToRgb(hue, state.s, lDark);
         const hexLight = rgbToHex(...rgbLight);
         const hexDark = rgbToHex(...rgbDark);
         const activeRgb = state.dark ? rgbDark : rgbLight;
@@ -1449,7 +1768,7 @@
         for (const btn of n.shiftButtons) {
           const btnShift = Number(btn.dataset.shift);
           const btnHue = (state.hue + btnShift) % 360;
-          const btnRgb = hslToRgb(btnHue, state.s, activeL);
+          const btnRgb = colorToRgb(btnHue, state.s, activeL);
           const btnHex = rgbToHex(...btnRgb);
           const isSelected = btnShift === shift;
           btn.classList.toggle("active", isSelected);
@@ -1486,9 +1805,39 @@
       syncUi();
     });
 
+    document.getElementById("spaceOkhslBtn").addEventListener("click", () => {
+      if (state.space !== "okhsl") {
+        state.space = "okhsl";
+        state.hue = (state.hue + 30) % 360;
+        syncUi();
+      }
+    });
+
+    document.getElementById("spaceHslBtn").addEventListener("click", () => {
+      if (state.space !== "hsl") {
+        state.space = "hsl";
+        state.hue = (state.hue + 330) % 360;
+        syncUi();
+      }
+    });
+
+    document.getElementById("lightSymBtn").addEventListener("click", () => {
+      state.lightMode = "symmetric";
+      state.d = Math.max(0, Math.min(35, Math.round((state.lDark - state.lLight) / 2)));
+      syncUi();
+    });
+
+    document.getElementById("lightSepBtn").addEventListener("click", () => {
+      state.lightMode = "separate";
+      syncUi();
+    });
+
     bindPair("satRange", "satNum", 0, 100, false, (v) => { state.s = v; });
+    bindPair("splitRange", "splitNum", 0, 35, false, (v) => { state.d = v; });
     bindPair("lightRange", "lightNum", 10, 75, false, (v) => { state.lLight = v; });
     bindPair("darkRange", "darkNum", 35, 92, false, (v) => { state.lDark = v; });
+    bindPair("bgLightRange", "bgLightNum", 70, 100, false, (v) => { state.bgLight = v; });
+    bindPair("bgDarkRange", "bgDarkNum", 0, 45, false, (v) => { state.bgDark = v; });
     bindPair("fontRange", "fontNum", 13, 22, false, (v) => { state.fontSize = v; });
     bindPair("gapRange", "gapNum", 0, 0.30, true, (v) => { state.gapRatio = Math.round(v * 100) / 100; });
 
@@ -1502,13 +1851,22 @@
     }
 
     document.getElementById("copyBtn").addEventListener("click", async () => {
+      const lLight = state.lLight;
+      const lDark = state.lDark;
+      const mid = midL();
+      const bgLightHex = rgbToHex(...greyRgb(state.bgLight));
+      const bgDarkHex = rgbToHex(...greyRgb(state.bgDark));
+      const lightSummary = state.lightMode === "symmetric"
+        ? `d=${state.d}% (Mid=${mid}%, L_light=${lLight}%, L_dark=${lDark}%)`
+        : `L_light=${lLight}%, L_dark=${lDark}%`;
       const lines = [
-        `Global: H0=${state.hue}deg, S=${state.s}%, L_light=${state.lLight}%, L_dark=${state.lDark}%`,
+        `Global (${state.space.toUpperCase()}): H0=${state.hue}deg, S=${state.s}%, ${lightSummary}`,
+        `Backgrounds: Light=${state.bgLight}% (${bgLightHex}), Dark=${state.bgDark}% (${bgDarkHex})`,
         ...ROLES.map((r) => {
           const shift = state.shifts[r.id];
           const h = (state.hue + shift) % 360;
-          const hl = rgbToHex(...hslToRgb(h, state.s, state.lLight));
-          const hd = rgbToHex(...hslToRgb(h, state.s, state.lDark));
+          const hl = rgbToHex(...colorToRgb(h, state.s, lLight));
+          const hd = rgbToHex(...colorToRgb(h, state.s, lDark));
           return `${r.name}: +${shift}deg (H=${h}deg) | Light ${hl} | Dark ${hd}`;
         }),
       ];
