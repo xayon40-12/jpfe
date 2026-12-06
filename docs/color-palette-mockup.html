@@ -326,7 +326,7 @@
     .shift-grid {
       display: grid;
       grid-template-columns: repeat(6, minmax(0, 1fr));
-      gap: 4px;
+      gap: 6px;
     }
 
     .shift-btn {
@@ -349,8 +349,8 @@
     }
 
     .shift-btn.active {
-      outline: 2px solid var(--text);
-      outline-offset: 1px;
+      border-color: transparent;
+      box-shadow: 0 0 0 1.5px var(--bg-card), 0 0 0 4px var(--text);
       font-weight: 800;
     }
 
@@ -361,35 +361,11 @@
       font-weight: 500;
     }
 
-    input[type="range"].hue-slider {
-      -webkit-appearance: none;
-      appearance: none;
-      height: 10px;
-      border-radius: 999px;
-      border: 1px solid rgba(128, 128, 128, 0.28);
-      outline: none;
-    }
-
-    input[type="range"].hue-slider::-webkit-slider-thumb {
-      -webkit-appearance: none;
-      appearance: none;
-      width: 16px;
-      height: 16px;
-      border-radius: 50%;
-      background: #FFFFFF;
-      border: 2px solid #1D1D1F;
-      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
-      cursor: pointer;
-    }
-
-    input[type="range"].hue-slider::-moz-range-thumb {
-      width: 16px;
-      height: 16px;
-      border-radius: 50%;
-      background: #FFFFFF;
-      border: 2px solid #1D1D1F;
-      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
-      cursor: pointer;
+    .global-hue-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 0 5px;
     }
 
     .footer-actions {
@@ -858,14 +834,11 @@
           <span>Global Hue, Saturation &amp; Lightness</span>
         </div>
 
-        <div class="slider-row" id="hueRow">
-          <label class="slider-label" for="hueRange">Global Hue</label>
-          <input id="hueRange" class="hue-slider" type="range" min="0" max="359" step="1" />
-          <div class="num-wrap">
-            <input id="hueNum" type="number" min="0" max="359" step="1" />
-            <span class="num-unit">°</span>
-          </div>
+        <div class="global-hue-head">
+          <span class="slider-label">Global Hue</span>
+          <span class="shift-tag" id="globalHueVal">240°</span>
         </div>
+        <div class="shift-grid" id="globalHueGrid" role="radiogroup" aria-label="Global hue"></div>
 
         <div class="slider-row" id="satRow">
           <label class="slider-label" for="satRange">Saturation</label>
@@ -1089,11 +1062,11 @@
 
     const state = {
       dark: false,
-      hue: 0,
+      hue: 240,
       s: 80,
       lLight: 42,
       lDark: 68,
-      shifts: { grammar: 210, accent: 240, reading: 270, pitch: 300, onyomi: 330, marker: 0 },
+      shifts: { grammar: 330, accent: 0, reading: 30, pitch: 60, onyomi: 90, marker: 120 },
       fontSize: 16,
       gapRatio: 0.10,
     };
@@ -1283,15 +1256,27 @@
       return (hi + 0.05) / (lo + 0.05);
     }
 
-    function buildHueGradient(s, l) {
-      const stops = [];
-      for (let deg = 0; deg <= 360; deg += 30) {
-        stops.push(`hsl(${deg}, ${s}%, ${l}%)`);
-      }
-      return `linear-gradient(to right, ${stops.join(", ")})`;
-    }
-
+    const globalHueButtons = [];
     const legendNodes = {};
+
+    function buildGlobalHue() {
+      const grid = document.getElementById("globalHueGrid");
+      grid.innerHTML = "";
+      globalHueButtons.length = 0;
+      for (const h of SHIFTS) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "shift-btn";
+        btn.dataset.hue = String(h);
+        btn.textContent = `${h}°`;
+        btn.addEventListener("click", () => {
+          state.hue = h;
+          syncUi();
+        });
+        grid.appendChild(btn);
+        globalHueButtons.push(btn);
+      }
+    }
 
     function buildLegend() {
       const list = document.getElementById("legendList");
@@ -1406,8 +1391,7 @@
         const el = document.getElementById(id);
         if (document.activeElement !== el) el.value = v;
       };
-      document.getElementById("hueRange").value = state.hue;
-      setVal("hueNum", state.hue);
+      document.getElementById("globalHueVal").textContent = `${state.hue}°`;
       document.getElementById("satRange").value = state.s;
       setVal("satNum", state.s);
       document.getElementById("lightRange").value = state.lLight;
@@ -1421,7 +1405,17 @@
 
       const activeL = state.dark ? state.lDark : state.lLight;
       const cardBg = state.dark ? [0x2A, 0x2A, 0x2C] : [0xFF, 0xFF, 0xFF];
-      document.getElementById("hueRange").style.background = buildHueGradient(state.s, activeL);
+
+      for (const btn of globalHueButtons) {
+        const btnHue = Number(btn.dataset.hue);
+        const btnRgb = hslToRgb(btnHue, state.s, activeL);
+        const btnHex = rgbToHex(...btnRgb);
+        const isSelected = btnHue === state.hue;
+        btn.classList.toggle("active", isSelected);
+        btn.setAttribute("aria-checked", String(isSelected));
+        btn.style.background = btnHex;
+        btn.style.color = relLuminance(btnRgb) > 0.34 ? "#1D1D1F" : "#FFFFFF";
+      }
 
       for (const role of ROLES) {
         const shift = state.shifts[role.id];
@@ -1492,7 +1486,6 @@
       syncUi();
     });
 
-    bindPair("hueRange", "hueNum", 0, 359, false, (v) => { state.hue = ((v % 360) + 360) % 360; });
     bindPair("satRange", "satNum", 0, 100, false, (v) => { state.s = v; });
     bindPair("lightRange", "lightNum", 10, 75, false, (v) => { state.lLight = v; });
     bindPair("darkRange", "darkNum", 35, 92, false, (v) => { state.lDark = v; });
@@ -1531,6 +1524,7 @@
       setTimeout(() => { btn.textContent = "Copy palette values"; }, 1600);
     });
 
+    buildGlobalHue();
     buildLegend();
     syncUi();
   </script>

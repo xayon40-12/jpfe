@@ -45,16 +45,16 @@ pub struct ColorSettings {
 impl Default for ColorSettings {
     fn default() -> Self {
         Self {
-            hue: 0,
+            hue: 240,
             saturation: 80,
             light_lightness: 42,
             dark_lightness: 68,
-            grammar_shift: 210,
-            accent_shift: 240,
-            reading_shift: 270,
-            pitch_shift: 300,
-            onyomi_shift: 330,
-            marker_shift: 0,
+            grammar_shift: 330,
+            accent_shift: 0,
+            reading_shift: 30,
+            pitch_shift: 60,
+            onyomi_shift: 90,
+            marker_shift: 120,
         }
     }
 }
@@ -67,7 +67,7 @@ fn snap_shift(shift: u16) -> u16 {
 impl ColorSettings {
     pub fn clamped(self) -> Self {
         Self {
-            hue: self.hue % 360,
+            hue: snap_shift(self.hue),
             saturation: self.saturation.min(100),
             light_lightness: self.light_lightness.clamp(10, 75),
             dark_lightness: self.dark_lightness.clamp(35, 92),
@@ -395,13 +395,13 @@ mod tests {
 
     #[test]
     fn global_hue_rotates_all_roles_and_clamps_invalid_inputs() {
-        let shifted = ColorSettings { hue: 30, ..ColorSettings::default() };
+        let shifted = ColorSettings { hue: 270, ..ColorSettings::default() };
         assert_eq!(shifted.effective_hue(shifted.marker_shift), 30);
         assert_eq!(hex_string(shifted.color(shifted.marker_shift, false)), "#C16B15");
         assert_eq!(shifted.effective_hue(shifted.onyomi_shift), 0);
 
         let dirty = ColorSettings {
-            hue: 390,
+            hue: 394,
             saturation: 120,
             light_lightness: 5,
             dark_lightness: 99,

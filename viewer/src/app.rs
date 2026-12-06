@@ -2421,32 +2421,15 @@ fn color_settings_ui(
     numeric_rects: &mut Vec<(egui::Rect, bool)>,
 ) {
     let dark = ui.visuals().dark_mode;
-    let active_l = if dark { colors.dark_lightness } else { colors.light_lightness };
 
-    ui.label("Global hue");
-    let mut hue = f64::from(colors.hue);
-    if numeric_slider(ui, "color-hue", &mut hue, 0.0..=359.0, 1.0, 0, "°", palette, numeric_rects) {
-        colors.hue = (hue.round() as i32).rem_euclid(360) as u16;
-    }
-    let bar_w = ui.available_width().max(120.0);
-    let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(bar_w, 6.0), egui::Sense::hover());
-    if ui.is_rect_visible(bar_rect) {
-        let steps = 24usize;
-        let painter = ui.painter();
-        for i in 0..steps {
-            let x0 = egui::lerp(bar_rect.left()..=bar_rect.right(), i as f32 / steps as f32);
-            let x1 = egui::lerp(bar_rect.left()..=bar_rect.right(), (i + 1) as f32 / steps as f32);
-            let h = ((i * 360) / steps) as u16;
-            let c = theme::hsl_to_color32(h, colors.saturation, active_l);
-            painter.rect_filled(
-                egui::Rect::from_min_max(egui::pos2(x0, bar_rect.top()), egui::pos2(x1, bar_rect.bottom())),
-                0.0,
-                c,
-            );
-        }
-        let marker_x = egui::lerp(bar_rect.left()..=bar_rect.right(), f32::from(colors.hue) / 359.0);
-        painter.vline(marker_x, bar_rect.top() - 1.0..=bar_rect.bottom() + 1.0, egui::Stroke::new(2.0, ui.visuals().text_color()));
-    }
+    let snapshot = colors.clamped();
+    ui.horizontal(|ui| {
+        ui.label("Global hue");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(format!("{}°", snapshot.hue)).small().monospace().color(palette.secondary_text));
+        });
+    });
+    hue_button_grid(ui, &mut colors.hue, "", snapshot, palette, dark, true);
 
     ui.label("Saturation");
     let mut sat = f64::from(colors.saturation);
@@ -2508,6 +2491,19 @@ fn shift_color_picker(
         });
     });
 
+    hue_button_grid(ui, selected, "+", snapshot, palette, dark, false);
+}
+
+fn hue_button_grid(
+    ui: &mut Ui,
+    selected: &mut u16,
+    prefix: &str,
+    snapshot: ColorSettings,
+    palette: Palette,
+    dark: bool,
+    global: bool,
+) {
+    let active_l = if dark { snapshot.dark_lightness } else { snapshot.light_lightness };
     let cols = 6usize;
     let spacing = 6.0;
     let btn_w = ((ui.available_width() - spacing * (cols as f32 - 1.0)) / cols as f32).max(38.0);
@@ -2516,10 +2512,14 @@ fn shift_color_picker(
     for row in theme::HUE_SHIFTS.chunks(cols) {
         ui.horizontal(|ui| {
             for &opt in row {
-                let bg = snapshot.color(opt, dark);
+                let bg = if global {
+                    theme::hsl_to_color32(opt, snapshot.saturation, active_l)
+                } else {
+                    snapshot.color(opt, dark)
+                };
                 let fg = theme::contrast_text(bg);
-                let is_selected = opt == shift;
-                let mut text = RichText::new(format!("+{opt}°")).small().monospace().color(fg);
+                let is_selected = opt == *selected;
+                let mut text = RichText::new(format!("{prefix}{opt}°")).small().monospace().color(fg);
                 if is_selected {
                     text = text.strong();
                 }
@@ -3219,7 +3219,7 @@ mod tests {
             });
         });
         out.textures_delta.clear();
-        assert_eq!(rects.len(), 4, "expected 4 numeric input rects (hue, saturation, light L, dark L)");
+        assert_eq!(rects.len(), 3, "expected 3 numeric input rects (saturation, light L, dark L)");
         assert!(rects.iter().all(|&(_, decimal)| !decimal));
     }
 }

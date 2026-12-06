@@ -29,7 +29,7 @@ pub const DEFAULT_PAGINATE: bool = true;
 /// Words are not highlighted unless the reader asks for it.
 pub const DEFAULT_HIGHLIGHT: bool = false;
 /// Space above kana before pitch-accent lines, as a share of the reading's font size.
-pub const DEFAULT_PITCH_GAP: f32 = 0.05;
+pub const DEFAULT_PITCH_GAP: f32 = 0.10;
 pub const PITCH_GAPS: RangeInclusive<f32> = 0.0..=1.0;
 /// Rounding of the rectangles under words (highlighted, hovered, selected), in font sizes (and in points, at
 /// least and at most).
