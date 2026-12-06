@@ -7,6 +7,7 @@ that are other words written the same (see `homographs`).
 - kind "k": a kanji headword, which tokens are merged into (神出鬼没, 魔法使い)
 - kind "r": a kanji spelling JMdict marks as rarely used (遣る, 仕舞う), with the kana spelling to show instead
 - kind "a": a word of an entry written only in kana (いい, which is not a reading of 良い)
+- kind "u": a common, usually-kana (uk), or search-only-kanji kana reading of a kanji entry (さっと, どっか, そんじょそこら)
 
 Usage: tar -xzOf jmdict-eng-<version>.json.tgz | jmdict-headwords.py <version> > headwords.tsv
 """
@@ -40,13 +41,15 @@ def homographs(entries, main):
 
 def main(version):
     data = json.load(sys.stdin)
-    headwords, rare, kana_words = {}, {}, {}  # word -> (priority, reading, pos)
+    headwords, rare, kana_words, common_kana = {}, {}, {}, {}  # word -> (priority, reading, pos)
     readings = {}  # kanji word -> its readings in every entry
     entries = {}  # kanji word -> (readings, glosses) of each of its entries
     main_entry = {}  # kanji word -> index in entries[word] of the entry its row comes from
     for entry in data["words"]:
         codes = list(dict.fromkeys(c for s in entry["sense"] for c in s["partOfSpeech"]))
         pos = label(codes)
+        is_uk = any("uk" in s["misc"] for s in entry["sense"])
+        has_non_sk_kanji = any("sK" not in k["tags"] for k in entry["kanji"])
         kana = [k for k in entry["kana"] if not RARE_KANA & set(k["tags"])]
         kana.sort(key=lambda k: not k["common"])
         if not entry["kanji"]:
@@ -54,6 +57,12 @@ def main(version):
                 row = (0 if k["common"] else 1, k["text"], pos)
                 if k["text"] not in kana_words or row < kana_words[k["text"]]:
                     kana_words[k["text"]] = row
+        else:
+            for k in kana:
+                if is_uk or k["common"] or not has_non_sk_kanji:
+                    row = (0 if k["common"] else 1, k["text"], pos)
+                    if k["text"] not in common_kana or row < common_kana[k["text"]]:
+                        common_kana[k["text"]] = row
         for kanji in entry["kanji"]:
             word = kanji["text"]
             applying = [k["text"] for k in kana if "*" in k["appliesToKanji"] or word in k["appliesToKanji"]]
@@ -72,7 +81,8 @@ def main(version):
                 main_entry[(word, target is rare)] = len(word_entries) - 1
     if len(headwords) < MIN_HEADWORDS:
         sys.exit(f"Only {len(headwords)} headwords in JMdict {version}: is the release broken?")
-    rows = {word: (reading, pos, "a") for word, (_, reading, pos) in kana_words.items()}
+    rows = {word: (reading, pos, "u") for word, (_, reading, pos) in common_kana.items()}
+    rows.update((word, (reading, pos, "a")) for word, (_, reading, pos) in kana_words.items())
     rows.update((word, (reading, pos, "r")) for word, (_, reading, pos) in rare.items())
     rows.update((word, (reading, pos, "k")) for word, (_, reading, pos) in headwords.items())
     print(f"# JMdict {version}")
@@ -85,7 +95,7 @@ def main(version):
         print(f"{word}\t{reading}\t{pos}\t{kind}\t{'・'.join(others) if others != [reading] else ''}\t{'・'.join(other_words)}")
     print(
         f"JMdict {version}: {len(headwords)} headwords, {len(rare.keys() - headwords.keys())} rare spellings, "
-        f"{len(rows) - len(headwords.keys() | rare.keys())} kana words",
+        f"{len(kana_words)} kana words, {len(common_kana.keys() - kana_words.keys() - headwords.keys() - rare.keys())} common kana",
         file=sys.stderr,
     )
 

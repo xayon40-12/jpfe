@@ -265,9 +265,28 @@ Left as they are: らむ (7, all misreadings), the fused ちゃ of the copula (2
 
 On the six books, the CLI's outputs are identical, with and without `--include-particles`: `forms` are only shown by the reader.
 
+### 22. Missing-definition recovery and book diagnostic (commit "Recover missing JMdict definitions in tokenizer and add book audit test")
+
+Found by scanning full books for tokenized words that had no JMdict definition in `definitions.tsv`: UniDic splits mimetic adverbs before `と`/`って` (`ぎゅっ` + `と`, `ギュ` + `って`, `バッ` + `と`, `ビクリ` + `と`), split colloquial/idiomatic words (`どっ` + `か`, `やるせ` + `ない`, `めんど` + `くさい`, `ビクと` + `も`, `人死` + `に`, `卵掛け` + `ご飯`, `タイム` + `リープ`), blocked 4-character idioms under the number+counter guard (`一石二鳥`), tagged deverbal nouns (`殺し合い`, `受け流し`, `やめ`) without a noun entry in JMdict, and kept orthographic variants (`ふぅ`, `あちし`, `うーむ`, `おぉ`, `こたぁ`) separate from UniDic's JMdict lemma.
+
+**Added diagnostic test (`tests/missing_definitions.rs`):** an `#[ignore]` integration test (`BOOK=source/無職転生.pdf cargo test --release --test missing_definitions -- --ignored --nocapture`) that scans EPUB/PDF books, finds every tokenized word lacking a JMdict entry, records its sentence (`[target]`) and adjacent JMdict merge candidates (`merged_hint`), and writes a TSV report under `target/missing_definitions/`. Running it on both `無職転生.epub` and `無職転生.pdf` confirmed they hit the same tokenizer issues (1,962 of 1,966 shared missing entries had identical counts).
+
+**Decided:**
+
+- **Common / `uk` / `sK`-only kana headwords (`scripts/jmdict-headwords.py`):** emit kind `"u"` (`common_kana`) with priority `"u" < "a" < "r" < "k"`, so existing `"a"`, `"r"`, and `"k"` rows are never overridden (`headwords.tsv` grows modestly to 14 MB).
+- **`longest_missing_merge` (`src/tokenizer.rs`):** runs after `longest_expression` and `longest_headword` only when the starting non-verb/non-adjective token lacks a JMdict entry (or when consecutive katakana nouns form a JMdict compound with an undefined piece, such as `タイム+リープ`), stopping before `為る` (`ビクともしない` stays `ビクとも` + `する`), and falling back to hiragana for kana-only candidates (`バッ+と` → `ばっと`, `キリッ+と` → `きりっと`).
+- **4-character `表現` idioms (`longest_headword`):** exempt 4+ character JMdict `表現` entries from the number+counter guard (`一石二鳥`), while keeping counters (`三人`, `一年生`, `二人目`) unmerged.
+- **Single-token fallbacks (non-proper-nouns lacking a JMdict entry):**
+  - Mixed-kana and non-noun katakana normalize to hiragana when JMdict only indexes the hiragana (`ギョっと` → `ぎょっと`, `ガッシリ` → `がっしり`, `コクコク` → `こくこく`), leaving katakana nouns (`アスラ`, `ジュリ`, `ドーガ`) untouched.
+  - `orth_base` falls back to UniDic's `lemma` (or its kana reading when `Rare`) only when JMdict has it with the same reading (`ふぅ` → `ふう`, `あちし` → `私`, `うーむ` → `うむ`, `こたぁ` → `事`), preventing false matches such as `やめ` → `止め` (`とどめ`).
+  - Undefined deverbal 連用形 `名詞` tokens map to their JMdict `動詞` (`殺し合い` → `殺し合う`, `受け流し` → `受け流す`, `やめ` → `やめる`), restricting ichidan stems to i-/e-row kana so `谷ま` does not map to `谷まる`.
+- **`dictionary_word` kanji preference:** in negative expressions, check `"k"` kanji headwords before `"u"` kana entries so `いたたまれない` continues to map to `居た堪れない`.
+
+Across the six books in `source/`, missing `[word]` occurrences fell by 39–53% (`無職転生.pdf` 2,727 → 1,417, `Re:ゼロ` 11,205 → 5,268, `最果てのパラディン` 1,058 → 639, `陰の実力者` 320 → 160, `蜘蛛ですが` 5,687 → 5,013) and `merged_hint` occurrences fell by 85–100% (`無職転生.pdf` 832 → 11, `陰の実力者` 89 → 0, `最果てのパラディン` 125 → 4, `蜘蛛ですが` 409 → 25, `Re:ゼロ` 3,044 → 434), with zero new missing keys introduced.
+
 ## What remains
 
-Every problem of the scan of 2026-11-15 (commit `abd6fcb`) is resolved (decisions 10 to 16), and so are the two found while doing that work (decision 17, and decision 6 of [the reader](decisions-reader.md)), and the two tokenizer errors found by the survey of the reader's colors (decisions 18 and 19), and two found by the user in the reader (decisions 20 and 21).
+Every problem of the scan of 2026-11-15 (commit `abd6fcb`) is resolved (decisions 10 to 16), and so are the two found while doing that work (decision 17, and decision 6 of [the reader](decisions-reader.md)), the two tokenizer errors found by the survey of the reader's colors (decisions 18 and 19), the two found by the user in the reader (decisions 20 and 21), and the split/unmapped JMdict entries found by the missing-definitions book audit (decision 22).
 
 ### Kept as they are, on purpose
 
