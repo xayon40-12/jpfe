@@ -273,16 +273,17 @@ Found by scanning full books for tokenized words that had no JMdict definition i
 
 **Decided:**
 
-- **Common / `uk` / `sK`-only kana headwords (`scripts/jmdict-headwords.py`):** emit kind `"u"` (`common_kana`) with priority `"u" < "a" < "r" < "k"`, so existing `"a"`, `"r"`, and `"k"` rows are never overridden (`headwords.tsv` grows modestly to 14 MB).
-- **`longest_missing_merge` (`src/tokenizer.rs`):** runs after `longest_expression` and `longest_headword` only when the starting non-verb/non-adjective token lacks a JMdict entry (or when consecutive katakana nouns form a JMdict compound with an undefined piece, such as `タイム+リープ`), stopping before `為る` (`ビクともしない` stays `ビクとも` + `する`), and falling back to hiragana for kana-only candidates (`バッ+と` → `ばっと`, `キリッ+と` → `きりっと`).
-- **4-character `表現` idioms (`longest_headword`):** exempt 4+ character JMdict `表現` entries from the number+counter guard (`一石二鳥`), while keeping counters (`三人`, `一年生`, `二人目`) unmerged.
-- **Single-token fallbacks (non-proper-nouns lacking a JMdict entry):**
-  - Mixed-kana and non-noun katakana normalize to hiragana when JMdict only indexes the hiragana (`ギョっと` → `ぎょっと`, `ガッシリ` → `がっしり`, `コクコク` → `こくこく`), leaving katakana nouns (`アスラ`, `ジュリ`, `ドーガ`) untouched.
+- **Common / `uk` / `sK`-only / `sk` kana headwords (`scripts/jmdict-headwords.py`):** emit kind `"u"` (`common_kana`) with priority `"u" < "a" < "r" < "k"`, so existing `"a"`, `"r"`, and `"k"` rows are never overridden (`headwords.tsv` stays 14 MB). Including search-only `sk` kana brings in spellings already indexed in `definitions.tsv` (`クソヤロー`, `おかーさん`, `おーけー`, `カッチカチ`, `フーッと`, `ふわーっと`, `うーす`).
+- **`longest_missing_merge` (`src/tokenizer.rs`):** runs after `longest_expression` and `longest_headword` when **any** token in the run lacks a JMdict entry (via precomputed `has_entry`, which includes `助詞`/`助動詞` lemmas and treats `固有名詞,人名` as defined to prevent name+particle collisions such as `シュン+と`). Guards skip `助詞`/`助動詞`/number/`固有名詞,人名` starts, undefined verbs/adjectives (`dictionary_word` / `split_compound` keep `いたたまれない` and `巡り巡って`), finite `連体形`/`終止形` verbs/adjectives (`幼い頃`), and stop before `為る` (`ビクともしない` stays `ビクとも` + `する`). Recovers both head-missing (`ぎゅっ+と` → `ぎゅっと`, `どっ+か` → `どっか`, `やるせ+ない` → `やるせない`, `卵掛け+ご飯` → `卵掛けご飯`) and tail/middle-missing runs (`クソ+ヤロー`, `お+かー+さん`, `あり+がたみ`, `コン+ポタ`, `長+丁場`, `川+っぺ+り`, `石+コロ`, `言わ+ず+もが+な`).
+- **4-character idioms (`longest_headword`):** exempt 4+ character JMdict `表現` entries and all-kanji 4+ character idioms not ending in `目` from the number+counter guard (`一石二鳥`, `五体投地`, `一期一会`, `八面六臂`, `四面楚歌`), while keeping counters (`三人`, `一年生`, `二人目`) unmerged.
+- **Single-token and mixed-kana fallbacks:**
+  - `Headwords::lookup_any` normalizes katakana/hiragana in both directions when a word contains kanji (`じと目` → `ジト目`), and normalizes kana-only runs to hiragana (`バッ+と` → `ばっと`, `キリッ+と` → `きりっと`).
+  - For single non-proper-nouns lacking a JMdict entry, mixed-kana and non-noun katakana normalize to hiragana when JMdict only indexes the hiragana (`ギョっと` → `ぎょっと`, `ガッシリ` → `がっしり`, `コクコク` → `こくこく`), leaving katakana nouns (`アスラ`, `ジュリ`, `ドーガ`) untouched.
   - `orth_base` falls back to UniDic's `lemma` (or its kana reading when `Rare`) only when JMdict has it with the same reading (`ふぅ` → `ふう`, `あちし` → `私`, `うーむ` → `うむ`, `こたぁ` → `事`), preventing false matches such as `やめ` → `止め` (`とどめ`).
   - Undefined deverbal 連用形 `名詞` tokens map to their JMdict `動詞` (`殺し合い` → `殺し合う`, `受け流し` → `受け流す`, `やめ` → `やめる`), restricting ichidan stems to i-/e-row kana so `谷ま` does not map to `谷まる`.
 - **`dictionary_word` kanji preference:** in negative expressions, check `"k"` kanji headwords before `"u"` kana entries so `いたたまれない` continues to map to `居た堪れない`.
 
-Across the six books in `source/`, missing `[word]` occurrences fell by 39–53% (`無職転生.pdf` 2,727 → 1,417, `Re:ゼロ` 11,205 → 5,268, `最果てのパラディン` 1,058 → 639, `陰の実力者` 320 → 160, `蜘蛛ですが` 5,687 → 5,013) and `merged_hint` occurrences fell by 85–100% (`無職転生.pdf` 832 → 11, `陰の実力者` 89 → 0, `最果てのパラディン` 125 → 4, `蜘蛛ですが` 409 → 25, `Re:ゼロ` 3,044 → 434), with zero new missing keys introduced.
+Across the six books in `source/`, missing `[word]` occurrences fell by 39–53% (`無職転生.pdf` 2,727 → 1,411, `Re:ゼロ` 11,205 → 5,134, `最果てのパラディン` 1,058 → 638, `陰の実力者` 320 → 160, `蜘蛛ですが` 5,687 → 5,005) and `merged_hint` occurrences fell by 92–100% (`無職転生.pdf` 832 → 1, `蜘蛛ですが` 409 → 0, `陰の実力者` 89 → 0, `最果てのパラディン` 125 → 3, `Re:ゼロ` 3,044 → 232), with remaining items documented in [handoff-missing-definitions.md](handoff-missing-definitions.md).
 
 ## What remains
 

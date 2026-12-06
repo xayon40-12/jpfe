@@ -288,8 +288,8 @@ impl Headwords {
         self.get(word).filter(|h| h.kind == HeadwordKind::Kanji)
     }
 
-    /// Any JMdict headword (including kana spellings and rare kanji), falling back to hiragana when
-    /// `word` contains no kanji.
+    /// Any JMdict headword (including kana spellings and rare kanji), converting katakana/hiragana when needed
+    /// (バッと → ばっと, じと目 → ジト目, 石コロ → 石ころ).
     fn lookup_any(&self, word: &str) -> Option<(String, Headword<'_>)> {
         if let Some(h) = self.get(word) {
             return Some((word.to_string(), h));
@@ -299,6 +299,19 @@ impl Headwords {
             if hira != word {
                 if let Some(h) = self.get(&hira).filter(|h| matches!(h.kind, HeadwordKind::Kana | HeadwordKind::CommonKana)) {
                     return Some((hira, h));
+                }
+            }
+        } else {
+            let hira = katakana_to_hiragana(word);
+            if hira != word {
+                if let Some(h) = self.get(&hira) {
+                    return Some((hira, h));
+                }
+            }
+            let kata = hiragana_to_katakana(word);
+            if kata != word {
+                if let Some(h) = self.get(&kata) {
+                    return Some((kata, h));
                 }
             }
         }
@@ -617,6 +630,18 @@ impl JapaneseTokenizer {
                 Token::new(surface, span, t.details())
             })
             .collect();
+        let has_entry: Vec<bool> = match headwords.as_ref() {
+            Some(h) => tokens
+                .iter()
+                .map(|t| {
+                    matches!(t.field(0), "補助記号" | "記号" | "空白")
+                        || (t.field(0) == "名詞" && t.field(1) == "固有名詞" && t.field(2) == "人名")
+                        || t.field(1) == "数詞"
+                        || token_has_entry(h, t)
+                })
+                .collect(),
+            None => Vec::new(),
+        };
         let mut next = 0;
         for (index, token) in tokens.iter().enumerate() {
             if index < next {
@@ -626,7 +651,7 @@ impl JapaneseTokenizer {
                 longest_expression(h, &tokens, index)
                     .map(|(end, word, hw)| (end, word.clone(), word, hw))
                     .or_else(|| longest_headword(h, &tokens, index).map(|(end, word, hw)| (end, word.clone(), word, hw)))
-                    .or_else(|| longest_missing_merge(h, &tokens, index))
+                    .or_else(|| longest_missing_merge(h, &tokens, &has_entry, index))
             });
             if let Some((end, base_word, spelling, headword)) = merged {
                 next = end;
@@ -1605,7 +1630,9 @@ fn longest_headword<'h>(headwords: &'h Headwords, tokens: &[Token], start: usize
         let candidates = if field(tail, 0) == "接尾辞" { [written, base] } else { [base, written] };
         for candidate in candidates.into_iter().flatten() {
             if let Some(headword) = headwords.headword(&candidate) {
-                if !has_number_counter || (headword.pos == "表現" && candidate.chars().count() >= 4) {
+                let is_idiom = candidate.chars().count() >= 4
+                    && (headword.pos == "表現" || (candidate.chars().all(is_cjk_kanji) && !candidate.ends_with('目')));
+                if !has_number_counter || is_idiom {
                     return Some((end, candidate, headword));
                 }
             }
@@ -1632,17 +1659,22 @@ fn token_has_entry(headwords: &Headwords, token: &Token) -> bool {
         token.surface.as_str()
     };
     headwords.get(word).is_some()
-        || matches!(pos, "動詞" | "形容詞") && is_set(lemma) && headwords.get(lemma).is_some()
+        || matches!(pos, "動詞" | "形容詞" | "助詞" | "助動詞") && is_set(lemma) && headwords.get(lemma).is_some()
         || writes_in_kana(&token.surface, lemma, orth_base) && headwords.kana_form(lemma, orth_base, pos) == KanaForm::Spelling
 }
 
-/// Merges adjacent tokens into a JMdict entry when the starting token lacks a JMdict entry on its own
-/// (ぎゅっ+と → ぎゅっと, バッ+と → ばっと, どっ+か → どっか, やるせ+ない → やるせない, 卵掛け+ご飯 → 卵掛けご飯),
-/// or when consecutive katakana words form a JMdict compound with an undefined piece (タイム+リープ → タイムリープ).
-fn longest_missing_merge<'h>(headwords: &'h Headwords, tokens: &[Token], start: usize) -> Option<(usize, String, String, Headword<'h>)> {
+/// Merges adjacent tokens into a JMdict entry when any token in the run lacks a JMdict entry on its own
+/// (ぎゅっ+と → ぎゅっと, バッ+と → ばっと, どっ+か → どっか, クソ+ヤロー → クソヤロー, お+かー+さん → おかーさん,
+/// じと+目 → ジト目, 言わ+ず+もが+な → 言わずもがな).
+fn longest_missing_merge<'h>(
+    headwords: &'h Headwords,
+    tokens: &[Token],
+    has_entry: &[bool],
+    start: usize,
+) -> Option<(usize, String, String, Headword<'h>)> {
     let field = |i: usize, f: usize| tokens[i].field(f);
-    if matches!(field(start, 0), "補助記号" | "記号" | "空白" | "助詞" | "助動詞" | "動詞" | "形容詞")
-        || (field(start, 0) == "名詞" && field(start, 1) == "固有名詞")
+    if matches!(field(start, 0), "補助記号" | "記号" | "空白" | "助詞" | "助動詞")
+        || (field(start, 0) == "名詞" && field(start, 1) == "固有名詞" && field(start, 2) == "人名")
         || field(start, 1) == "数詞"
     {
         return None;
@@ -1659,19 +1691,19 @@ fn longest_missing_merge<'h>(headwords: &'h Headwords, tokens: &[Token], start: 
     if last < start + 2 {
         return None;
     }
-    let start_missing = !token_has_entry(headwords, &tokens[start]);
-    let katakana_compound = !start_missing
-        && field(start, 0) == "名詞"
-        && is_katakana_word(&tokens[start].surface)
-        && (start + 1..last).any(|i| is_katakana_word(&tokens[i].surface) && !token_has_entry(headwords, &tokens[i]));
-    if !start_missing && !katakana_compound {
+    let start_missing = !has_entry[start];
+    if matches!(field(start, 0), "動詞" | "形容詞") {
+        // Undefined verbs/adjectives go to `dictionary_word` / `split_compound` (いたたまれない, 巡り巡って);
+        // finite verbs/adjectives before a noun stay phrases (幼い頃).
+        if start_missing || field(start, 5).starts_with("連体形") || field(start, 5).starts_with("終止形") {
+            return None;
+        }
+    }
+    if !start_missing && !(start + 1..last).any(|i| !has_entry[i]) {
         return None;
     }
     for end in (start + 2..=last).rev() {
-        if !start_missing
-            && (!(start..end).all(|i| is_katakana_word(&tokens[i].surface))
-                || !(start + 1..end).any(|i| !token_has_entry(headwords, &tokens[i])))
-        {
+        if !start_missing && !(start + 1..end).any(|i| !has_entry[i]) {
             continue;
         }
         let tail = end - 1;
@@ -2291,7 +2323,7 @@ mod dictionary_tests {
         assert_eq!(words("やるせない"), ["やるせない"]);
         assert_eq!(conjugated("やるせなかった"), [("やるせなかった".into(), "やるせない".into(), "past (た)".into(), "た".into())]);
         assert_eq!(words("めんどくさい"), ["めんどくさい"]);
-        assert_eq!(keys("チョロい。"), [("ちょろい".to_string(), "チョロい".to_string())]);
+        assert_eq!(keys("チョロい。"), [("チョロい".to_string(), "チョロい".to_string())]);
         assert_eq!(words("ビクともしない")[0], "ビクとも");
         assert_eq!(words("人死に対して")[0], "人死に");
         assert_eq!(words("卵掛けご飯"), ["卵掛けご飯"]);
@@ -2318,5 +2350,30 @@ mod dictionary_tests {
         }
         // Katakana nouns do not fall back to unrelated UniDic lemmas
         assert_ne!(keys("ドーガ")[0].0, "どう");
+    }
+
+    #[test]
+    fn merges_four_kanji_idioms_sk_kana_and_tail_missing_words() {
+        assert_eq!(words("五体投地"), ["五体投地"]);
+        assert_eq!(words("一期一会"), ["一期一会"]);
+        assert_eq!(words("八面六臂"), ["八面六臂"]);
+        assert_eq!(words("四面楚歌"), ["四面楚歌"]);
+        assert_eq!(words("クソヤロー"), ["クソヤロー"]);
+        assert_eq!(words("おーけー？"), ["おーけー"]);
+        assert_eq!(words("おかーさん"), ["おかーさん"]);
+        assert_eq!(words("ありがたみ"), ["ありがたみ"]);
+        assert_eq!(words("コンポタ"), ["コンポタ"]);
+        assert_eq!(words("カッチカチやぞ"), ["カッチカチ"]);
+        assert_eq!(words("ちょっぴし"), ["ちょっぴし"]);
+        assert_eq!(words("すたこらさっさ"), ["すたこらさっさ"]);
+        assert_eq!(words("のべつ幕無し"), ["のべつ幕無し"]);
+        assert_eq!(words("長丁場"), ["長丁場"]);
+        assert_eq!(words("川っぺり"), ["川っぺり"]);
+        assert_eq!(keys("石コロ"), [("石コロ".to_string(), "石コロ".to_string())]);
+        assert_eq!(words("フーッと息を吐く")[0], "フーッと");
+        assert_eq!(words("ふわーっとした")[0], "ふわーっと");
+        assert_eq!(words("うーす"), ["うーす"]);
+        assert_eq!(keys("じと目で")[0], ("ジト目".to_string(), "じと目".to_string()));
+        assert_eq!(words("言わずもがな"), ["言わずもがな"]);
     }
 }

@@ -63,6 +63,11 @@ def main(version):
                     row = (0 if k["common"] else 1, k["text"], pos)
                     if k["text"] not in common_kana or row < common_kana[k["text"]]:
                         common_kana[k["text"]] = row
+        for k in entry["kana"]:
+            if "sk" in k["tags"]:
+                row = (1, k["text"], pos)
+                if k["text"] not in common_kana or row < common_kana[k["text"]]:
+                    common_kana[k["text"]] = row
         for kanji in entry["kanji"]:
             word = kanji["text"]
             applying = [k["text"] for k in kana if "*" in k["appliesToKanji"] or word in k["appliesToKanji"]]
