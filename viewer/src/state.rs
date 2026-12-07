@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::book::{SavedBook, Settings};
+use crate::fonts::FontSettings;
 use crate::reader::{self, BookReaderState};
 use crate::srs::SrsSettings;
 use crate::theme::{ColorSettings, ThemeMode};
@@ -40,6 +41,8 @@ pub struct SavedState {
     pub colors: ColorSettings,
     /// Spaced repetition flashcard settings (retention target, daily review budget, new cap, adapted alpha)
     pub srs: SrsSettings,
+    /// Japanese font selection and flashcard font randomization settings
+    pub fonts: FontSettings,
     /// When the synced settings (the word-list settings, the plots' scales and the reader's settings) last
     /// changed, in milliseconds since 1970-01-01 UTC; 0 if they never changed since sync came
     pub settings_modified: u64,
@@ -84,6 +87,7 @@ impl Default for SavedState {
             theme_mode: ThemeMode::default(),
             colors: ColorSettings::default(),
             srs: SrsSettings::default(),
+            fonts: FontSettings::default(),
             settings_modified: 0,
             reader_books: BTreeMap::new(),
             view: ViewState::default(),
@@ -110,8 +114,8 @@ impl SavedState {
     /// Whether the synced settings are all at their defaults.
     pub fn has_default_settings(&self) -> bool {
         let default = SavedState::default();
-        (self.settings, &self.log_scales, self.reader_font_size, self.reader_vertical, self.reader_paginate, self.reader_highlight, self.reader_pitch_gap, self.theme_mode, self.colors, self.srs)
-            == (default.settings, &default.log_scales, default.reader_font_size, default.reader_vertical, default.reader_paginate, default.reader_highlight, default.reader_pitch_gap, default.theme_mode, default.colors, default.srs)
+        (self.settings, &self.log_scales, self.reader_font_size, self.reader_vertical, self.reader_paginate, self.reader_highlight, self.reader_pitch_gap, self.theme_mode, self.colors, self.srs, &self.fonts)
+            == (default.settings, &default.log_scales, default.reader_font_size, default.reader_vertical, default.reader_paginate, default.reader_highlight, default.reader_pitch_gap, default.theme_mode, default.colors, default.srs, &default.fonts)
     }
 }
 
@@ -166,6 +170,7 @@ mod tests {
         assert_eq!(back.theme_mode, ThemeMode::Auto);
         assert_eq!(back.colors, ColorSettings::default());
         assert_eq!(back.srs, SrsSettings::default());
+        assert_eq!(back.fonts, FontSettings::default());
         assert!(!back.view.flashcards);
     }
 
@@ -181,6 +186,7 @@ mod tests {
         // Settings left at their defaults were never set: a new device's synced settings win
         let state = SavedState::load(Some(br#"{"reader_font_size":20.0}"#));
         assert_eq!(state.settings_modified, 0);
+        assert_eq!(state.fonts, FontSettings::default());
         // Missing or damaged
         assert_eq!(SavedState::load(None), SavedState::default());
         assert_eq!(SavedState::load(Some(b"{not json")), SavedState::default());

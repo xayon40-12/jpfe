@@ -8,6 +8,7 @@ use web_time::{Duration, Instant};
 
 use crate::book::{Book, BookStats, CacheKey, PendingBook, RestoringBook, SavedBook, Settings};
 use crate::flashcards::{FlashcardAction, Flashcards};
+use crate::fonts::{self, FontLoadState, FontManager, FontSettings, BUILTIN_FONT_ID};
 use crate::platform::{self, FileKind, Inbox, Incoming, WEB_DICTIONARY_FILES};
 use crate::reader::{self, BookReaderState, Lookup, Reader};
 use crate::srs::{self, ReviewEvent, SrsSettings};
@@ -197,6 +198,8 @@ pub struct ViewerApp {
     applied_surface: Option<(ColorSpace, u8, u8)>,
     applied_page_bg: Option<Color32>,
     color_settings: ColorSettings,
+    font_settings: FontSettings,
+    font_manager: FontManager,
     /// Where the reader was left in each book, by book id
     reader_books: BTreeMap<u64, BookReaderState>,
     /// The view showing, as saved
@@ -356,6 +359,8 @@ impl ViewerApp {
             applied_surface: Some((ColorSpace::Okhsl, ColorSettings::default().bg_light, ColorSettings::default().bg_dark)),
             applied_page_bg: None,
             color_settings: ColorSettings::default(),
+            font_settings: FontSettings::default(),
+            font_manager: FontManager::default(),
             reader_books: BTreeMap::new(),
             view_state: ViewState::default(),
             settings_modified: 0,
@@ -535,13 +540,13 @@ impl ViewerApp {
                     self.storage_error.get_or_insert(e);
                 }
                 Incoming::Font { name, bytes, primary } => {
-                    let priority = if primary { egui::epaint::text::FontPriority::Highest } else { egui::epaint::text::FontPriority::Lowest };
-                    let families = [egui::FontFamily::Proportional, egui::FontFamily::Monospace]
-                        .map(|family| egui::epaint::text::InsertFontFamily { family, priority })
-                        .to_vec();
                     let start = Instant::now();
-                    ctx.add_font(egui::epaint::text::FontInsert::new(&name, egui::FontData::from_owned(bytes), families));
+                    self.font_manager.add_base_font(name.clone(), bytes, primary);
+                    self.font_manager.apply_if_needed(&self.font_settings, ctx);
                     timeline::note(format!("font {name} added in {:.0} ms", timeline::since(start)));
+                }
+                Incoming::DownloadedFont { id, bytes } => {
+                    self.font_manager.on_downloaded(id, bytes, &self.font_settings, &self.inbox, ctx);
                 }
                 Incoming::Error(e) => self.errors.push(e),
                 Incoming::SyncSignIn(result) => {
@@ -579,6 +584,7 @@ impl ViewerApp {
                 self.reader_pitch_gap = state.reader_pitch_gap.clamp(*reader::PITCH_GAPS.start(), *reader::PITCH_GAPS.end());
                 self.theme_mode = state.theme_mode;
                 self.color_settings = state.colors.clamped();
+                self.font_settings = state.fonts.sanitized();
                 self.reader_books = state.reader_books.clone();
                 self.settings_modified = state.settings_modified;
                 self.stamped_settings = Some(SettingsRecord::of(&state));
@@ -721,6 +727,9 @@ impl ViewerApp {
                     Some(Err(e)) => self.errors.push(format!("{e:#}")),
                     None => self.errors.push(format!("{}: the stored file is missing; open it again", saved.name)),
                 }
+            }
+            Key::Font(id) => {
+                self.font_manager.on_stored(id, bytes, &self.font_settings, &self.inbox, ctx);
             }
         }
     }
@@ -1023,6 +1032,7 @@ impl ViewerApp {
             theme_mode: self.theme_mode,
             colors: self.color_settings,
             srs: self.srs_settings,
+            fonts: self.font_settings.clone(),
             settings_modified: self.settings_modified,
             reader_books: self.reader_books.clone(),
             view: self.view_state.clone(),
@@ -1077,6 +1087,7 @@ impl ViewerApp {
             theme_mode: self.theme_mode,
             colors: self.color_settings,
             srs: self.edited_srs_settings,
+            fonts: self.font_settings.clone(),
         }
     }
 
@@ -1200,6 +1211,7 @@ impl ViewerApp {
             self.reader_pitch_gap = state.reader_pitch_gap.clamp(*reader::PITCH_GAPS.start(), *reader::PITCH_GAPS.end());
             self.theme_mode = state.theme_mode;
             self.color_settings = state.colors.clamped();
+            self.font_settings = state.fonts.sanitized();
             self.settings_modified = state.settings_modified;
             self.stamped_settings = Some(self.synced_settings());
         }
@@ -1375,6 +1387,7 @@ impl ViewerApp {
                         self.reader_pitch_gap = reader::DEFAULT_PITCH_GAP;
                         self.theme_mode = ThemeMode::default();
                         self.color_settings = ColorSettings::default();
+                        self.font_settings = FontSettings::default();
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(theme::primary_button("Done", palette)).clicked() {
@@ -1408,6 +1421,9 @@ impl ViewerApp {
         egui::CollapsingHeader::new("Dictionary colors").default_open(true).show(ui, |ui| {
             color_settings_ui(ui, &mut self.color_settings, palette, numeric_rects);
         });
+        ui.separator();
+
+        font_settings_ui(ui, &mut self.font_settings, &mut self.font_manager, &self.inbox, palette);
         ui.separator();
 
         ui.label("Reader font size");
@@ -1761,6 +1777,7 @@ impl ViewerApp {
             DictionaryState::Ready { tokenizer, .. } => Some(&mut **tokenizer),
             _ => None,
         };
+        let fc_fonts = self.font_manager.flashcard_config(&self.font_settings);
         if let Some(action) = fc.ui(
             ui,
             &self.books,
@@ -1771,6 +1788,7 @@ impl ViewerApp {
             now_ms,
             self.reader_font_size,
             self.reader_pitch_gap,
+            &fc_fonts,
             palette,
             self.show_settings,
         ) {
@@ -1957,6 +1975,7 @@ impl ViewerApp {
             self.reader_paginate,
             self.reader_highlight,
             self.reader_pitch_gap,
+            self.font_manager.text_family(),
             palette,
         );
         let chapter = response.chapter.unwrap_or(chapter);
@@ -2508,6 +2527,7 @@ fn flashcards_help(ui: &mut Ui, palette: Palette) {
         "Tap the card or press Space/Enter to reveal the first sentence and dictionary.",
         "Click any kanji in the dictionary to look it up; press Escape to close it.",
         "Swipe left (or press ←) for Wrong; swipe right (or press →) for Correct.",
+        "When random flashcard fonts are enabled in Settings, press and hold the front of a card to peek in the default font and see the font's name.",
         "Use ‹ › and Current above the card to revisit reviewed words and swipe again to overwrite.",
         "Click the trash icon at the top right of a card to permanently delete it from your deck.",
     ];
@@ -2530,6 +2550,236 @@ fn button_width(ui: &Ui, text: &str, size: Option<f32>, min: f32) -> f32 {
 fn round_decimals(value: f64, decimals: usize) -> f64 {
     let scale = 10f64.powi(decimals as i32);
     (value * scale).round() / scale
+}
+
+fn font_picker_ui(
+    ui: &mut Ui,
+    id_salt: &str,
+    label: &str,
+    selected_id: &mut String,
+    manager: &mut FontManager,
+    inbox: &Inbox,
+    palette: Palette,
+    note_text: &str,
+) {
+    ui.label(label);
+    let selected_label = if *selected_id == BUILTIN_FONT_ID {
+        fonts::builtin_font_name().to_string()
+    } else if let Some(spec) = fonts::find(selected_id) {
+        format!("{} · {}", spec.name, spec.style)
+    } else {
+        fonts::builtin_font_name().to_string()
+    };
+
+    ui.horizontal(|ui| {
+        let combo_w = (ui.available_width() - 42.0).clamp(160.0, 260.0);
+        egui::ComboBox::from_id_salt(id_salt)
+            .width(combo_w)
+            .selected_text(selected_label)
+            .show_ui(ui, |ui| {
+                let mut pick_row = |ui: &mut Ui, id: &str, row_label: &str| {
+                    let is_selected = *selected_id == id;
+                    let clicked = ui
+                        .horizontal(|ui| {
+                            let (preview_rect, prev_resp) = ui.allocate_exact_size(egui::vec2(32.0, 16.0), egui::Sense::click());
+                            let tint = if is_selected {
+                                ui.visuals().strong_text_color()
+                            } else {
+                                ui.visuals().text_color()
+                            };
+                            manager.paint_font_preview(ui, id, preview_rect, tint);
+                            let label_resp = ui.selectable_label(is_selected, row_label);
+                            prev_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() || label_resp.clicked()
+                        })
+                        .inner;
+                    if clicked {
+                        *selected_id = id.to_string();
+                        ui.close();
+                    }
+                };
+
+                pick_row(ui, BUILTIN_FONT_ID, fonts::builtin_font_name());
+                for spec in fonts::CATALOG {
+                    pick_row(ui, spec.id, &format!("{} · {}", spec.name, spec.style));
+                }
+            });
+
+        let (preview_rect, _) = ui.allocate_exact_size(egui::vec2(32.0, 16.0), egui::Sense::hover());
+        manager.paint_font_preview(ui, selected_id, preview_rect, ui.visuals().text_color());
+    });
+
+    if *selected_id != BUILTIN_FONT_ID {
+        let name = fonts::display_name(selected_id);
+        match manager.state_of(selected_id).cloned() {
+            Some(FontLoadState::ReadingStorage) | Some(FontLoadState::Downloading) => {
+                ui.label(RichText::new(format!("Downloading {name}…")).small().color(palette.secondary_text));
+            }
+            Some(FontLoadState::Failed(err)) => {
+                let id = selected_id.clone();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("Could not download {name}: {err}")).small().color(palette.orange));
+                    if ui.small_button("Retry").clicked() {
+                        manager.retry(&id, inbox, ui.ctx());
+                    }
+                });
+            }
+            Some(FontLoadState::Ready) | None => {}
+        }
+    }
+    ui.label(RichText::new(note_text).small().color(palette.secondary_text));
+    ui.add_space(4.0);
+}
+
+fn font_settings_ui(
+    ui: &mut Ui,
+    settings: &mut FontSettings,
+    manager: &mut FontManager,
+    inbox: &Inbox,
+    palette: Palette,
+) {
+    font_picker_ui(
+        ui,
+        "ui-japanese-font",
+        "UI font",
+        &mut settings.ui_font,
+        manager,
+        inbox,
+        palette,
+        "Used for Japanese text in menus, word lists, dictionary popups, and flashcard peeks.",
+    );
+
+    font_picker_ui(
+        ui,
+        "text-japanese-font",
+        "Text font",
+        &mut settings.text_font,
+        manager,
+        inbox,
+        palette,
+        "Used for book text in the reader and example sentences on flashcards.",
+    );
+
+    ui.checkbox(&mut settings.random_flashcard_font, "Randomize flashcard front font");
+    ui.label(
+        RichText::new(
+            "Picks a random font on the front of each flashcard (including the UI default font). Hold the front of a card to peek in the UI default font and see its name.",
+        )
+        .small()
+        .color(palette.secondary_text),
+    );
+    ui.add_space(4.0);
+
+    if settings.random_flashcard_font {
+        egui::CollapsingHeader::new("Flashcard font pool").default_open(true).show(ui, |ui| {
+            let mut active_total = 1usize;
+            let mut ready_count = usize::from(
+                settings.ui_font == BUILTIN_FONT_ID || manager.is_ready(&settings.ui_font),
+            );
+            let mut downloading_count = usize::from(matches!(
+                manager.state_of(&settings.ui_font),
+                Some(FontLoadState::ReadingStorage) | Some(FontLoadState::Downloading)
+            ));
+            for spec in fonts::CATALOG {
+                if spec.id == settings.ui_font || !settings.random_pool.contains(spec.id) {
+                    continue;
+                }
+                active_total += 1;
+                if manager.is_ready(spec.id) {
+                    ready_count += 1;
+                } else if matches!(
+                    manager.state_of(spec.id),
+                    Some(FontLoadState::ReadingStorage) | Some(FontLoadState::Downloading)
+                ) {
+                    downloading_count += 1;
+                }
+            }
+
+            let summary = if downloading_count > 0 {
+                format!("{ready_count}/{active_total} active ready · {downloading_count} downloading")
+            } else {
+                format!("{ready_count}/{active_total} active ready")
+            };
+            ui.label(RichText::new(summary).small().color(palette.secondary_text));
+
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button("Starter set").clicked() {
+                    settings.random_pool = fonts::STARTER_RANDOM_POOL.iter().map(|s| (*s).to_string()).collect();
+                }
+                if ui.small_button("All").clicked() {
+                    settings.random_pool = fonts::CATALOG.iter().map(|s| s.id.to_string()).collect();
+                }
+                if ui.small_button("Default only").clicked() {
+                    settings.random_pool.clear();
+                }
+            });
+            ui.add_space(4.0);
+
+            let ui_name = fonts::display_name(&settings.ui_font);
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(false, |ui| {
+                    let mut always = true;
+                    ui.checkbox(&mut always, format!("{ui_name} (UI default · always included)"));
+                });
+                let (preview_rect, _) = ui.allocate_exact_size(egui::vec2(32.0, 16.0), egui::Sense::hover());
+                manager.paint_font_preview(ui, &settings.ui_font, preview_rect, ui.visuals().text_color());
+            });
+
+            for spec in fonts::CATALOG {
+                if spec.id == settings.ui_font {
+                    continue;
+                }
+                let mut enabled = settings.random_pool.contains(spec.id);
+                let state = manager.state_of(spec.id).cloned();
+                let tag = if spec.id == settings.text_font {
+                    format!("{} ({} · text)", spec.name, spec.style)
+                } else {
+                    format!("{} ({})", spec.name, spec.style)
+                };
+                ui.horizontal(|ui| {
+                    if ui.checkbox(&mut enabled, tag).changed() {
+                        if enabled {
+                            settings.random_pool.insert(spec.id.to_string());
+                        } else {
+                            settings.random_pool.remove(spec.id);
+                        }
+                    }
+                    let (preview_rect, _) = ui.allocate_exact_size(egui::vec2(32.0, 16.0), egui::Sense::hover());
+                    manager.paint_font_preview(ui, spec.id, preview_rect, ui.visuals().text_color());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        match state {
+                            Some(FontLoadState::ReadingStorage) | Some(FontLoadState::Downloading) => {
+                                ui.label(RichText::new("Downloading…").small().color(palette.secondary_text));
+                            }
+                            Some(FontLoadState::Ready) => {
+                                ui.label(RichText::new("Ready").small().color(palette.green));
+                            }
+                            Some(FontLoadState::Failed(err)) => {
+                                if ui.small_button("Retry").on_hover_text(err).clicked() {
+                                    manager.retry(spec.id, inbox, ui.ctx());
+                                }
+                            }
+                            None => {
+                                let mb = f64::from(spec.approx_bytes) / 1_000_000.0;
+                                ui.label(RichText::new(format!("{mb:.1} MB")).small().color(palette.secondary_text));
+                            }
+                        }
+                    });
+                });
+            }
+        });
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new("Fonts from Google Fonts (SIL OFL 1.1), cached locally for offline use.")
+                .small()
+                .color(palette.secondary_text),
+        );
+        if ui.small_button("Clear unused font cache").clicked() {
+            manager.clear_unused_cache(settings, inbox, ui.ctx());
+        }
+    });
+    ui.add_space(2.0);
 }
 
 fn color_settings_ui(
@@ -3077,6 +3327,11 @@ impl eframe::App for ViewerApp {
         let ctx = ui.ctx().clone();
         timeline::step("storage replies", || self.handle_incoming(&ctx));
         timeline::step("settings", || self.apply_settings(&ctx));
+        if self.state_loaded {
+            self.font_manager.sync(&self.font_settings, &self.inbox, &ctx);
+        } else {
+            self.font_manager.apply_if_needed(&self.font_settings, &ctx);
+        }
         if self.state_loaded && self.reviews_loaded {
             if !self.alpha_checked {
                 self.alpha_checked = true;

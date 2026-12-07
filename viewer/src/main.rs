@@ -4,6 +4,7 @@ mod app;
 mod book;
 mod chart;
 mod flashcards;
+mod fonts;
 mod platform;
 mod reader;
 mod srs;

@@ -372,7 +372,7 @@ fn drag_page(shown: i8, other: i8, forward: f32, threshold: f32) -> i8 {
 }
 
 /// Colors of the text and of the highlighted words.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Colors<'a> {
     text: Color32,
     secondary: Color32,
@@ -382,6 +382,8 @@ struct Colors<'a> {
     words: Option<WordFills>,
     /// The dictionary, which tells how each word is used
     lookup: Option<&'a Lookup>,
+    /// Font family used to draw the chapter text (and title)
+    font: egui::FontFamily,
 }
 
 /// The characters of a run (a word, or some of it) on one line, and its rectangle there.
@@ -900,7 +902,18 @@ impl Reader {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn ui(&mut self, ui: &mut Ui, lookup: Option<&Lookup>, font_size: &mut f32, vertical: bool, paginate: bool, highlight: bool, pitch_gap: f32, palette: Palette) -> ReaderResponse {
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui,
+        lookup: Option<&Lookup>,
+        font_size: &mut f32,
+        vertical: bool,
+        paginate: bool,
+        highlight: bool,
+        pitch_gap: f32,
+        text_font: egui::FontFamily,
+        palette: Palette,
+    ) -> ReaderResponse {
         let mut response = ReaderResponse::default();
         zoom(ui, font_size);
         let size = *font_size;
@@ -927,12 +940,13 @@ impl Reader {
             selected: palette.accent.gamma_multiply(0.28),
             words: highlight.then_some(palette.words),
             lookup,
+            font: text_font,
         };
         let clicked = if paginate {
-            self.paged_ui(ui, &layout, view, replace, colors, &mut response)
+            self.paged_ui(ui, &layout, view, replace, &colors, &mut response)
         } else {
             self.drag = None;
-            self.scrolled_ui(ui, &layout, view, replace, colors, &mut response)
+            self.scrolled_ui(ui, &layout, view, replace, &colors, &mut response)
         };
         self.layout = Some(layout);
 
@@ -955,7 +969,7 @@ impl Reader {
 
     /// The whole chapter, scrolling (sideways for vertical text); returns a click on the text, with the word
     /// clicked if any.
-    fn scrolled_ui(&mut self, ui: &mut Ui, layout: &Layout, view: Vec2, replace: bool, colors: Colors<'_>, response: &mut ReaderResponse) -> Option<Option<(usize, Pos2, Align2)>> {
+    fn scrolled_ui(&mut self, ui: &mut Ui, layout: &Layout, view: Vec2, replace: bool, colors: &Colors<'_>, response: &mut ReaderResponse) -> Option<Option<(usize, Pos2, Align2)>> {
         let (size, vertical) = (layout.key.size, layout.key.vertical);
         let content = layout.content_size(view);
         let scrollable = if vertical { content.x - view.x } else { content.y - view.y }.max(0.0);
@@ -1018,7 +1032,7 @@ impl Reader {
 
     /// One page of the chapter: whole columns (or lines) from `self.page`, turned by dragging sideways or
     /// with the arrow keys, in the reading direction. Returns a click on the text, with the word clicked if any.
-    fn paged_ui(&mut self, ui: &mut Ui, layout: &Layout, view: Vec2, replace: bool, colors: Colors<'_>, response: &mut ReaderResponse) -> Option<Option<(usize, Pos2, Align2)>> {
+    fn paged_ui(&mut self, ui: &mut Ui, layout: &Layout, view: Vec2, replace: bool, colors: &Colors<'_>, response: &mut ReaderResponse) -> Option<Option<(usize, Pos2, Align2)>> {
         let (size, vertical) = (layout.key.size, layout.key.vertical);
         let next_chapter = self.chapter + 1 < self.chapters;
         // Room for the next chapter button after the text, as for scrolling
@@ -1195,7 +1209,7 @@ impl Reader {
     /// Draws lines `drawn`, with the words of `highlights` filled where they are on lines `lines` (over the
     /// fills of every word, when words are highlighted).
     #[allow(clippy::too_many_arguments)]
-    fn paint(&self, painter: &Painter, layout: &Layout, origin: Pos2, drawn: Range<usize>, lines: Range<usize>, highlights: [(Option<usize>, Color32); 2], colors: Colors<'_>) {
+    fn paint(&self, painter: &Painter, layout: &Layout, origin: Pos2, drawn: Range<usize>, lines: Range<usize>, highlights: [(Option<usize>, Color32); 2], colors: &Colors<'_>) {
         let (size, vertical) = (layout.key.size, layout.key.vertical);
         let radius = layout.word_radius();
         if let Some(fills) = &colors.words {
@@ -1215,7 +1229,7 @@ impl Reader {
                 None => (&self.title, colors.text),
                 Some(p) => (&self.paragraphs[p].chars, if self.paragraphs[p].page_number { colors.secondary } else { colors.text }),
             };
-            let font = FontId::proportional(size * line.scale);
+            let font = FontId::new(size * line.scale, colors.font.clone());
             for (i, &c) in chars[line.chars.clone()].iter().enumerate() {
                 if c != '　' {
                     draw_char(painter, c, layout.cell(line, line.first_cell + i, origin), &font, color, vertical);
@@ -2401,7 +2415,7 @@ mod tests {
         let mut response = ReaderResponse::default();
         let mut output = ctx.run_ui(input, |ui| {
             let mut size = 20.0;
-            response = reader.ui(ui, None, &mut size, vertical, true, false, DEFAULT_PITCH_GAP, Palette::of(ui.visuals()));
+            response = reader.ui(ui, None, &mut size, vertical, true, false, DEFAULT_PITCH_GAP, egui::FontFamily::Proportional, Palette::of(ui.visuals()));
         });
         output.textures_delta.clear();
         response
@@ -2591,7 +2605,7 @@ mod tests {
         let mut size = 20.0;
         let input = RawInput { time: Some(1.6), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))), ..Default::default() };
         let mut output = ctx.run_ui(input, |ui| {
-            reader.ui(ui, None, &mut size, true, false, false, DEFAULT_PITCH_GAP, Palette::of(ui.visuals()));
+            reader.ui(ui, None, &mut size, true, false, false, DEFAULT_PITCH_GAP, egui::FontFamily::Proportional, Palette::of(ui.visuals()));
         });
         output.textures_delta.clear();
         assert_eq!(reader.anchor, anchor);
@@ -2918,5 +2932,83 @@ mod tests {
         let kata = render_word_str("ズビャグォン");
         assert!(kata.iter().any(|(t, _)| t == "Not in the dictionary."));
         assert!(!kata.iter().any(|(t, _)| t == "Parts" || t == "Kanji"));
+    }
+
+    #[test]
+    fn reader_paints_chapter_text_in_text_font_while_popup_stays_proportional() {
+        let mut tok = JapaneseTokenizer::new(None, true).unwrap();
+        let lookup = Lookup::embedded();
+        let mut reader = Reader::from_text(0, "Book", "第1話", "猫が走る。", false, 1);
+        reader.tokenize(&mut tok);
+
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut defs = egui::FontDefinitions::default();
+        let text_family = crate::fonts::text_family_name();
+        let prop = defs.families[&egui::FontFamily::Proportional].clone();
+        defs.families.insert(text_family.clone(), prop);
+        ctx.set_fonts(defs);
+
+        let run = |reader: &mut Reader, time: f64, events: Vec<Event>| -> Vec<egui::epaint::ClippedShape> {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0));
+            let input = RawInput { time: Some(time), screen_rect: Some(screen), events, ..Default::default() };
+            let mut size = 20.0;
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                    reader.ui(ui, Some(&lookup), &mut size, false, true, false, DEFAULT_PITCH_GAP, text_family.clone(), Palette::of(ui.visuals()));
+                });
+            });
+            output.textures_delta.clear();
+            output.shapes
+        };
+
+        let shapes = run(&mut reader, 1.0, vec![]);
+        fn collect_families(shape: &egui::epaint::Shape, needle: &str, out: &mut Vec<egui::FontFamily>) {
+            match shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == needle => {
+                    if let Some(sec) = t.galley.job.sections.first() {
+                        out.push(sec.format.font_id.family.clone());
+                    }
+                }
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        collect_families(s, needle, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut cat_families = Vec::new();
+        for s in &shapes {
+            collect_families(&s.shape, "猫", &mut cat_families);
+        }
+        assert!(!cat_families.is_empty(), "expected reader to paint 猫");
+        assert!(cat_families.iter().all(|f| f == &text_family), "expected reader text to use {text_family:?}, got {cat_families:?}");
+
+        // Click the first word ("猫") to open its dictionary popup and verify popup stays Proportional
+        let layout = reader.layout.as_ref().unwrap();
+        let origin = layout.origin(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0)));
+        let cat_rect = layout.rects(reader.words[0].paragraph, &reader.words[0].chars, origin, 0..layout.lines.len())[0].rect;
+        let pos = cat_rect.center();
+        run(&mut reader, 1.05, vec![Event::PointerMoved(pos)]);
+        run(&mut reader, 1.1, vec![
+            Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        ]);
+        run(&mut reader, 1.2, vec![
+            Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ]);
+        assert!(reader.word_popup.is_some(), "clicking 猫 should open word popup");
+        let popup_shapes = run(&mut reader, 1.25, vec![]);
+        fn has_proportional_containing(shape: &egui::epaint::Shape, needle: &str) -> bool {
+            match shape {
+                egui::epaint::Shape::Text(t) if t.galley.text().contains(needle) => {
+                    t.galley.job.sections.first().is_some_and(|s| s.format.font_id.family == egui::FontFamily::Proportional)
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().any(|s| has_proportional_containing(s, needle)),
+                _ => false,
+            }
+        }
+        let any_proportional_popup = popup_shapes.iter().any(|s| has_proportional_containing(&s.shape, "cat"));
+        assert!(any_proportional_popup, "dictionary popup should render with UI Proportional font");
     }
 }

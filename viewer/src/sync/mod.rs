@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::book::Settings;
+use crate::fonts::FontSettings;
 use crate::reader::BookReaderState;
 use crate::srs::SrsSettings;
 use crate::state::{SavedState, ViewState, DEFAULT_LOG_SCALES};
@@ -67,6 +68,7 @@ pub struct SettingsRecord {
     pub theme_mode: ThemeMode,
     pub colors: ColorSettings,
     pub srs: SrsSettings,
+    pub fonts: FontSettings,
 }
 
 impl Default for SettingsRecord {
@@ -89,6 +91,7 @@ impl SettingsRecord {
             theme_mode: state.theme_mode,
             colors: state.colors,
             srs: state.srs,
+            fonts: state.fonts.clone(),
         }
     }
 
@@ -105,6 +108,7 @@ impl SettingsRecord {
         state.theme_mode = self.theme_mode;
         state.colors = self.colors.clamped();
         state.srs = self.srs;
+        state.fonts = self.fonts.sanitized();
     }
 }
 

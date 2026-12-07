@@ -45,6 +45,8 @@ pub enum Incoming {
     StorageError(String),
     /// A font to add; the primary one draws Latin text too, the others only fill in missing glyphs
     Font { name: String, bytes: Vec<u8>, primary: bool },
+    /// Result of downloading an optional Japanese font
+    DownloadedFont { id: String, bytes: Result<Vec<u8>, String> },
     Error(String),
     /// The answer of signing in to Dropbox
     SyncSignIn(Result<crate::sync::dropbox::Grant, String>),
@@ -89,6 +91,20 @@ pub fn memory_bytes() -> Option<usize> {
     return Some(core::arch::wasm32::memory_size(0) * 65536);
     #[cfg(not(target_arch = "wasm32"))]
     None
+}
+
+/// Download an optional Japanese font from `url` and report back via `inbox`.
+pub fn download_font(inbox: &Inbox, ctx: &egui::Context, id: &str, url: &str) {
+    let (inbox, ctx, id) = (inbox.clone(), ctx.clone(), id.to_string());
+    ehttp::fetch(ehttp::Request::get(url), move |result| {
+        let bytes = match result {
+            Ok(r) if r.ok => Ok(r.bytes),
+            Ok(r) => Err(format!("HTTP {} {}", r.status, r.status_text)),
+            Err(e) => Err(e),
+        };
+        inbox.push(Incoming::DownloadedFont { id, bytes });
+        ctx.request_repaint();
+    });
 }
 
 #[cfg(not(target_arch = "wasm32"))]

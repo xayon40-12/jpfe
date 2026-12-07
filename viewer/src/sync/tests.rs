@@ -631,3 +631,26 @@ fn offline_reviews_on_two_devices_merge_without_loss_and_overwrites_propagate() 
     assert_eq!(pair.computer.0.reviews[0].g, GRADE_GOOD);
     assert_eq!(pair.computer.0.reviews[0].m, Some(5000));
 }
+
+#[test]
+fn font_settings_roundtrip_and_merge_through_settings_record() {
+    use crate::fonts::FontSettings;
+
+    let legacy_json = r#"{"modified":42,"reader_font_size":22.0}"#;
+    let legacy: SettingsRecord = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(legacy.fonts, FontSettings::default());
+
+    let mut pair = Pair::new();
+    pair.sync_both();
+    pair.phone.0.state.settings_modified = 5_000;
+    pair.phone.0.state.fonts = FontSettings {
+        ui_font: "klee-one".into(),
+        text_font: "shippori-mincho".into(),
+        random_flashcard_font: true,
+        random_pool: ["yuji-boku", "dotgothic16"].into_iter().map(String::from).collect(),
+    };
+    pair.sync(true);
+    pair.time += engine::CHECK_EVERY + 1.0;
+    Pair::settle(&mut pair.computer, pair.time);
+    assert_eq!(pair.computer.0.state.fonts, pair.phone.0.state.fonts);
+}

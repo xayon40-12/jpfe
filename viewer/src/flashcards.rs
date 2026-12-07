@@ -9,6 +9,7 @@ use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichTe
 use jpfe::tokenizer::{base_word_of_key, JapaneseTokenizer, ParsedWord, WordKind};
 
 use crate::book::Book;
+use crate::fonts::FlashcardFontConfig;
 use crate::reader::{self, Lookup, WordDisplay};
 use crate::srs::{
     self, CardState, ReviewEvent, SrsSettings, GRADE_AGAIN, GRADE_GOOD,
@@ -24,6 +25,8 @@ const RELEARN_COOLDOWN_CARDS: u32 = 3;
 const CARD_MAX_WIDTH: f32 = 620.0;
 /// Horizontal drag distance before locking into a swipe (vs vertical scroll).
 const SWIPE_LOCK_PX: f32 = 14.0;
+/// Duration to hold the front of a card before peeking in the default font.
+const HOLD_PEEK_SECS: f64 = 0.18;
 
 /// Context for one vocabulary item in a chapter.
 #[derive(Clone, Debug)]
@@ -235,6 +238,15 @@ struct SwipeDrag {
     origin: Pos2,
     delta: egui::Vec2,
     locked: Option<bool>,
+    pressed_at: f64,
+    peeked_default: bool,
+}
+
+#[derive(Clone, Debug)]
+struct RolledFrontFont {
+    key: (Option<usize>, String, u64),
+    font_id: String,
+    rolled_from_multi: bool,
 }
 
 /// Action requested by the flashcard view for `ViewerApp` to persist and sync.
@@ -279,6 +291,9 @@ pub struct Flashcards {
     last_delete_btn_rect: Rect,
     popups: u64,
     hint_dismissed: bool,
+    card_serial: u64,
+    rng_state: u64,
+    front_font: Option<RolledFrontFont>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -323,7 +338,55 @@ impl Flashcards {
             last_delete_btn_rect: Rect::NOTHING,
             popups: 0,
             hint_dismissed: false,
+            card_serial: 0,
+            rng_state: 0,
+            front_font: None,
         }
+    }
+
+    fn next_random_usize(&mut self, len: usize, now_ms: u64) -> usize {
+        if self.rng_state == 0 {
+            self.rng_state = (now_ms ^ self.book.wrapping_mul(0x9E37_79B9_7F4A_7C15)) | 1;
+        }
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng_state = x;
+        (x as usize) % len
+    }
+
+    fn resolve_front_font(
+        &mut self,
+        card_key: (Option<usize>, String, u64),
+        fonts: &FlashcardFontConfig,
+        revealed: bool,
+        now_ms: u64,
+    ) -> Option<(Option<egui::FontFamily>, String)> {
+        if fonts.random_pool.is_empty() {
+            self.front_font = None;
+            return None;
+        }
+        let needs_roll = match &self.front_font {
+            None => true,
+            Some(rolled) => {
+                rolled.key != card_key
+                    || !fonts.random_pool.iter().any(|o| o.id == rolled.font_id)
+                    || (!rolled.rolled_from_multi && fonts.random_pool.len() > 1 && !revealed)
+            }
+        };
+        if needs_roll {
+            let idx = self.next_random_usize(fonts.random_pool.len(), now_ms);
+            let picked = &fonts.random_pool[idx];
+            self.front_font = Some(RolledFrontFont {
+                key: card_key,
+                font_id: picked.id.clone(),
+                rolled_from_multi: fonts.random_pool.len() > 1,
+            });
+        }
+        let rolled = self.front_font.as_ref()?;
+        let opt = fonts.random_pool.iter().find(|o| o.id == rolled.font_id)?;
+        Some((opt.family.clone(), opt.name.clone()))
     }
 
     /// Switch the active book feeding new cards.
@@ -332,6 +395,7 @@ impl Flashcards {
             self.book = book;
             self.current = None;
             self.current_revealed = false;
+            self.card_serial = self.card_serial.wrapping_add(1);
             self.kanji_popup = None;
             self.pending_delete = None;
             self.drag = None;
@@ -412,6 +476,7 @@ impl Flashcards {
         }
         self.current = None;
         self.current_revealed = false;
+        self.card_serial = self.card_serial.wrapping_add(1);
         self.kanji_popup = None;
         self.drag = None;
         self.hint_dismissed = true;
@@ -461,6 +526,7 @@ impl Flashcards {
         if self.current.as_ref().is_some_and(|c| c.word == word) {
             self.current = None;
             self.current_revealed = false;
+            self.card_serial = self.card_serial.wrapping_add(1);
         }
         self.kanji_popup = None;
         self.drag = None;
@@ -489,6 +555,7 @@ impl Flashcards {
             if !still_valid {
                 self.current = None;
                 self.current_revealed = false;
+                self.card_serial = self.card_serial.wrapping_add(1);
             }
         }
         if self.current.is_some() {
@@ -496,6 +563,7 @@ impl Flashcards {
         }
         self.current = self.pick_next_card(books, generation, tokenizer, lookup, srs_settings, now_ms);
         self.current_revealed = false;
+        self.card_serial = self.card_serial.wrapping_add(1);
     }
 
     fn pick_next_card(
@@ -663,6 +731,7 @@ impl Flashcards {
         now_ms: u64,
         font_size: f32,
         pitch_gap: f32,
+        fonts: &FlashcardFontConfig,
         palette: Palette,
         show_settings: bool,
     ) -> Option<FlashcardAction> {
@@ -772,6 +841,23 @@ impl Flashcards {
         let revealed = if history_info.is_some() { self.history_revealed } else { self.current_revealed };
         let body = reader::popup_body(font_size);
         let modal_open = show_settings || self.pending_delete.is_some();
+        let card_key = (self.history_cursor, word_key.clone(), if history_info.is_some() { 0 } else { self.card_serial });
+        let active_front_font = self.resolve_front_font(card_key, fonts, revealed, now_ms);
+        let random_active = active_front_font.is_some();
+        let (now_sec, pointer_down) = ctx.input(|i| (i.time, i.pointer.primary_down()));
+        if !revealed && !modal_open && random_active && pointer_down {
+            if let Some(drag) = &mut self.drag {
+                if drag.locked.is_none() {
+                    let elapsed = now_sec - drag.pressed_at;
+                    if elapsed >= HOLD_PEEK_SECS {
+                        drag.peeked_default = true;
+                    } else {
+                        ctx.request_repaint_after(std::time::Duration::from_secs_f64((HOLD_PEEK_SECS - elapsed).max(0.0)));
+                    }
+                }
+            }
+        }
+        let peeking_default = !revealed && pointer_down && self.drag.is_some_and(|d| d.peeked_default && d.locked.is_none());
 
         // Keyboard shortcuts (ignored when settings/confirm modal open or a widget owns keyboard input)
         if !show_settings && !ctx.egui_wants_keyboard_input() {
@@ -868,15 +954,33 @@ impl Flashcards {
                     ui.scope_builder(egui::UiBuilder::new().max_rect(front_rect), |ui| {
                         ui.vertical_centered(|ui| {
                             ui.add_space(((body_h - 90.0) * 0.45).max(12.0));
-                            ui.label(RichText::new(&word_ctx.display_word).size((font_size * 2.4).clamp(36.0, 64.0)));
-                            if !self.hint_dismissed {
+                            let word_size = (font_size * 2.4).clamp(36.0, 64.0);
+                            let word_family = if peeking_default {
+                                egui::FontFamily::Proportional
+                            } else if let Some((Some(family), _)) = &active_front_font {
+                                family.clone()
+                            } else {
+                                egui::FontFamily::Proportional
+                            };
+                            ui.label(RichText::new(&word_ctx.display_word).font(FontId::new(word_size, word_family)));
+                            if peeking_default {
+                                if let Some((_, ref font_name)) = active_front_font {
+                                    ui.add_space(10.0);
+                                    ui.label(RichText::new(font_name).small().color(palette.secondary_text));
+                                }
+                            } else if !self.hint_dismissed {
                                 ui.add_space(18.0);
-                                ui.label(RichText::new("Tap or Space to reveal · Swipe or ← / → to grade").small().color(palette.secondary_text));
+                                let hint = if random_active {
+                                    "Tap or Space to reveal · Hold for default font · Swipe or ← / → to grade"
+                                } else {
+                                    "Tap or Space to reveal · Swipe or ← / → to grade"
+                                };
+                                ui.label(RichText::new(hint).small().color(palette.secondary_text));
                             }
                         });
                     });
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
-                        && self.drag.is_none_or(|d| d.locked != Some(true))
+                        && self.drag.is_none_or(|d| d.locked != Some(true) && !d.peeked_default)
                         && !delete_clicked
                         && !modal_open
                     {
@@ -957,7 +1061,7 @@ impl Flashcards {
                     let has_meta = wr_job.is_some() || forms_job.is_some() || usage_badge.is_some();
 
                     let (sent_job, sent_text_h, chrome_h, box_h, reserve) = if has_sentence {
-                        let job = sentence_job(ui, &word_ctx.sentence, &word_ctx.highlight, body * 1.05, sent_inner_w, palette);
+                        let job = sentence_job(ui, &word_ctx.sentence, &word_ctx.highlight, body * 1.05, sent_inner_w, fonts.text_family.clone(), palette);
                         let text_h = ui.painter().layout_job(job.clone()).size().y;
                         let ch_h = if word_ctx.chapter_label.is_empty() { 0.0 } else { 15.0 + item_gap };
                         let meta_h = (if has_meta { 2.0 } else { 0.0 }) + wr_h + forms_h + badge_h;
@@ -1123,7 +1227,16 @@ impl Flashcards {
                 if let Some(orig) = origin.filter(|o| {
                     card_rect.contains(*o) && !delete_btn_rect.contains(*o) && ctx.layer_id_at(*o) == Some(ui.layer_id())
                 }) {
-                    self.drag = Some(SwipeDrag { origin: orig, delta: egui::Vec2::ZERO, locked: None });
+                    self.drag = Some(SwipeDrag {
+                        origin: orig,
+                        delta: egui::Vec2::ZERO,
+                        locked: None,
+                        pressed_at: now_sec,
+                        peeked_default: false,
+                    });
+                    if !revealed && random_active {
+                        ctx.request_repaint_after(std::time::Duration::from_secs_f64(HOLD_PEEK_SECS));
+                    }
                 }
             } else if down {
                 if let (Some(mut drag), Some(pos)) = (self.drag, pos) {
@@ -1380,10 +1493,10 @@ fn make_action(word: &str, grade: u8, ctx: &WordContext, history_info: &Option<(
     }
 }
 
-fn sentence_job(ui: &Ui, sentence: &str, highlight: &Range<usize>, size: f32, max_width: f32, palette: Palette) -> egui::text::LayoutJob {
+fn sentence_job(ui: &Ui, sentence: &str, highlight: &Range<usize>, size: f32, max_width: f32, text_family: egui::FontFamily, palette: Palette) -> egui::text::LayoutJob {
     let text_color = ui.visuals().text_color();
     let mut job = egui::text::LayoutJob::default();
-    let font = FontId::proportional(size);
+    let font = FontId::new(size, text_family);
     let hl_start = highlight.start.min(sentence.len());
     let hl_end = highlight.end.clamp(hl_start, sentence.len());
     if hl_start < hl_end && sentence.is_char_boundary(hl_start) && sentence.is_char_boundary(hl_end) {
@@ -1517,7 +1630,7 @@ mod tests {
             };
             let mut output = ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    fc.ui(ui, &books, 1, Some(&mut tok), Some(&lookup), &settings, now_ms, 20.0, reader::DEFAULT_PITCH_GAP, palette, false);
+                    fc.ui(ui, &books, 1, Some(&mut tok), Some(&lookup), &settings, now_ms, 20.0, reader::DEFAULT_PITCH_GAP, &FlashcardFontConfig::default(), palette, false);
                 });
             });
             output.textures_delta.clear();
@@ -1590,7 +1703,7 @@ mod tests {
             };
             let mut output = ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    fc.ui(ui, &books, 1, Some(&mut tok), Some(&lookup), &settings, now_ms, 20.0, reader::DEFAULT_PITCH_GAP, palette, false);
+                    fc.ui(ui, &books, 1, Some(&mut tok), Some(&lookup), &settings, now_ms, 20.0, reader::DEFAULT_PITCH_GAP, &FlashcardFontConfig::default(), palette, false);
                 });
             });
             output.textures_delta.clear();
@@ -1675,7 +1788,7 @@ mod tests {
             let mut act = None;
             let mut output = ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    act = fc.ui(ui, &books, 1, Some(&mut tok), Some(&lookup), &settings, now_ms, 20.0, reader::DEFAULT_PITCH_GAP, palette, false);
+                    act = fc.ui(ui, &books, 1, Some(&mut tok), Some(&lookup), &settings, now_ms, 20.0, reader::DEFAULT_PITCH_GAP, &FlashcardFontConfig::default(), palette, false);
                 });
             });
             output.textures_delta.clear();
@@ -1726,5 +1839,154 @@ mod tests {
         assert!(!fc.history.iter().any(|h| h.word == "ズビャグォン"));
         let next = fc.pick_next_card(&books, 1, Some(&mut tok), Some(&lookup), &settings, now_ms).unwrap();
         assert_ne!(next.word, "ズビャグォン");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn find_text_font_family(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::FontFamily> {
+        fn walk(shape: &egui::epaint::Shape, needle: &str) -> Option<egui::FontFamily> {
+            match shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == needle => {
+                    text.galley.job.sections.first().map(|s| s.format.font_id.family.clone())
+                }
+                egui::epaint::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, needle)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|s| walk(&s.shape, needle))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn random_font_front_hold_shows_default_font_and_name_without_flipping() {
+        use crate::fonts::FrontFontOption;
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+
+        let mut tok = tokenizer();
+        let lookup = Lookup::embedded();
+        let book = make_book(&[("第1話", "犬が走る。")], None);
+        let books = [book];
+        let mut fc = Flashcards::new(books[0].id);
+        let settings = SrsSettings::default();
+        let now_ms = 1_800_000_000_000;
+        let palette = Palette::of(&egui::Visuals::light());
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+
+        let custom_family = crate::fonts::named_family("yuji-boku");
+        let font_cfg = FlashcardFontConfig {
+            default_name: "Default (System)".into(),
+            random_pool: vec![FrontFontOption {
+                id: "yuji-boku".into(),
+                name: "Yuji Boku".into(),
+                family: Some(custom_family.clone()),
+            }],
+            ..Default::default()
+        };
+
+        let mut run = |time: f64, events: Vec<Event>| -> (bool, Vec<egui::epaint::ClippedShape>) {
+            let input = RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 700.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    fc.ui(ui, &books, 1, Some(&mut tok), Some(&lookup), &settings, now_ms, 20.0, reader::DEFAULT_PITCH_GAP, &font_cfg, palette, false);
+                });
+            });
+            output.textures_delta.clear();
+            (fc.current_revealed, output.shapes)
+        };
+
+        // Initial front renders in the rolled random font without showing the font name
+        let (revealed, shapes) = run(1.0, vec![]);
+        assert!(!revealed);
+        assert_eq!(find_text_font_family(&shapes, "犬"), Some(custom_family.clone()));
+        assert!(!shapes.iter().any(|s| find_text_rect(&s.shape, "Yuji Boku").is_some()));
+
+        let mid = pos2(200.0, 300.0);
+        run(1.05, vec![Event::PointerMoved(mid)]);
+        run(1.1, vec![Event::PointerButton { pos: mid, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+
+        // Holding >= HOLD_PEEK_SECS switches to the default Proportional font and subtly shows the font name
+        let (revealed, held_shapes) = run(1.35, vec![]);
+        assert_eq!(find_text_font_family(&held_shapes, "犬"), Some(egui::FontFamily::Proportional));
+        assert!(held_shapes.iter().any(|s| find_text_rect(&s.shape, "Yuji Boku").is_some()));
+        assert!(!revealed);
+
+        // Releasing after hold returns to the random font without flipping the card
+        let (revealed, released_shapes) = run(1.4, vec![
+            Event::PointerButton { pos: mid, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ]);
+        assert!(!revealed, "releasing after hold peek must not flip the card");
+        assert_eq!(find_text_font_family(&released_shapes, "犬"), Some(custom_family));
+        assert!(!released_shapes.iter().any(|s| find_text_rect(&s.shape, "Yuji Boku").is_some()));
+
+        // A quick tap (< HOLD_PEEK_SECS) still flips the card
+        run(2.0, vec![Event::PointerButton { pos: mid, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        let (revealed, _) = run(2.05, vec![Event::PointerButton { pos: mid, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        assert!(revealed, "quick tap should still flip the card");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn card_back_renders_example_sentence_in_text_family_and_dictionary_in_proportional() {
+        use egui::RawInput;
+
+        let mut tok = tokenizer();
+        let lookup = Lookup::embedded();
+        let book = make_book(&[("第1話", "猫が走る。")], None);
+        let books = [book];
+        let settings = SrsSettings::default();
+        let now_ms = 1_800_000_000_000;
+        let palette = Palette::of(&egui::Visuals::light());
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+
+        let text_family = crate::fonts::text_family_name();
+        let mut defs = egui::FontDefinitions::default();
+        let prop = defs.families[&egui::FontFamily::Proportional].clone();
+        defs.families.insert(text_family.clone(), prop);
+        ctx.set_fonts(defs);
+
+        let mut fc = Flashcards::new(books[0].id);
+        let word_ctx = fc.cache.find_word(&books[0], 0, "猫", &mut tok, 1).unwrap();
+        fc.current = Some(ActiveCard {
+            word: "猫".into(),
+            kind: CardOrigin::New { chapter: 0 },
+            context: Some(word_ctx),
+        });
+        fc.current_revealed = true;
+        let font_cfg = FlashcardFontConfig {
+            default_name: "Default (System)".into(),
+            random_pool: Vec::new(),
+            text_family: text_family.clone(),
+        };
+        let input = RawInput {
+            time: Some(1.0),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 760.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                fc.ui(ui, &books, 1, Some(&mut tok), Some(&lookup), &settings, now_ms, 20.0, reader::DEFAULT_PITCH_GAP, &font_cfg, palette, false);
+            });
+        });
+        output.textures_delta.clear();
+
+        fn find_family_containing(shape: &egui::epaint::Shape, needle: &str) -> Option<egui::FontFamily> {
+            match shape {
+                egui::epaint::Shape::Text(t) if t.galley.text().contains(needle) => {
+                    t.galley.job.sections.first().map(|s| s.format.font_id.family.clone())
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| find_family_containing(s, needle)),
+                _ => None,
+            }
+        }
+        let sent_fam = output.shapes.iter().find_map(|s| find_family_containing(&s.shape, "猫が走る"));
+        let dict_fam = output.shapes.iter().find_map(|s| find_family_containing(&s.shape, "ねこ"));
+        assert_eq!(sent_fam, Some(text_family));
+        assert_eq!(dict_fam, Some(egui::FontFamily::Proportional));
     }
 }

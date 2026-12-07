@@ -21,6 +21,8 @@ pub enum Key {
     Source(u64),
     /// A book's tokenized chapters and word counts
     Analysis(u64),
+    /// A downloaded Japanese font file (`.ttf`) cached locally
+    Font(String),
 }
 
 impl Key {
@@ -32,6 +34,7 @@ impl Key {
             Key::DictionaryFile { version, name } => format!("dict/{version}/{name}.zst"),
             Key::Source(id) => format!("books/{id}/source"),
             Key::Analysis(id) => format!("books/{id}/analysis.bin"),
+            Key::Font(id) => format!("fonts/{id}.ttf"),
         }
     }
 }
@@ -62,6 +65,11 @@ pub fn remove_dictionary_version(inbox: &Inbox, ctx: &egui::Context, version: &s
 /// Forget everything stored for a book.
 pub fn remove_book(inbox: &Inbox, ctx: &egui::Context, id: u64) {
     imp::remove(inbox.clone(), ctx.clone(), format!("books/{id}"));
+}
+
+/// Forget a cached downloaded font.
+pub fn remove_font(inbox: &Inbox, ctx: &egui::Context, id: &str) {
+    imp::remove(inbox.clone(), ctx.clone(), format!("fonts/{id}.ttf"));
 }
 
 /// List the books something is stored for (their `books/{id}` folders); answers with `Incoming::StoredBooks`.
@@ -134,8 +142,13 @@ mod imp {
     pub fn persist(_inbox: Inbox, _ctx: egui::Context) {}
 
     pub fn remove(inbox: Inbox, ctx: egui::Context, path: String) {
-        if let Some(dir) = root().map(|r| r.join(path)) {
-            if let Err(e) = std::fs::remove_dir_all(dir) {
+        if let Some(target) = root().map(|r| r.join(path)) {
+            let result = if target.is_dir() {
+                std::fs::remove_dir_all(&target)
+            } else {
+                std::fs::remove_file(&target)
+            };
+            if let Err(e) = result {
                 if e.kind() != std::io::ErrorKind::NotFound {
                     done(&inbox, &ctx, Incoming::StorageError(e.to_string()));
                 }
@@ -490,5 +503,11 @@ mod tests {
     fn dictionary_files_are_keyed_by_version() {
         let key = super::Key::DictionaryFile { version: "abc123".into(), name: "matrix.mtx".into() };
         assert_eq!(key.path(), "dict/abc123/matrix.mtx.zst");
+    }
+
+    #[test]
+    fn downloaded_fonts_are_stored_under_fonts_dir() {
+        let key = super::Key::Font("yuji-boku".into());
+        assert_eq!(key.path(), "fonts/yuji-boku.ttf");
     }
 }
