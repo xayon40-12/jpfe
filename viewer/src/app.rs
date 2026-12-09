@@ -187,6 +187,7 @@ pub struct ViewerApp {
     reviews_version: u64,
     reviews_loaded: bool,
     saved_reviews: Option<Vec<ReviewEvent>>,
+    reviews_import_status: Option<String>,
     alpha_checked: bool,
     reader_font_size: f32,
     reader_vertical: bool,
@@ -348,6 +349,7 @@ impl ViewerApp {
             reviews_version: 0,
             reviews_loaded: false,
             saved_reviews: None,
+            reviews_import_status: None,
             alpha_checked: false,
             reader_font_size: reader::DEFAULT_FONT_SIZE,
             reader_vertical: reader::DEFAULT_VERTICAL,
@@ -418,6 +420,14 @@ impl ViewerApp {
         for message in self.inbox.drain() {
             match message {
                 Incoming::Stored { key: Key::Analysis(_) | Key::Source(_), .. } if book_read => deferred.push(message),
+                Incoming::ReviewsFile { .. } if !self.state_loaded || !self.reviews_loaded => deferred.push(message),
+                Incoming::ReviewsFile { name, bytes } => self.import_reviews(ctx, &name, &bytes),
+                Incoming::File { ref name, .. } if name.to_ascii_lowercase().ends_with(".jsonl") && (!self.state_loaded || !self.reviews_loaded) => {
+                    deferred.push(message);
+                }
+                Incoming::File { name, bytes } if name.to_ascii_lowercase().ends_with(".jsonl") => {
+                    self.import_reviews(ctx, &name, &bytes);
+                }
                 // New books get ids after the saved and stored ones, so wait until both are known
                 Incoming::File { .. } if !self.state_loaded || self.stored_books.is_none() => deferred.push(message),
                 Incoming::File { name, bytes } => {
@@ -1058,6 +1068,30 @@ impl ViewerApp {
         }
     }
 
+    fn import_reviews(&mut self, ctx: &egui::Context, name: &str, bytes: &[u8]) {
+        let report = srs::decode_jsonl_report(bytes);
+        if report.events.is_empty() {
+            self.reviews_import_status = Some(format!("{name}: no valid review events found"));
+            return;
+        }
+        let before = self.reviews.len();
+        let merged = srs::merge_reviews(&self.reviews, &report.events);
+        let added = merged.len().saturating_sub(before);
+        self.reviews = merged;
+        self.reviews_version += 1;
+        if let Some(fc) = &mut self.flashcards {
+            fc.reset_current();
+        }
+        self.ask_persistence(ctx);
+        self.save_reviews(ctx);
+        let cards = srs::replay(&self.reviews, &self.srs_settings).len();
+        let mut status = format!("Imported {} events from {name} ({added} new; {cards} cards total)", report.parsed_lines);
+        if report.skipped_lines > 0 {
+            status.push_str(&format!(" · {} invalid lines skipped", report.skipped_lines));
+        }
+        self.reviews_import_status = Some(status);
+    }
+
     fn save_reviews(&mut self, ctx: &egui::Context) {
         if !self.state_loaded || !self.reviews_loaded {
             return;
@@ -1527,6 +1561,24 @@ impl ViewerApp {
             ui,
             &format!("Live damping α: {:.2} · Today's new-word limit: {}", self.edited_srs_settings.alpha, quota),
         );
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!self.reviews.is_empty(), egui::Button::new("Export reviews (.jsonl)"))
+                .clicked()
+            {
+                if let Err(e) = platform::save_file("reviews.jsonl", srs::encode_jsonl(&self.reviews), FileKind::Jsonl) {
+                    self.errors.push(format!("Export failed: {e:#}"));
+                }
+            }
+            if ui.button("Import reviews (.jsonl)").clicked() {
+                platform::pick_reviews_file(&self.inbox, ui.ctx());
+            }
+        });
+        note(ui, "Importing merges with your existing reviews without overwriting newer history, and syncs via Dropbox if connected.");
+        if let Some(status) = &self.reviews_import_status {
+            note(ui, status);
+        }
 
         ui.separator();
         self.account.ui(ui, palette, &self.inbox);
@@ -1796,7 +1848,7 @@ impl ViewerApp {
                 FlashcardAction::GradeNew { word, grade, book_hash, chapter } => {
                     let max_t = self.reviews.iter().map(|e| e.t).max().unwrap_or(0);
                     let t = now_ms.max(max_t.saturating_add(1));
-                    let event = ReviewEvent { t, w: word, g: grade, m: None, b: book_hash, c: chapter };
+                    let event = ReviewEvent { t, w: word, g: grade, m: None, b: book_hash, c: chapter, s: None, d: None };
                     self.reviews.push(event.clone());
                     self.reviews_version += 1;
                     fc.on_graded_new(&event);
@@ -1810,7 +1862,7 @@ impl ViewerApp {
                 FlashcardAction::Delete { word } => {
                     let max_t = self.reviews.iter().map(|e| e.t).max().unwrap_or(0);
                     let t = now_ms.max(max_t.saturating_add(1));
-                    self.reviews.push(ReviewEvent { t, w: word.clone(), g: srs::GRADE_DELETED, m: None, b: None, c: None });
+                    self.reviews.push(ReviewEvent { t, w: word.clone(), g: srs::GRADE_DELETED, m: None, b: None, c: None, s: None, d: None });
                     self.reviews_version += 1;
                     fc.on_deleted(&word);
                 }

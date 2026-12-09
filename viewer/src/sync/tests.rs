@@ -610,8 +610,8 @@ fn a_cheap_check_finds_other_devices_changes() {
 fn offline_reviews_on_two_devices_merge_without_loss_and_overwrites_propagate() {
     use crate::srs::{overwrite_review, ReviewEvent, GRADE_AGAIN, GRADE_GOOD};
     let mut pair = Pair::new();
-    pair.phone.0.reviews.push(ReviewEvent { t: 1000, w: "猫".into(), g: GRADE_AGAIN, m: None, b: Some("aa".into()), c: Some(0) });
-    pair.computer.0.reviews.push(ReviewEvent { t: 2000, w: "犬".into(), g: GRADE_GOOD, m: None, b: Some("bb".into()), c: Some(1) });
+    pair.phone.0.reviews.push(ReviewEvent { t: 1000, w: "猫".into(), g: GRADE_AGAIN, m: None, b: Some("aa".into()), c: Some(0), s: None, d: None });
+    pair.computer.0.reviews.push(ReviewEvent { t: 2000, w: "犬".into(), g: GRADE_GOOD, m: None, b: Some("bb".into()), c: Some(1), s: None, d: None });
     pair.sync_both();
     for device in [&pair.phone.0, &pair.computer.0] {
         assert_eq!(device.reviews.len(), 2);

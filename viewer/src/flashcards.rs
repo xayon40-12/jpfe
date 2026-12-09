@@ -440,13 +440,18 @@ impl Flashcards {
     pub fn set_book(&mut self, book: u64) {
         if self.book != book {
             self.book = book;
-            self.current = None;
-            self.current_revealed = false;
-            self.card_serial = self.card_serial.wrapping_add(1);
-            self.kanji_popup = None;
-            self.pending_delete = None;
-            self.drag = None;
+            self.reset_current();
         }
+    }
+
+    /// Clear any active card and transient popup/drag state (e.g., after importing reviews).
+    pub fn reset_current(&mut self) {
+        self.current = None;
+        self.current_revealed = false;
+        self.card_serial = self.card_serial.wrapping_add(1);
+        self.kanji_popup = None;
+        self.pending_delete = None;
+        self.drag = None;
     }
 
     /// Recompute FSRS states if `events_version` or `srs_settings` changed, and seed/sync history.
@@ -468,7 +473,7 @@ impl Flashcards {
         self.history_seeded = true;
         let mut ordered: Vec<&ReviewEvent> = events
             .iter()
-            .filter(|e| e.g != srs::GRADE_DELETED && !self.deleted.contains(&e.w))
+            .filter(|e| e.g != srs::GRADE_DELETED && e.g != srs::GRADE_IMPORTED && !self.deleted.contains(&e.w))
             .collect();
         ordered.sort_by(|a, b| a.t.cmp(&b.t).then_with(|| a.w.cmp(&b.w)));
         let start = ordered.len().saturating_sub(MAX_HISTORY);
@@ -1756,8 +1761,8 @@ mod tests {
     #[test]
     fn history_navigation_and_overwrite_recomputes_state() {
         let mut log = vec![
-            ReviewEvent { t: 1_800_000_000_000, w: "猫".into(), g: GRADE_AGAIN, m: None, b: Some("h0".into()), c: Some(0) },
-            ReviewEvent { t: 1_800_000_010_000, w: "犬".into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0) },
+            ReviewEvent { t: 1_800_000_000_000, w: "猫".into(), g: GRADE_AGAIN, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None },
+            ReviewEvent { t: 1_800_000_010_000, w: "犬".into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None },
         ];
         let settings = SrsSettings::default();
         let mut fc = Flashcards::new(0);
@@ -1943,7 +1948,7 @@ mod tests {
 
         // 2. Legacy undefined word in user's review log can be permanently deleted via the top-right trashbin
         let mut log = vec![
-            ReviewEvent { t: now_ms - 1000, w: "ズビャグォン".into(), g: GRADE_AGAIN, m: None, b: Some("h0".into()), c: Some(0) },
+            ReviewEvent { t: now_ms - 1000, w: "ズビャグォン".into(), g: GRADE_AGAIN, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None },
         ];
         fc.sync_events(&log, 1, &settings);
 
@@ -2001,7 +2006,7 @@ mod tests {
         assert_eq!(act, Some(FlashcardAction::Delete { word: "ズビャグォン".into() }));
 
         // Applying tombstone removes it from states, history, and future pick_next_card calls
-        log.push(ReviewEvent { t: now_ms, w: "ズビャグォン".into(), g: srs::GRADE_DELETED, m: None, b: None, c: None });
+        log.push(ReviewEvent { t: now_ms, w: "ズビャグォン".into(), g: srs::GRADE_DELETED, m: None, b: None, c: None, s: None, d: None });
         fc.on_deleted("ズビャグォン");
         fc.sync_events(&log, 2, &settings);
         assert!(!fc.states.contains_key("ズビャグォン"));
@@ -2185,7 +2190,7 @@ mod tests {
         assert!((p0.coverage_pct() - 0.0).abs() < 1e-9);
 
         // Grading 犬 Wrong (Again) keeps it unlearned: 0/6 learned, first unknown still 犬 at index 0 (0.0%)
-        let mut log = vec![ReviewEvent { t, w: "犬".into(), g: GRADE_AGAIN, m: None, b: Some("h0".into()), c: Some(0) }];
+        let mut log = vec![ReviewEvent { t, w: "犬".into(), g: GRADE_AGAIN, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None }];
         fc.sync_events(&log, 1, &settings);
         let p_again = fc.chapter_progress(&books, 1, Some(&mut tok), Some(&lookup)).unwrap();
         assert_eq!(p_again.learned_words, 0);
@@ -2195,7 +2200,7 @@ mod tests {
 
         // Grading 犬 Good marks it learned -> 1/6 learned, first unknown is 走る at index 1 (12.5%)
         t += 1000;
-        log.push(ReviewEvent { t, w: "犬".into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0) });
+        log.push(ReviewEvent { t, w: "犬".into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None });
         fc.sync_events(&log, 2, &settings);
         let p1 = fc.chapter_progress(&books, 1, Some(&mut tok), Some(&lookup)).unwrap();
         assert_eq!(p1.learned_words, 1);
@@ -2205,7 +2210,7 @@ mod tests {
 
         // A later lapse (Again) on 犬 keeps it counted as learned (1/6, 12.5%)
         t += srs::MS_PER_DAY * 3;
-        log.push(ReviewEvent { t, w: "犬".into(), g: GRADE_AGAIN, m: None, b: Some("h0".into()), c: Some(0) });
+        log.push(ReviewEvent { t, w: "犬".into(), g: GRADE_AGAIN, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None });
         fc.sync_events(&log, 3, &settings);
         let p_lapse = fc.chapter_progress(&books, 1, Some(&mut tok), Some(&lookup)).unwrap();
         assert_eq!(p_lapse.learned_words, 1);
@@ -2215,7 +2220,7 @@ mod tests {
         // Learn 走る, 猫, 寝る -> 4/6 learned; repeated 猫 at index 4 is skipped so first unknown is 食べる at index 5 (62.5%)
         for w in ["走る", "猫", "寝る"] {
             t += 1000;
-            log.push(ReviewEvent { t, w: w.into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0) });
+            log.push(ReviewEvent { t, w: w.into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None });
         }
         fc.sync_events(&log, 4, &settings);
         let p2 = fc.chapter_progress(&books, 1, Some(&mut tok), Some(&lookup)).unwrap();
@@ -2230,7 +2235,7 @@ mod tests {
         other_book.hash = Some("h1".into());
         let two_books = [make_book(&[("第0話", "犬が走る。猫は寝る。猫は食べる。猫は歩く。"), ("第1話", "鳥が飛ぶ。")], None), other_book];
         t += 1000;
-        log.push(ReviewEvent { t, w: "食べる".into(), g: srs::GRADE_DELETED, m: None, b: None, c: None });
+        log.push(ReviewEvent { t, w: "食べる".into(), g: srs::GRADE_DELETED, m: None, b: None, c: None, s: None, d: None });
         fc.sync_events(&log, 5, &settings);
         let p_filtered = fc.chapter_progress(&two_books, 2, Some(&mut tok), Some(&lookup)).unwrap();
         // Chapter 0 now has 4/4 learned, so progress advances to Chapter 1 (鳥, 飛ぶ)
@@ -2243,7 +2248,7 @@ mod tests {
         log.pop();
         for w in ["食べる", "歩く"] {
             t += 1000;
-            log.push(ReviewEvent { t, w: w.into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0) });
+            log.push(ReviewEvent { t, w: w.into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None });
         }
         fc.sync_events(&log, 6, &settings);
         let p_ch1 = fc.chapter_progress(&books, 1, Some(&mut tok), Some(&lookup)).unwrap();
@@ -2255,7 +2260,7 @@ mod tests {
         // Finish chapter 1 as well -> falls back to final chapter at 2/2 and 100.0%
         for w in ["鳥", "飛ぶ"] {
             t += 1000;
-            log.push(ReviewEvent { t, w: w.into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(1) });
+            log.push(ReviewEvent { t, w: w.into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(1), s: None, d: None });
         }
         fc.sync_events(&log, 7, &settings);
         let p_done = fc.chapter_progress(&books, 1, Some(&mut tok), Some(&lookup)).unwrap();
@@ -2307,12 +2312,12 @@ mod tests {
         assert!(texts_0.iter().any(|t| t.contains("0/6 learned · 0.0% covered")), "missing initial progress: {texts_0:?}");
 
         // 2. Relearning card (犬 failed 2 minutes ago, never Correct): still shows 0/6 learned · 0.0% covered
-        let log_relearn = vec![ReviewEvent { t: now_ms - 120_000, w: "犬".into(), g: GRADE_AGAIN, m: None, b: Some("h0".into()), c: Some(0) }];
+        let log_relearn = vec![ReviewEvent { t: now_ms - 120_000, w: "犬".into(), g: GRADE_AGAIN, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None }];
         let texts_1 = render_texts(&mut fc, &log_relearn, 2, 2.0);
         assert!(texts_1.iter().any(|t| t.contains("0/6 learned · 0.0% covered")), "relearning card must not count as learned yet: {texts_1:?}");
 
         // 3. Due review card (犬 answered Good 10 days ago): shows 1/6 learned · 12.5% covered
-        let log_due = vec![ReviewEvent { t: now_ms - 10 * srs::MS_PER_DAY, w: "犬".into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0) }];
+        let log_due = vec![ReviewEvent { t: now_ms - 10 * srs::MS_PER_DAY, w: "犬".into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None }];
         fc.current = None;
         let texts_2 = render_texts(&mut fc, &log_due, 3, 3.0);
         assert!(texts_2.iter().any(|t| t.contains("1/6 learned · 12.5% covered")), "missing progress on due card: {texts_2:?}");
@@ -2321,7 +2326,7 @@ mod tests {
         let log_caught_up: Vec<ReviewEvent> = ["犬", "走る", "猫", "寝る", "食べる"]
             .into_iter()
             .enumerate()
-            .map(|(i, w)| ReviewEvent { t: now_ms - 10_000 + i as u64 * 1000, w: w.into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0) })
+            .map(|(i, w)| ReviewEvent { t: now_ms - 10_000 + i as u64 * 1000, w: w.into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None })
             .collect();
         fc.current = None;
         let texts_3 = render_texts(&mut fc, &log_caught_up, 4, 4.0);

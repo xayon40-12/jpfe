@@ -12,10 +12,12 @@ pub const DEFAULT_WEIGHTS: [f64; 21] = [
 ];
 
 /// Binary grading grades matching FSRS (1 = Again/Wrong, 3 = Good/Correct),
-/// plus a tombstone grade (0 = Deleted) to permanently remove a card across synced devices.
+/// a tombstone grade (0 = Deleted) to permanently remove a card across synced devices,
+/// and an imported snapshot grade (5 = Imported) that seeds FSRS stability and difficulty directly.
 pub const GRADE_DELETED: u8 = 0;
 pub const GRADE_AGAIN: u8 = 1;
 pub const GRADE_GOOD: u8 = 3;
+pub const GRADE_IMPORTED: u8 = 5;
 
 pub const MS_PER_DAY: u64 = 86_400_000;
 /// Study day rolls over at 03:00 UTC (04:00 CET / 05:00 CEST), so late-night study stays on the same day.
@@ -69,14 +71,14 @@ impl SrsSettings {
 }
 
 /// One review event in the append-only / overwritable time series (`reviews.jsonl`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReviewEvent {
     /// Original review timestamp in milliseconds since 1970-01-01 UTC.
     /// Together with `w`, uniquely identifies the event.
     pub t: u64,
     /// Canonical word key (`ParsedWord::key()`).
     pub w: String,
-    /// Grade (`1` = Again/Wrong, `3` = Good/Correct).
+    /// Grade (`1` = Again/Wrong, `3` = Good/Correct, `0` = Deleted, `5` = Imported).
     pub g: u8,
     /// Modification timestamp (ms) when overwritten via history navigation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -87,6 +89,12 @@ pub struct ReviewEvent {
     /// Source chapter position (0-based) when first reviewed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub c: Option<usize>,
+    /// Seeded FSRS stability in days (only for `GRADE_IMPORTED`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s: Option<f64>,
+    /// Seeded FSRS difficulty in `1.0..=10.0` (only for `GRADE_IMPORTED`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub d: Option<f64>,
 }
 
 impl ReviewEvent {
@@ -96,8 +104,17 @@ impl ReviewEvent {
 
     /// Deterministic tie-breaker when two versions of `(t, w)` share the same `effective_modified`.
     fn wins_tie_over(&self, other: &Self) -> bool {
-        (self.g, &self.b, self.c) > (other.g, &other.b, other.c)
+        (self.g, &self.b, self.c, self.s.map(f64::to_bits), self.d.map(f64::to_bits))
+            > (other.g, &other.b, other.c, other.s.map(f64::to_bits), other.d.map(f64::to_bits))
     }
+}
+
+/// Summary of decoding a `reviews.jsonl` file.
+#[derive(Debug, Clone, Default)]
+pub struct DecodeReport {
+    pub events: Vec<ReviewEvent>,
+    pub parsed_lines: usize,
+    pub skipped_lines: usize,
 }
 
 /// Encode events as newline-delimited JSON, sorted by `(t, w)`.
@@ -113,10 +130,12 @@ pub fn encode_jsonl(events: &[ReviewEvent]) -> Vec<u8> {
     out.into_bytes()
 }
 
-/// Decode newline-delimited JSON, skipping blank or malformed lines and normalizing via `merge_reviews`.
-pub fn decode_jsonl(bytes: &[u8]) -> Vec<ReviewEvent> {
+/// Decode newline-delimited JSON, counting valid and skipped non-empty lines and normalizing via `merge_reviews`.
+pub fn decode_jsonl_report(bytes: &[u8]) -> DecodeReport {
     let text = String::from_utf8_lossy(bytes);
     let mut parsed = Vec::new();
+    let mut parsed_lines = 0;
+    let mut skipped_lines = 0;
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -124,9 +143,21 @@ pub fn decode_jsonl(bytes: &[u8]) -> Vec<ReviewEvent> {
         }
         if let Ok(event) = serde_json::from_str::<ReviewEvent>(trimmed) {
             parsed.push(event);
+            parsed_lines += 1;
+        } else {
+            skipped_lines += 1;
         }
     }
-    merge_reviews(&parsed, &[])
+    DecodeReport {
+        events: merge_reviews(&parsed, &[]),
+        parsed_lines,
+        skipped_lines,
+    }
+}
+
+/// Decode newline-delimited JSON, skipping blank or malformed lines and normalizing via `merge_reviews`.
+pub fn decode_jsonl(bytes: &[u8]) -> Vec<ReviewEvent> {
+    decode_jsonl_report(bytes).events
 }
 
 /// Conflict-free merge of two review logs: deduplicates by `(t, w)`, keeping the event with the
@@ -251,10 +282,51 @@ fn fuzz_interval(days: f64, word: &str, t_ms: u64) -> f64 {
     (days * factor).round().max(2.0)
 }
 
-fn step_card(prev: Option<&CardState>, word: &str, grade: u8, event_ms: u64, r_target: f64, book: Option<&str>, chapter: Option<usize>) -> CardState {
+#[allow(clippy::too_many_arguments)]
+fn step_card(
+    prev: Option<&CardState>,
+    word: &str,
+    grade: u8,
+    event_ms: u64,
+    r_target: f64,
+    book: Option<&str>,
+    chapter: Option<usize>,
+    seed_s: Option<f64>,
+    seed_d: Option<f64>,
+) -> CardState {
     let w = &DEFAULT_WEIGHTS;
-    let grade = grade.clamp(1, 4);
     let event_day = study_day(event_ms);
+    if grade == GRADE_IMPORTED {
+        let s = seed_s.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(w[2]).max(0.01);
+        let d = seed_d.filter(|v| v.is_finite()).unwrap_or(5.0).clamp(1.0, 10.0);
+        let days = next_interval(r_target, s, w[20]).round().max(1.0);
+        let (reps, first_day, source_book, source_chapter) = match prev {
+            None => (1, event_day, book.map(str::to_string), chapter),
+            Some(st) => (
+                st.reps + 1,
+                st.first_day,
+                st.source_book.clone().or_else(|| book.map(str::to_string)),
+                st.source_chapter.or(chapter),
+            ),
+        };
+        let ever_correct = prev.is_some_and(|st| st.ever_correct) || s >= 0.5;
+        return CardState {
+            s,
+            d,
+            reps,
+            first_day,
+            last_review_ms: event_ms,
+            last_day: event_day,
+            interval_days: days,
+            due_day: event_day + days as u64,
+            relearning: false,
+            relearn_due_ms: 0,
+            ever_correct,
+            source_book,
+            source_chapter,
+        };
+    }
+    let grade = grade.clamp(1, 4);
     let (s, d, reps, first_day, source_book, source_chapter) = match prev {
         None => (
             init_stability(grade, w),
@@ -344,6 +416,8 @@ pub fn replay(events: &[ReviewEvent], settings: &SrsSettings) -> HashMap<String,
             settings.target_retention,
             event.b.as_deref(),
             event.c,
+            event.s,
+            event.d,
         );
         states.insert(event.w.clone(), next);
     }
@@ -356,7 +430,7 @@ pub fn preview_next_interval(card: Option<&CardState>, word: &str, grade: u8, no
         return "again soon".to_string();
     }
     let settings = settings.clamped();
-    let next = step_card(card, word, grade, now_ms, settings.target_retention, None, None);
+    let next = step_card(card, word, grade, now_ms, settings.target_retention, None, None, None, None);
     let days = next.interval_days.round() as u64;
     if days <= 1 {
         "1 day".to_string()
@@ -399,7 +473,8 @@ pub fn new_introduced_today(states: &HashMap<String, CardState>, today: u64) -> 
 /// Weekly live adaptation of `settings.alpha` using rolling 7-day actual review counts.
 /// Returns `true` if `settings` changed.
 pub fn adapt_alpha_if_due(events: &[ReviewEvent], today: u64, settings: &mut SrsSettings) -> bool {
-    let Some(earliest) = events.iter().filter(|e| e.g != GRADE_DELETED).map(|e| study_day(e.t)).min() else {
+    let is_real_review = |e: &&ReviewEvent| e.g != GRADE_DELETED && e.g != GRADE_IMPORTED;
+    let Some(earliest) = events.iter().filter(is_real_review).map(|e| study_day(e.t)).min() else {
         return false;
     };
     if today < earliest.saturating_add(7) {
@@ -413,7 +488,7 @@ pub fn adapt_alpha_if_due(events: &[ReviewEvent], today: u64, settings: &mut Srs
         .iter()
         .filter(|e| {
             let d = study_day(e.t);
-            e.g != GRADE_DELETED && d >= window_start && d < today
+            is_real_review(e) && d >= window_start && d < today
         })
         .count();
     // Skip inactive weeks so taking a break does not artificially deflate alpha
@@ -437,6 +512,10 @@ mod tests {
         day * MS_PER_DAY + hour_utc * 3_600_000
     }
 
+    fn rev(t: u64, w: &str, g: u8) -> ReviewEvent {
+        ReviewEvent { t, w: w.into(), g, m: None, b: None, c: None, s: None, d: None }
+    }
+
     #[test]
     fn study_day_rolls_over_at_3am_utc() {
         // Day 10 at 23:00 UTC and Day 11 at 02:30 UTC belong to the same study day
@@ -457,7 +536,7 @@ mod tests {
         let t2 = day_ms(108, 10);
 
         // First review Good
-        let log = vec![ReviewEvent { t: t0, w: "猫".into(), g: GRADE_GOOD, m: None, b: None, c: None }];
+        let log = vec![rev(t0, "猫", GRADE_GOOD)];
         let states = replay(&log, &settings);
         let c0 = &states["猫"];
         assert!((c0.s - DEFAULT_WEIGHTS[2]).abs() < 1e-9);
@@ -466,20 +545,20 @@ mod tests {
 
         // Multi-day recall grows stability
         let mut log2 = log.clone();
-        log2.push(ReviewEvent { t: t1, w: "猫".into(), g: GRADE_GOOD, m: None, b: None, c: None });
+        log2.push(rev(t1, "猫", GRADE_GOOD));
         let c1 = &replay(&log2, &settings)["猫"];
         assert!(c1.s > c0.s, "stability should grow on recall: {} vs {}", c1.s, c0.s);
         assert!(!c1.relearning);
 
         // Same-day Good keeps stability >= previous
         let mut log_same = log2.clone();
-        log_same.push(ReviewEvent { t: t1_same, w: "猫".into(), g: GRADE_GOOD, m: None, b: None, c: None });
+        log_same.push(rev(t1_same, "猫", GRADE_GOOD));
         let c_same = &replay(&log_same, &settings)["猫"];
         assert!(c_same.s >= c1.s);
 
         // Multi-day lapse sets relearning and reduces stability
         let mut log_lapse = log2;
-        log_lapse.push(ReviewEvent { t: t2, w: "猫".into(), g: GRADE_AGAIN, m: None, b: None, c: None });
+        log_lapse.push(rev(t2, "猫", GRADE_AGAIN));
         let c_lapse = &replay(&log_lapse, &settings)["猫"];
         assert!(c_lapse.relearning);
         assert!(c_lapse.s < c1.s);
@@ -490,12 +569,12 @@ mod tests {
     #[test]
     fn jsonl_roundtrip_and_conflict_free_merge_with_overwrite() {
         let a = vec![
-            ReviewEvent { t: 1000, w: "猫".into(), g: GRADE_AGAIN, m: None, b: Some("hash1".into()), c: Some(0) },
-            ReviewEvent { t: 2000, w: "犬".into(), g: GRADE_GOOD, m: None, b: None, c: None },
+            ReviewEvent { t: 1000, w: "猫".into(), g: GRADE_AGAIN, m: None, b: Some("hash1".into()), c: Some(0), s: None, d: None },
+            rev(2000, "犬", GRADE_GOOD),
         ];
         let b = vec![
-            ReviewEvent { t: 1000, w: "猫".into(), g: GRADE_GOOD, m: Some(5000), b: Some("hash1".into()), c: Some(0) },
-            ReviewEvent { t: 3000, w: "鳥".into(), g: GRADE_GOOD, m: None, b: None, c: None },
+            ReviewEvent { t: 1000, w: "猫".into(), g: GRADE_GOOD, m: Some(5000), b: Some("hash1".into()), c: Some(0), s: None, d: None },
+            rev(3000, "鳥", GRADE_GOOD),
         ];
         let ab = merge_reviews(&a, &b);
         let ba = merge_reviews(&b, &a);
@@ -574,14 +653,14 @@ mod tests {
         let mut settings = SrsSettings::default();
         let start_day = 100;
         // Inactive week: nothing in [100..107)
-        let early = vec![ReviewEvent { t: day_ms(start_day, 10), w: "猫".into(), g: GRADE_GOOD, m: None, b: None, c: None }];
+        let early = vec![rev(day_ms(start_day, 10), "猫", GRADE_GOOD)];
         assert!(!adapt_alpha_if_due(&early, start_day + 14, &mut settings));
 
         // Heavy week (> 250/day average): alpha increases
         let mut heavy = Vec::new();
         for d in 0..7 {
             for i in 0..300 {
-                heavy.push(ReviewEvent { t: day_ms(start_day + d, 10) + i, w: format!("w{i}"), g: GRADE_GOOD, m: None, b: None, c: None });
+                heavy.push(rev(day_ms(start_day + d, 10) + i, &format!("w{i}"), GRADE_GOOD));
             }
         }
         let before = settings.alpha;
@@ -595,7 +674,7 @@ mod tests {
         let mut light = Vec::new();
         for d in 0..7 {
             for i in 0..100 {
-                light.push(ReviewEvent { t: day_ms(start_day + d, 10) + i, w: format!("w{i}"), g: GRADE_GOOD, m: None, b: None, c: None });
+                light.push(rev(day_ms(start_day + d, 10) + i, &format!("w{i}"), GRADE_GOOD));
             }
         }
         assert!(adapt_alpha_if_due(&light, start_day + 7, &mut light_settings));
@@ -610,13 +689,13 @@ mod tests {
         let t2 = day_ms(108, 10);
 
         let dev_a = vec![
-            ReviewEvent { t: t0, w: "猫".into(), g: GRADE_GOOD, m: None, b: Some("h1".into()), c: Some(0) },
-            ReviewEvent { t: t1, w: "犬".into(), g: GRADE_AGAIN, m: None, b: Some("h1".into()), c: Some(0) },
-            ReviewEvent { t: t2, w: "猫".into(), g: GRADE_DELETED, m: None, b: None, c: None },
+            ReviewEvent { t: t0, w: "猫".into(), g: GRADE_GOOD, m: None, b: Some("h1".into()), c: Some(0), s: None, d: None },
+            ReviewEvent { t: t1, w: "犬".into(), g: GRADE_AGAIN, m: None, b: Some("h1".into()), c: Some(0), s: None, d: None },
+            rev(t2, "猫", GRADE_DELETED),
         ];
         let dev_b = vec![
-            ReviewEvent { t: t0, w: "猫".into(), g: GRADE_GOOD, m: None, b: Some("h1".into()), c: Some(0) },
-            ReviewEvent { t: t1 + 500, w: "猫".into(), g: GRADE_GOOD, m: None, b: Some("h1".into()), c: Some(0) },
+            ReviewEvent { t: t0, w: "猫".into(), g: GRADE_GOOD, m: None, b: Some("h1".into()), c: Some(0), s: None, d: None },
+            ReviewEvent { t: t1 + 500, w: "猫".into(), g: GRADE_GOOD, m: None, b: Some("h1".into()), c: Some(0), s: None, d: None },
         ];
 
         let merged = merge_reviews(&dev_a, &dev_b);
@@ -633,7 +712,7 @@ mod tests {
 
         // Tombstones alone do not trigger alpha adaptation
         let mut s = SrsSettings::default();
-        let only_deleted = vec![ReviewEvent { t: t0, w: "猫".into(), g: GRADE_DELETED, m: None, b: None, c: None }];
+        let only_deleted = vec![rev(t0, "猫", GRADE_DELETED)];
         assert!(!adapt_alpha_if_due(&only_deleted, 200, &mut s));
     }
 
@@ -645,19 +724,98 @@ mod tests {
         let t2 = day_ms(103, 10);
 
         // First review Again -> not ever_correct
-        let mut log = vec![ReviewEvent { t: t0, w: "猫".into(), g: GRADE_AGAIN, m: None, b: None, c: None }];
+        let mut log = vec![rev(t0, "猫", GRADE_AGAIN)];
         assert!(!replay(&log, &settings)["猫"].ever_correct);
 
         // Subsequent Good -> ever_correct becomes true
-        log.push(ReviewEvent { t: t1, w: "猫".into(), g: GRADE_GOOD, m: None, b: None, c: None });
+        log.push(rev(t1, "猫", GRADE_GOOD));
         assert!(replay(&log, &settings)["猫"].ever_correct);
 
         // Later lapse Again -> ever_correct remains true
-        log.push(ReviewEvent { t: t2, w: "猫".into(), g: GRADE_AGAIN, m: None, b: None, c: None });
+        log.push(rev(t2, "猫", GRADE_AGAIN));
         assert!(replay(&log, &settings)["猫"].ever_correct);
 
         // Overwriting the only Good to Again -> ever_correct reverts to false
         assert!(overwrite_review(&mut log, t1, "猫", GRADE_AGAIN, t2 + 1000));
         assert!(!replay(&log, &settings)["猫"].ever_correct);
+    }
+
+    #[test]
+    fn imported_seed_preserves_due_day_continues_fsrs_and_skips_alpha() {
+        let mut settings = SrsSettings::default();
+        let t0 = day_ms(100, 12);
+        // Pick stability targeting ~30 days at r=0.85
+        let scale = next_interval(settings.target_retention, 1.0, DEFAULT_WEIGHTS[20]);
+        let seed_s = (30.0 / scale * 100.0).round() / 100.0;
+        let mut log = vec![
+            ReviewEvent { t: t0, w: "冒険".into(), g: GRADE_IMPORTED, m: None, b: None, c: None, s: Some(seed_s), d: Some(3.2) },
+            ReviewEvent { t: t0 + 1000, w: "魔法".into(), g: GRADE_IMPORTED, m: None, b: None, c: None, s: Some(0.45), d: Some(7.8) },
+        ];
+        let encoded = encode_jsonl(&log);
+        let decoded = decode_jsonl(&encoded);
+        assert_eq!(decoded, log);
+
+        let states = replay(&decoded, &settings);
+        let c1 = &states["冒険"];
+        assert!((c1.s - seed_s).abs() < 1e-9);
+        assert!((c1.d - 3.2).abs() < 1e-9);
+        assert_eq!(c1.interval_days as u64, 30);
+        assert_eq!(c1.due_day, study_day(t0) + 30);
+        assert!(!c1.relearning);
+        assert!(c1.ever_correct);
+
+        // Lapsed/new imported seed (s < 0.5) has ever_correct == false and 1-day interval
+        let c2 = &states["魔法"];
+        assert_eq!(c2.interval_days as u64, 1);
+        assert_eq!(c2.due_day, study_day(t0) + 1);
+        assert!(!c2.ever_correct);
+
+        // Subsequent Good review on 冒険 grows stability cleanly via FSRS-6
+        let t1 = day_ms(130, 12);
+        log.push(rev(t1, "冒険", GRADE_GOOD));
+        let c1_after = &replay(&log, &settings)["冒険"];
+        assert!(c1_after.s > c1.s);
+
+        // Subsequent Again review on 冒険 triggers relearning and drops stability
+        let mut lapse_log = decoded;
+        lapse_log.push(rev(t1, "冒険", GRADE_AGAIN));
+        let c1_lapse = &replay(&lapse_log, &settings)["冒険"];
+        assert!(c1_lapse.relearning);
+        assert!(c1_lapse.s < c1.s);
+
+        // Imported events alone do not trigger alpha adaptation
+        let many_imports: Vec<ReviewEvent> = (0..7)
+            .flat_map(|d| {
+                (0..300).map(move |i| ReviewEvent {
+                    t: day_ms(100 + d, 12) + i,
+                    w: format!("w{i}"),
+                    g: GRADE_IMPORTED,
+                    m: None,
+                    b: None,
+                    c: None,
+                    s: Some(10.0),
+                    d: Some(5.0),
+                })
+            })
+            .collect();
+        assert!(!adapt_alpha_if_due(&many_imports, 107, &mut settings));
+    }
+
+    #[test]
+    fn decode_jsonl_report_counts_valid_and_skipped_lines() {
+        let raw = r#"
+{"t":1000,"w":"猫","g":3}
+
+not json
+{"t":2000,"w":"犬","g":5,"s":12.5,"d":4.2}
+{"broken":true}
+"#
+        .as_bytes();
+        let report = decode_jsonl_report(raw);
+        assert_eq!(report.parsed_lines, 2);
+        assert_eq!(report.skipped_lines, 2);
+        assert_eq!(report.events.len(), 2);
+        assert_eq!(report.events[1].g, GRADE_IMPORTED);
+        assert_eq!(report.events[1].s, Some(12.5));
     }
 }

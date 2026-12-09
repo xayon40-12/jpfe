@@ -24,6 +24,7 @@ pub const WEB_DICTIONARY_FILES: [&str; TOKENIZER_FILES.len() + 2] = {
 /// Results of dialogs, downloads and storage, which arrive outside of the UI code.
 pub enum Incoming {
     File { name: String, bytes: Vec<u8> },
+    ReviewsFile { name: String, bytes: Vec<u8> },
     /// Version of the dictionary on the server, `None` if it could not be fetched (web only)
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     DictionaryVersion(Option<String>),
@@ -83,6 +84,7 @@ pub use web::*;
 pub enum FileKind {
     Zip,
     Tsv,
+    Jsonl,
 }
 
 /// Size of the WebAssembly memory, which only grows: the most the page has needed so far (web only).
@@ -156,6 +158,20 @@ mod native {
         }
     }
 
+    pub fn pick_reviews_file(inbox: &Inbox, _ctx: &egui::Context) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Review log (.jsonl)", &["jsonl", "json", "txt"])
+            .pick_file()
+        else {
+            return;
+        };
+        let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        match std::fs::read(&path) {
+            Ok(bytes) => inbox.push(Incoming::ReviewsFile { name, bytes }),
+            Err(e) => inbox.push(Incoming::Error(format!("{name}: {e}"))),
+        }
+    }
+
     pub fn read_path(inbox: &Inbox, path: &std::path::Path) {
         let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         match std::fs::read(path) {
@@ -180,6 +196,7 @@ mod native {
         let (label, ext) = match kind {
             super::FileKind::Zip => ("Zip", "zip"),
             super::FileKind::Tsv => ("TSV", "tsv"),
+            super::FileKind::Jsonl => ("Review log", "jsonl"),
         };
         if let Some(path) = rfd::FileDialog::new().set_file_name(file_name).add_filter(label, &[ext]).save_file() {
             std::fs::write(path, bytes)?;
@@ -310,6 +327,17 @@ mod web {
         });
     }
 
+    pub fn pick_reviews_file(inbox: &Inbox, ctx: &egui::Context) {
+        let (inbox, ctx) = (inbox.clone(), ctx.clone());
+        wasm_bindgen_futures::spawn_local(async move {
+            // No extension filter: iOS Safari greys out `.jsonl` files when unrecognized extensions are in `accept`.
+            if let Some(file) = rfd::AsyncFileDialog::new().pick_file().await {
+                inbox.push(Incoming::ReviewsFile { name: file.file_name(), bytes: file.read().await });
+            }
+            ctx.request_repaint();
+        });
+    }
+
     pub fn read_dropped(inbox: &Inbox, file: egui::DroppedFileHandle, ctx: &egui::Context) {
         let (inbox, ctx) = (inbox.clone(), ctx.clone());
         wasm_bindgen_futures::spawn_local(async move {
@@ -371,6 +399,7 @@ mod web {
         let mime = match kind {
             super::FileKind::Zip => "application/zip",
             super::FileKind::Tsv => "text/tab-separated-values;charset=utf-8",
+            super::FileKind::Jsonl => "application/x-ndjson;charset=utf-8",
         };
         options.set_type(mime);
         let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &options).map_err(fail)?;
