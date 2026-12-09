@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use egui::{Color32, RichText, Ui};
-use egui_plot::{GridInput, GridMark, HoverPosition, Line, Plot, Points, VLine};
+use egui_plot::{Bar, BarChart, GridInput, GridMark, HoverPosition, Line, Plot, Points, VLine};
 use crate::chart::{format_count, format_ratio, log_ticks};
 use jpfe::tokenizer::JapaneseTokenizer;
 use web_time::{Duration, Instant};
@@ -22,6 +22,9 @@ use crate::timeline;
 const STACK_BELOW_WIDTH: f32 = 760.0;
 /// Below this the charts stop shrinking and the page scrolls.
 const MIN_PLOT_HEIGHT: f32 = 170.0;
+/// Horizon choices (days) for the incoming SRS reviews forecast chart.
+const SRS_FORECAST_OPTIONS: [usize; 3] = [7, 15, 30];
+const DEFAULT_SRS_FORECAST_DAYS: usize = 15;
 
 /// Tokenizing time per frame, so the window keeps redrawing while books load.
 const WORK_PER_FRAME: Duration = Duration::from_millis(25);
@@ -188,6 +191,8 @@ pub struct ViewerApp {
     reviews_loaded: bool,
     saved_reviews: Option<Vec<ReviewEvent>>,
     reviews_import_status: Option<String>,
+    srs_forecast_days: usize,
+    srs_states_cache: Option<(u64, u64, HashMap<String, srs::CardState>)>,
     alpha_checked: bool,
     reader_font_size: f32,
     reader_vertical: bool,
@@ -279,6 +284,8 @@ pub struct ViewerApp {
     plot_rects: Vec<egui::Rect>,
     /// Chapter under the finger while inspecting, found while drawing the last frame
     inspected_chapter: Option<f64>,
+    /// Day offset under the finger while inspecting the SRS forecast chart
+    inspected_srs_day: Option<usize>,
     load_times: LoadTimes,
     /// When this frame started: the dictionary is unpacked in what is left of the frame's time
     frame_started: Instant,
@@ -350,6 +357,8 @@ impl ViewerApp {
             reviews_loaded: false,
             saved_reviews: None,
             reviews_import_status: None,
+            srs_forecast_days: DEFAULT_SRS_FORECAST_DAYS,
+            srs_states_cache: None,
             alpha_checked: false,
             reader_font_size: reader::DEFAULT_FONT_SIZE,
             reader_vertical: reader::DEFAULT_VERTICAL,
@@ -403,6 +412,7 @@ impl ViewerApp {
             inspecting: LongPress::default(),
             plot_rects: Vec::new(),
             inspected_chapter: None,
+            inspected_srs_day: None,
             load_times: LoadTimes::new(),
             frame_started: Instant::now(),
             #[cfg(target_arch = "wasm32")]
@@ -1066,6 +1076,15 @@ impl ViewerApp {
             self.saved = Some(state);
             self.touch_sync(ctx);
         }
+    }
+
+    fn srs_states(&mut self) -> &HashMap<String, srs::CardState> {
+        let key = (self.reviews_version, self.srs_settings.target_retention.to_bits());
+        if self.srs_states_cache.as_ref().is_none_or(|(v, r, _)| (*v, *r) != key) {
+            let states = srs::replay(&self.reviews, &self.srs_settings);
+            self.srs_states_cache = Some((key.0, key.1, states));
+        }
+        &self.srs_states_cache.as_ref().unwrap().2
     }
 
     fn import_reviews(&mut self, ctx: &egui::Context, name: &str, bytes: &[u8]) {
@@ -2352,9 +2371,53 @@ impl ViewerApp {
     /// When `stacked`, the plots get a fixed height instead of filling the window.
     fn central(&mut self, ui: &mut Ui, palette: Palette, viewport_height: f32, stacked: bool) {
         let top = ui.cursor().top();
+        // While inspecting (touch screens), the finger is not a hover for egui, so the charts draw
+        // the inspected bar/chapter themselves, and a tooltip follows the finger
+        let finger = if self.inspecting.active { ui.ctx().input(|i| i.pointer.latest_pos()) } else { None };
+        let mut plot_rects = Vec::with_capacity(5);
+        let mut inspected_srs_day = None;
+        let mut srs_tooltip = None;
+
+        if !self.books.is_empty() || !self.reviews.is_empty() {
+            let today = srs::study_day(crate::state::now_millis());
+            let mut forecast_days = self.srs_forecast_days;
+            let (counts, total_cards) = {
+                let states = self.srs_states();
+                (srs::incoming_reviews_by_day(states, today, forecast_days), states.len())
+            };
+            let prev_inspected_srs = finger.and(self.inspected_srs_day);
+            theme::card(palette).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let drawn = srs_forecast_plot(
+                    ui,
+                    &counts,
+                    today,
+                    total_cards,
+                    &mut forecast_days,
+                    MIN_PLOT_HEIGHT,
+                    palette,
+                    finger,
+                    prev_inspected_srs,
+                );
+                plot_rects.push(drawn.rect);
+                inspected_srs_day = drawn.inspected;
+            });
+            self.srs_forecast_days = forecast_days;
+            if let Some(day) = inspected_srs_day {
+                srs_tooltip = Some(srs_day_tooltip(&counts, today, day));
+            }
+            ui.add_space(6.0);
+        }
+
         if self.books.is_empty() {
+            self.plot_rects = plot_rects;
+            self.inspected_srs_day = inspected_srs_day;
+            self.inspected_chapter = None;
+            if let (Some(finger), Some(text)) = (finger, srs_tooltip) {
+                show_inspect_tooltip(ui.ctx(), finger, text);
+            }
             ui.vertical_centered(|ui| {
-                ui.add_space(if stacked { 16.0 } else { viewport_height / 3.0 });
+                ui.add_space(if stacked { 16.0 } else { viewport_height / 4.0 });
                 ui.label(RichText::new("No books yet").heading());
                 ui.label(RichText::new("Open one or more EPUB or PDF files to see their vocabulary statistics.").color(palette.secondary_text));
                 ui.add_space(8.0);
@@ -2510,12 +2573,8 @@ impl ViewerApp {
         let header = ui.cursor().top() - top;
         let count = metrics.len() as f32;
         let height = if stacked { MIN_PLOT_HEIGHT } else { ((viewport_height - header - count * card_overhead) / count).max(MIN_PLOT_HEIGHT) };
-        // While inspecting (touch screens), the finger is not a hover for egui, so the charts draw
-        // the inspected chapter themselves, and a tooltip follows the finger
-        let finger = if self.inspecting.active { ui.ctx().input(|i| i.pointer.latest_pos()) } else { None };
         let inspect = Inspect { finger, chapter: finger.and(self.inspected_chapter) };
         let mut toggled = None;
-        let mut plot_rects = Vec::with_capacity(metrics.len());
         let mut inspected = None;
         for metric in &metrics {
             theme::card(palette).show(ui, |ui| {
@@ -2530,14 +2589,10 @@ impl ViewerApp {
             });
         }
         self.plot_rects = plot_rects;
+        self.inspected_srs_day = inspected_srs_day;
         self.inspected_chapter = inspected;
-        if let (Some(finger), Some(text)) = (finger, inspected.and_then(|x| chapter_text(stats, x))) {
-            egui::Area::new(egui::Id::unique("inspected-chapter"))
-                .order(egui::Order::Tooltip)
-                .pivot(egui::Align2::CENTER_BOTTOM)
-                .fixed_pos(finger - egui::vec2(0.0, 28.0))
-                .interactable(false)
-                .show(ui.ctx(), |ui| egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(text)));
+        if let (Some(finger), Some(text)) = (finger, srs_tooltip.or_else(|| inspected.and_then(|x| chapter_text(stats, x)))) {
+            show_inspect_tooltip(ui.ctx(), finger, text);
         }
         if let Some(i) = toggled {
             self.log_scales[i] = !self.log_scales[i];
@@ -3192,6 +3247,165 @@ impl LongPress {
     }
 }
 
+struct DrawnSrsPlot {
+    rect: egui::Rect,
+    inspected: Option<usize>,
+}
+
+fn show_inspect_tooltip(ctx: &egui::Context, finger: egui::Pos2, text: String) {
+    egui::Area::new(egui::Id::unique("inspected-chapter"))
+        .order(egui::Order::Tooltip)
+        .pivot(egui::Align2::CENTER_BOTTOM)
+        .fixed_pos(finger - egui::vec2(0.0, 28.0))
+        .interactable(false)
+        .show(ctx, |ui| egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(text)));
+}
+
+fn srs_day_tooltip(counts: &[usize], today: u64, day: usize) -> String {
+    let due = counts.get(day).copied().unwrap_or(0);
+    let cum: usize = counts.iter().take(day + 1).sum();
+    let date = srs::format_study_day_short(today + day as u64);
+    let label = if day == 0 {
+        format!("Today ({date})")
+    } else {
+        format!("+{day}d ({date})")
+    };
+    format!(
+        "{label}\nReviews due: {}\nCumulative: {}",
+        format_count(&(due as f64)),
+        format_count(&(cum as f64))
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn srs_forecast_plot(
+    ui: &mut Ui,
+    counts: &[usize],
+    today: u64,
+    total_cards: usize,
+    horizon: &mut usize,
+    height: f32,
+    palette: Palette,
+    finger: Option<egui::Pos2>,
+    inspected_day: Option<usize>,
+) -> DrawnSrsPlot {
+    let days = counts.len().max(1);
+    let sum: usize = counts.iter().sum();
+    let max = counts.iter().copied().max().unwrap_or(0);
+    let avg = sum as f64 / days as f64;
+    let due_today = counts.first().copied().unwrap_or(0);
+    let wide = ui.available_width() > 640.0;
+    let summary = if total_cards == 0 {
+        "No cards yet · start flashcards or import reviews.jsonl".to_string()
+    } else {
+        format!(
+            "today {} · {}d total {} · avg {}/day · max {} ({} cards)",
+            format_count(&(due_today as f64)),
+            *horizon,
+            format_count(&(sum as f64)),
+            format_count(&avg.round()),
+            format_count(&(max as f64)),
+            format_count(&(total_cards as f64)),
+        )
+    };
+    let summary = RichText::new(summary).small().color(palette.secondary_text);
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Incoming SRS reviews").strong())
+            .on_hover_text("Scheduled flashcards due each day (today includes overdue and relearning cards)");
+        for &opt in &SRS_FORECAST_OPTIONS {
+            let selected = *horizon == opt;
+            let text = RichText::new(format!("{opt}d"))
+                .small()
+                .color(if selected { palette.accent } else { palette.secondary_text });
+            let text = if selected { text.strong() } else { text };
+            let button = egui::Button::new(text).frame(selected).min_size(egui::vec2(26.0, 18.0));
+            if ui
+                .add(button)
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(format!("Show incoming reviews for the next {opt} days"))
+                .clicked()
+            {
+                *horizon = opt;
+            }
+        }
+        if wide {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(summary.clone()));
+        }
+    });
+    if !wide {
+        ui.label(summary);
+    }
+
+    let bars: Vec<Bar> = counts
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            let color = if i == 0 { palette.orange } else { palette.blue };
+            Bar::new(i as f64, c as f64).width(0.72).fill(color)
+        })
+        .collect();
+    let chart = BarChart::new("Reviews", bars).color(palette.blue);
+    let counts_for_hover = counts.to_vec();
+    let x_ticks = (ui.available_width() as f64 / 64.0).clamp(4.0, 10.0);
+
+    let plot = Plot::new(("srs-incoming", *horizon))
+        .height(height)
+        .sense(egui::Sense::hover())
+        .allow_zoom(false)
+        .allow_drag(false)
+        .allow_scroll(false)
+        .allow_boxed_zoom(false)
+        .allow_double_click_reset(false)
+        .allow_axis_zoom_drag(false)
+        .y_axis_min_width(48.0)
+        .show_grid([false, true])
+        .include_x(-0.6)
+        .include_x(days as f64 - 0.4)
+        .include_y(0.0)
+        .include_y((max.max(4) as f64) * 1.15)
+        .x_grid_spacer(move |input| nice_grid(input, x_ticks, 1.0))
+        .y_grid_spacer(|input| nice_grid(input, 4.0, 1.0))
+        .x_axis_formatter(move |mark, _| {
+            if mark.value.fract() != 0.0 || mark.value < 0.0 || mark.value >= days as f64 {
+                return String::new();
+            }
+            let d = mark.value as usize;
+            if d == 0 { "Today".to_string() } else { format!("+{d}d") }
+        })
+        .y_axis_formatter(|mark, _| {
+            if mark.value >= 0.0 && mark.value.fract() == 0.0 {
+                format_count(&mark.value)
+            } else {
+                String::new()
+            }
+        })
+        .label_formatter(move |pos| {
+            let x = match pos {
+                HoverPosition::NearDataPoint { position, .. } | HoverPosition::Elsewhere { position } => position.x,
+            };
+            let idx = x.round();
+            if idx < 0.0 || idx >= counts_for_hover.len() as f64 {
+                return None;
+            }
+            Some(srs_day_tooltip(&counts_for_hover, today, idx as usize))
+        });
+
+    let shown = plot.show(ui, |plot_ui| {
+        if let Some(day) = inspected_day {
+            plot_ui.vline(VLine::new("Inspected", day as f64).color(palette.secondary_text).width(1.0));
+        }
+        plot_ui.bar_chart(chart);
+        finger
+            .filter(|&p| plot_ui.response().rect.contains(p))
+            .and_then(|p| {
+                let x = plot_ui.plot_from_screen(p).x.round();
+                (x >= 0.0 && x < days as f64).then_some(x as usize)
+            })
+    });
+    DrawnSrsPlot { rect: shown.response.rect, inspected: shown.inner }
+}
+
 struct Metric {
     title: &'static str,
     /// Shown when hovering the title
@@ -3740,5 +3954,34 @@ mod tests {
         out.textures_delta.clear();
         assert_eq!(sep_rects.len(), 5, "expected 5 numeric input rects in separate mode (saturation, light L, dark L, bg_light, bg_dark)");
         assert!(sep_rects.iter().all(|&(_, decimal)| !decimal));
+    }
+
+    #[test]
+    fn srs_forecast_plot_renders_and_switches_horizons() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let palette = Palette::for_theme(&egui::Visuals::light(), ColorSettings::default());
+        let today = 20_796;
+        let tip = srs_day_tooltip(&[12, 8, 5], today, 1);
+        assert!(tip.contains("+1d (Dec 10)"));
+        assert!(tip.contains("Reviews due: 8"));
+        assert!(tip.contains("Cumulative: 20"));
+
+        for days in SRS_FORECAST_OPTIONS {
+            let mut horizon = days;
+            let counts = vec![4; days];
+            let input = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(520.0, 320.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let drawn = srs_forecast_plot(ui, &counts, today, 100, &mut horizon, MIN_PLOT_HEIGHT, palette, None, None);
+                    assert!(drawn.rect.height() > 100.0, "unexpected plot height {}", drawn.rect.height());
+                    assert!(drawn.rect.width() > 300.0, "unexpected plot width {}", drawn.rect.width());
+                });
+            });
+            out.textures_delta.clear();
+        }
     }
 }

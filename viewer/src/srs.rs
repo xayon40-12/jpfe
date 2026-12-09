@@ -470,6 +470,41 @@ pub fn new_introduced_today(states: &HashMap<String, CardState>, today: u64) -> 
     states.values().filter(|c| c.first_day == today).count()
 }
 
+/// Count incoming due reviews for each day in `today .. today + days`.
+/// Index `0` is today (including overdue and currently relearning cards);
+/// index `k` (`1..days`) counts non-relearning cards with `due_day == today + k`.
+pub fn incoming_reviews_by_day(states: &HashMap<String, CardState>, today: u64, days: usize) -> Vec<usize> {
+    let mut counts = vec![0; days];
+    if days == 0 {
+        return counts;
+    }
+    for card in states.values() {
+        if card.relearning || card.due_day <= today {
+            counts[0] += 1;
+        } else if let Ok(offset) = usize::try_from(card.due_day - today) {
+            if offset < days {
+                counts[offset] += 1;
+            }
+        }
+    }
+    counts
+}
+
+/// Short calendar date (e.g., `"Dec 9"`) for a Unix study day index (`day = 0` is 1970-01-01),
+/// using Howard Hinnant's civil-from-days algorithm.
+pub fn format_study_day_short(day: u64) -> String {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let z = day as i64 + 719_468;
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let month = MONTHS.get((m - 1) as usize).copied().unwrap_or("?");
+    format!("{month} {d}")
+}
+
 /// Weekly live adaptation of `settings.alpha` using rolling 7-day actual review counts.
 /// Returns `true` if `settings` changed.
 pub fn adapt_alpha_if_due(events: &[ReviewEvent], today: u64, settings: &mut SrsSettings) -> bool {
@@ -817,5 +852,45 @@ not json
         assert_eq!(report.events.len(), 2);
         assert_eq!(report.events[1].g, GRADE_IMPORTED);
         assert_eq!(report.events[1].s, Some(12.5));
+    }
+
+    #[test]
+    fn incoming_reviews_by_day_buckets_overdue_relearning_and_future_days() {
+        let today = 20_796;
+        let card = |due_day: u64, relearning: bool| CardState {
+            s: 5.0,
+            d: 5.0,
+            reps: 1,
+            first_day: today - 10,
+            last_review_ms: day_ms(today - 2, 12),
+            last_day: today - 2,
+            interval_days: 2.0,
+            due_day,
+            relearning,
+            relearn_due_ms: 0,
+            ever_correct: true,
+            source_book: None,
+            source_chapter: None,
+        };
+        let mut states = HashMap::new();
+        states.insert("overdue".into(), card(today - 3, false));
+        states.insert("today".into(), card(today, false));
+        // Relearning cards count toward today even if due_day were set later
+        states.insert("relearn".into(), card(today + 2, true));
+        states.insert("d1_a".into(), card(today + 1, false));
+        states.insert("d1_b".into(), card(today + 1, false));
+        states.insert("d6".into(), card(today + 6, false));
+        states.insert("outside_7d".into(), card(today + 7, false));
+
+        assert!(incoming_reviews_by_day(&states, today, 0).is_empty());
+        assert_eq!(incoming_reviews_by_day(&states, today, 7), vec![3, 2, 0, 0, 0, 0, 1]);
+        assert_eq!(incoming_reviews_by_day(&states, today, 8), vec![3, 2, 0, 0, 0, 0, 1, 1]);
+    }
+
+    #[test]
+    fn format_study_day_short_formats_known_dates() {
+        assert_eq!(format_study_day_short(0), "Jan 1");
+        assert_eq!(format_study_day_short(19_782), "Feb 29");
+        assert_eq!(format_study_day_short(20_796), "Dec 9");
     }
 }

@@ -6,6 +6,7 @@ The viewer gained an **SRS flashcards** mode alongside the statistics and the re
 
 ### 1. Navigation and view state
 - **Beside the reader button:** a `🃏` button sits right next to `📖` in the sidebar header (`viewer/src/app.rs`), opening flashcards for the currently selected book. The flashcards top bar has `📊` (statistics), `📖` (reader), a book selector to switch which book feeds new words, and `⚙` (settings).
+- **Incoming SRS reviews panel at top of statistics:** whenever books or reviews exist, `ViewerApp::central` renders an **Incoming SRS reviews** bar-chart card above the book plots showing scheduled due reviews per day (with today including overdue and relearning cards) and a **7d / 15d / 30d** horizon selector (`viewer/src/srs.rs::incoming_reviews_by_day`), supporting both hover and touch long-press tooltips.
 - **View persistence and sync:** `ViewState` and `ViewRecord` (`viewer/src/state.rs`, `viewer/src/sync/mod.rs`) gained a `flashcards: bool` flag (defaulting to `false`, omitted when false so older states and sync docs load without bumping `FORMAT = 1`). Reloading the page or syncing across devices reopens flashcards on the active book without flashing the statistics first.
 
 ### 2. Word queue: starting chapter and first-appearance order
