@@ -41,12 +41,40 @@ pub struct WordContext {
     pub book_hash: Option<String>,
     pub chapter: usize,
     pub chapter_label: String,
+    /// 0-based index of this word's first occurrence among the chapter's listed words.
+    pub word_index: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChapterProgress {
+    pub chapter: usize,
+    pub chapter_label: String,
+    pub learned_words: usize,
+    pub total_to_learn: usize,
+    pub first_unknown_index: usize,
+    pub total_chapter_words: usize,
+}
+
+impl ChapterProgress {
+    /// Percentage of the chapter covered before the first unknown word (`0.0..=100.0`).
+    pub fn coverage_pct(&self) -> f64 {
+        if self.total_chapter_words == 0 {
+            100.0
+        } else {
+            (self.first_unknown_index.min(self.total_chapter_words) as f64 / self.total_chapter_words as f64) * 100.0
+        }
+    }
+}
+
+struct CachedChapter {
+    words: Vec<WordContext>,
+    total_words: usize,
 }
 
 #[derive(Default)]
 struct ChapterCache {
     generation: u64,
-    chapters: HashMap<(u64, usize), Vec<WordContext>>,
+    chapters: HashMap<(u64, usize), CachedChapter>,
     extra: HashMap<(u64, usize, String), Option<WordContext>>,
 }
 
@@ -59,11 +87,16 @@ impl ChapterCache {
         }
     }
 
-    /// Tokenize `chapter` of `book` (if not cached) and return its listed words in order of first appearance.
-    fn chapter_words(&mut self, book: &Book, chapter: usize, tokenizer: &mut JapaneseTokenizer, generation: u64) -> &[WordContext] {
+    /// Tokenize `chapter` of `book` (if not cached) and return its listed words and total listed word count.
+    fn chapter(&mut self, book: &Book, chapter: usize, tokenizer: &mut JapaneseTokenizer, generation: u64) -> &CachedChapter {
         self.sync_generation(generation);
         let key = (book.id, chapter);
         self.chapters.entry(key).or_insert_with(|| extract_chapter_words(book, chapter, tokenizer))
+    }
+
+    /// Tokenize `chapter` of `book` (if not cached) and return its listed words in order of first appearance.
+    fn chapter_words(&mut self, book: &Book, chapter: usize, tokenizer: &mut JapaneseTokenizer, generation: u64) -> &[WordContext] {
+        &self.chapter(book, chapter, tokenizer, generation).words
     }
 
     /// Find the first occurrence of `word_key` in `book`'s `chapter` (even if not in `book.words[chapter]`).
@@ -82,47 +115,57 @@ impl ChapterCache {
     }
 }
 
-/// Extract the listed words of `book`'s `chapter` sorted strictly by first appearance (`span.start`).
-fn extract_chapter_words(book: &Book, chapter: usize, tokenizer: &mut JapaneseTokenizer) -> Vec<WordContext> {
+/// Extract the listed words of `book`'s `chapter` sorted strictly by first appearance (`span.start`),
+/// along with each word's 0-based listed-word index and the chapter's total listed word count.
+fn extract_chapter_words(book: &Book, chapter: usize, tokenizer: &mut JapaneseTokenizer) -> CachedChapter {
+    let total_words = book.chapter_word_count(chapter);
     let Some(listed) = book.words.get(chapter) else {
-        return Vec::new();
+        return CachedChapter { words: Vec::new(), total_words };
     };
     if listed.is_empty() {
-        return Vec::new();
+        return CachedChapter { words: Vec::new(), total_words };
     }
     let text = book.chapter_text(chapter);
     if text.is_empty() {
-        return Vec::new();
+        return CachedChapter { words: Vec::new(), total_words };
     }
     let allowed: HashSet<&str> = listed.iter().map(String::as_str).collect();
     let mut parsed = match tokenizer.tokenize(text) {
         Ok(tokens) => tokens,
         Err(e) => {
             log::warn!("Flashcards: {e:#}");
-            return Vec::new();
+            return CachedChapter { words: Vec::new(), total_words };
         }
     };
     parsed.sort_by_key(|w| w.span.start);
 
+    let include_particles = book.include_particles;
     let mut out = Vec::with_capacity(allowed.len());
     let mut seen: HashSet<String> = HashSet::with_capacity(allowed.len());
     let chapter_label = book.chapter_label(chapter);
+    let mut word_index: usize = 0;
 
     for i in 0..parsed.len() {
         let top = &parsed[i];
         let following = parsed.get(i + 1).filter(|w| w.span.start == top.span.end);
-        let top_key = top.key().into_owned();
-        if allowed.contains(top_key.as_str()) && seen.insert(top_key.clone()) {
-            out.push(build_context(book, chapter, &chapter_label, text, top, Next::after(top, following), top_key));
+        if top.is_listed(include_particles) {
+            let top_key = top.key().into_owned();
+            if allowed.contains(top_key.as_str()) && seen.insert(top_key.clone()) {
+                out.push(build_context(book, chapter, &chapter_label, text, top, Next::after(top, following), top_key, word_index));
+            }
+            word_index += 1;
         }
         for affix in &top.affixes {
-            let affix_key = affix.key().into_owned();
-            if allowed.contains(affix_key.as_str()) && seen.insert(affix_key.clone()) {
-                out.push(build_context(book, chapter, &chapter_label, text, affix, Next::Nothing, affix_key));
+            if affix.is_listed(include_particles) {
+                let affix_key = affix.key().into_owned();
+                if allowed.contains(affix_key.as_str()) && seen.insert(affix_key.clone()) {
+                    out.push(build_context(book, chapter, &chapter_label, text, affix, Next::Nothing, affix_key, word_index));
+                }
+                word_index += 1;
             }
         }
     }
-    out
+    CachedChapter { words: out, total_words: word_index }
 }
 
 /// Fallback when a previously learned word is no longer in `book.words[chapter]` (e.g. settings changed).
@@ -138,17 +181,18 @@ fn find_word_in_chapter(book: &Book, chapter: usize, target_key: &str, tokenizer
         let top = &parsed[i];
         let following = parsed.get(i + 1).filter(|w| w.span.start == top.span.end);
         if top.key() == target_key {
-            return Some(build_context(book, chapter, &chapter_label, text, top, Next::after(top, following), target_key.to_string()));
+            return Some(build_context(book, chapter, &chapter_label, text, top, Next::after(top, following), target_key.to_string(), 0));
         }
         for affix in &top.affixes {
             if affix.key() == target_key {
-                return Some(build_context(book, chapter, &chapter_label, text, affix, Next::Nothing, target_key.to_string()));
+                return Some(build_context(book, chapter, &chapter_label, text, affix, Next::Nothing, target_key.to_string(), 0));
             }
         }
     }
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_context(
     book: &Book,
     chapter: usize,
@@ -157,6 +201,7 @@ fn build_context(
     word: &ParsedWord,
     next: Next,
     key: String,
+    word_index: usize,
 ) -> WordContext {
     let surface = text.get(word.span.clone()).unwrap_or(&word.spelling).to_string();
     let (sentence, highlight) = reader::extract_sentence(text, word.span.clone());
@@ -172,6 +217,7 @@ fn build_context(
         book_hash: book.hash.clone(),
         chapter,
         chapter_label: chapter_label.to_string(),
+        word_index,
     }
 }
 
@@ -206,6 +252,7 @@ fn synthetic_context(key: &str, active_book: Option<&Book>) -> WordContext {
         book_hash: None,
         chapter: 0,
         chapter_label: String::new(),
+        word_index: 0,
     }
 }
 
@@ -719,6 +766,96 @@ impl Flashcards {
         (due_count, new_left, quota)
     }
 
+    /// Progress in the current chapter being learned (the first chapter after `book.learned`
+    /// that still has unlearned words, or the last non-empty chapter if all are learned).
+    pub fn chapter_progress(
+        &mut self,
+        books: &[Book],
+        generation: u64,
+        tokenizer: Option<&mut JapaneseTokenizer>,
+        lookup: Option<&Lookup>,
+    ) -> Option<ChapterProgress> {
+        let book = books.iter().find(|b| b.id == self.book)?;
+        let tok = tokenizer?;
+        let lookup = lookup?;
+        let start_chapter = book.learned.map_or(0, |pos| pos + 1);
+        if start_chapter >= book.chapters.len() {
+            return None;
+        }
+        let known_elsewhere: HashSet<&str> = books.iter().flat_map(|b| b.learned_words()).collect();
+        for ch in start_chapter..book.chapters.len() {
+            let has_unseen = book.words[ch].iter().any(|w| {
+                !self.deleted.contains(w.as_str())
+                    && !is_word_learned(&self.states, w.as_str())
+                    && !known_elsewhere.contains(w.as_str())
+                    && lookup.words.contains(base_word_of_key(w))
+            });
+            if !has_unseen {
+                continue;
+            }
+            let cached = self.cache.chapter(book, ch, tok, generation);
+            let mut learned_words = 0usize;
+            let mut total_to_learn = 0usize;
+            let mut first_unknown_index = None;
+            for c in &cached.words {
+                if self.deleted.contains(&c.key)
+                    || known_elsewhere.contains(c.key.as_str())
+                    || !lookup.words.has_definition(&c.parsed.base_word, &c.parsed.pronunciation, &c.parsed.pos)
+                {
+                    continue;
+                }
+                total_to_learn += 1;
+                if is_word_learned(&self.states, &c.key) {
+                    learned_words += 1;
+                } else if first_unknown_index.is_none() {
+                    first_unknown_index = Some(c.word_index);
+                }
+            }
+            if let Some(idx) = first_unknown_index {
+                return Some(ChapterProgress {
+                    chapter: ch,
+                    chapter_label: book.chapter_label(ch),
+                    learned_words,
+                    total_to_learn,
+                    first_unknown_index: idx,
+                    total_chapter_words: cached.total_words,
+                });
+            }
+        }
+        // Fallback when all remaining chapters have 0 unknown words left
+        for ch in (start_chapter..book.chapters.len()).rev() {
+            let has_candidates = book.words[ch].iter().any(|w| {
+                !self.deleted.contains(w.as_str())
+                    && !known_elsewhere.contains(w.as_str())
+                    && lookup.words.contains(base_word_of_key(w))
+            });
+            if !has_candidates {
+                continue;
+            }
+            let cached = self.cache.chapter(book, ch, tok, generation);
+            let total_to_learn = cached
+                .words
+                .iter()
+                .filter(|c| {
+                    !self.deleted.contains(&c.key)
+                        && !known_elsewhere.contains(c.key.as_str())
+                        && lookup.words.has_definition(&c.parsed.base_word, &c.parsed.pronunciation, &c.parsed.pos)
+                })
+                .count();
+            if total_to_learn > 0 {
+                return Some(ChapterProgress {
+                    chapter: ch,
+                    chapter_label: book.chapter_label(ch),
+                    learned_words: total_to_learn,
+                    total_to_learn,
+                    first_unknown_index: cached.total_words,
+                    total_chapter_words: cached.total_words,
+                });
+            }
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn ui(
         &mut self,
@@ -748,6 +885,7 @@ impl Flashcards {
         }
 
         let (due_count, new_left, _quota) = self.due_and_new_counts(books, lookup, srs_settings, now_ms);
+        let chapter_progress = self.chapter_progress(books, generation, tokenizer.as_deref_mut(), lookup);
 
         // Navigation & status strip: ‹ › Current + status counter
         ui.horizontal_wrapped(|ui| {
@@ -794,6 +932,33 @@ impl Flashcards {
                 );
             }
         });
+        if let Some(progress) = &chapter_progress {
+            let pct = progress.coverage_pct();
+            let metrics = format!("· {}/{} learned · {pct:.1}% covered", progress.learned_words, progress.total_to_learn);
+            let hover = format!(
+                "{}\nLearned {} / {} words to learn in this chapter\nChapter covered: {} / {} words ({pct:.1}%)",
+                progress.chapter_label,
+                progress.learned_words,
+                progress.total_to_learn,
+                progress.first_unknown_index,
+                progress.total_chapter_words,
+            );
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                let font_id = egui::TextStyle::Small.resolve(ui.style());
+                let metrics_galley = ui.painter().layout_no_wrap(metrics.clone(), font_id.clone(), palette.secondary_text);
+                let title_galley = ui.painter().layout_no_wrap(progress.chapter_label.clone(), font_id, palette.secondary_text);
+                let max_title_w = (ui.available_width() - metrics_galley.size().x - ui.spacing().item_spacing.x).max(40.0);
+                let title_w = (title_galley.size().x + 2.0).min(max_title_w);
+                let row_h = metrics_galley.size().y.max(title_galley.size().y);
+                ui.allocate_ui_with_layout(vec2(title_w, row_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(&progress.chapter_label).small().color(palette.secondary_text)).truncate())
+                        .on_hover_text(&hover);
+                });
+                ui.label(RichText::new(&metrics).small().color(palette.secondary_text))
+                    .on_hover_text(&hover);
+            });
+        }
         ui.add_space(6.0);
 
         // Determine active display target (history entry vs current card)
@@ -1441,6 +1606,10 @@ impl Flashcards {
     }
 }
 
+fn is_word_learned(states: &HashMap<String, CardState>, word: &str) -> bool {
+    states.get(word).is_some_and(|s| s.ever_correct)
+}
+
 /// Minimalist light-grey trashbin icon button for permanently deleting a card.
 fn delete_card_button(ui: &mut Ui, palette: Palette) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
@@ -1988,5 +2157,175 @@ mod tests {
         let dict_fam = output.shapes.iter().find_map(|s| find_family_containing(&s.shape, "ねこ"));
         assert_eq!(sent_fam, Some(text_family));
         assert_eq!(dict_fam, Some(egui::FontFamily::Proportional));
+    }
+
+    #[test]
+    fn chapter_progress_tracks_learned_count_and_first_unknown_word_coverage() {
+        let mut tok = tokenizer();
+        let lookup = Lookup::embedded();
+        let book = make_book(
+            &[
+                ("第0話", "犬が走る。猫は寝る。猫は食べる。猫は歩く。"),
+                ("第1話", "鳥が飛ぶ。"),
+            ],
+            None,
+        );
+        let books = [book];
+        let settings = SrsSettings::default();
+        let mut t = 1_800_000_000_000_u64;
+        let mut fc = Flashcards::new(books[0].id);
+
+        // Initially: 0/6 learned, first unknown is 犬 at index 0 out of 8 listed words
+        let p0 = fc.chapter_progress(&books, 1, Some(&mut tok), Some(&lookup)).unwrap();
+        assert_eq!(p0.chapter, 0);
+        assert_eq!(p0.learned_words, 0);
+        assert_eq!(p0.total_to_learn, 6);
+        assert_eq!(p0.first_unknown_index, 0);
+        assert_eq!(p0.total_chapter_words, 8);
+        assert!((p0.coverage_pct() - 0.0).abs() < 1e-9);
+
+        // Grading 犬 Wrong (Again) keeps it unlearned: 0/6 learned, first unknown still 犬 at index 0 (0.0%)
+        let mut log = vec![ReviewEvent { t, w: "犬".into(), g: GRADE_AGAIN, m: None, b: Some("h0".into()), c: Some(0) }];
+        fc.sync_events(&log, 1, &settings);
+        let p_again = fc.chapter_progress(&books, 1, Some(&mut tok), Some(&lookup)).unwrap();
+        assert_eq!(p_again.learned_words, 0);
+        assert_eq!(p_again.total_to_learn, 6);
+        assert_eq!(p_again.first_unknown_index, 0);
+        assert!((p_again.coverage_pct() - 0.0).abs() < 1e-9);
+
+        // Grading 犬 Good marks it learned -> 1/6 learned, first unknown is 走る at index 1 (12.5%)
+        t += 1000;
+        log.push(ReviewEvent { t, w: "犬".into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0) });
+        fc.sync_events(&log, 2, &settings);
+        let p1 = fc.chapter_progress(&books, 1, Some(&mut tok), Some(&lookup)).unwrap();
+        assert_eq!(p1.learned_words, 1);
+        assert_eq!(p1.total_to_learn, 6);
+        assert_eq!(p1.first_unknown_index, 1);
+        assert!((p1.coverage_pct() - 12.5).abs() < 1e-9);
+
+        // A later lapse (Again) on 犬 keeps it counted as learned (1/6, 12.5%)
+        t += srs::MS_PER_DAY * 3;
+        log.push(ReviewEvent { t, w: "犬".into(), g: GRADE_AGAIN, m: None, b: Some("h0".into()), c: Some(0) });
+        fc.sync_events(&log, 3, &settings);
+        let p_lapse = fc.chapter_progress(&books, 1, Some(&mut tok), Some(&lookup)).unwrap();
+        assert_eq!(p_lapse.learned_words, 1);
+        assert_eq!(p_lapse.first_unknown_index, 1);
+        assert!((p_lapse.coverage_pct() - 12.5).abs() < 1e-9);
+
+        // Learn 走る, 猫, 寝る -> 4/6 learned; repeated 猫 at index 4 is skipped so first unknown is 食べる at index 5 (62.5%)
+        for w in ["走る", "猫", "寝る"] {
+            t += 1000;
+            log.push(ReviewEvent { t, w: w.into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0) });
+        }
+        fc.sync_events(&log, 4, &settings);
+        let p2 = fc.chapter_progress(&books, 1, Some(&mut tok), Some(&lookup)).unwrap();
+        assert_eq!(p2.learned_words, 4);
+        assert_eq!(p2.total_to_learn, 6);
+        assert_eq!(p2.first_unknown_index, 5);
+        assert!((p2.coverage_pct() - 62.5).abs() < 1e-9);
+
+        // Deleted word (食べる) and word learned in another book (歩く) are excluded from total_to_learn and skipped
+        let mut other_book = make_book(&[("他", "歩く。")], Some(0));
+        other_book.id = 1;
+        other_book.hash = Some("h1".into());
+        let two_books = [make_book(&[("第0話", "犬が走る。猫は寝る。猫は食べる。猫は歩く。"), ("第1話", "鳥が飛ぶ。")], None), other_book];
+        t += 1000;
+        log.push(ReviewEvent { t, w: "食べる".into(), g: srs::GRADE_DELETED, m: None, b: None, c: None });
+        fc.sync_events(&log, 5, &settings);
+        let p_filtered = fc.chapter_progress(&two_books, 2, Some(&mut tok), Some(&lookup)).unwrap();
+        // Chapter 0 now has 4/4 learned, so progress advances to Chapter 1 (鳥, 飛ぶ)
+        assert_eq!(p_filtered.chapter, 1);
+        assert_eq!(p_filtered.learned_words, 0);
+        assert_eq!(p_filtered.total_to_learn, 2);
+        assert_eq!(p_filtered.first_unknown_index, 0);
+
+        // Remove the deletion & extra book; finish chapter 0 normally -> advances to chapter 1
+        log.pop();
+        for w in ["食べる", "歩く"] {
+            t += 1000;
+            log.push(ReviewEvent { t, w: w.into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0) });
+        }
+        fc.sync_events(&log, 6, &settings);
+        let p_ch1 = fc.chapter_progress(&books, 1, Some(&mut tok), Some(&lookup)).unwrap();
+        assert_eq!(p_ch1.chapter, 1);
+        assert_eq!(p_ch1.learned_words, 0);
+        assert_eq!(p_ch1.total_to_learn, 2);
+        assert_eq!(p_ch1.first_unknown_index, 0);
+
+        // Finish chapter 1 as well -> falls back to final chapter at 2/2 and 100.0%
+        for w in ["鳥", "飛ぶ"] {
+            t += 1000;
+            log.push(ReviewEvent { t, w: w.into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(1) });
+        }
+        fc.sync_events(&log, 7, &settings);
+        let p_done = fc.chapter_progress(&books, 1, Some(&mut tok), Some(&lookup)).unwrap();
+        assert_eq!(p_done.chapter, 1);
+        assert_eq!(p_done.learned_words, 2);
+        assert_eq!(p_done.total_to_learn, 2);
+        assert_eq!(p_done.first_unknown_index, p_done.total_chapter_words);
+        assert!((p_done.coverage_pct() - 100.0).abs() < 1e-9);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn ui_renders_chapter_progress_across_due_and_caught_up_states() {
+        use egui::RawInput;
+
+        let mut tok = tokenizer();
+        let lookup = Lookup::embedded();
+        let book = make_book(&[("第0話", "犬が走る。猫は寝る。猫は食べる。猫は歩く。")], None);
+        let books = [book];
+        let settings = SrsSettings { max_new_per_day: 5, ..SrsSettings::default() };
+        let now_ms = 1_800_000_000_000;
+        let palette = Palette::of(&egui::Visuals::light());
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+
+        let mut fc = Flashcards::new(books[0].id);
+        let mut render_texts = |fc: &mut Flashcards, log: &[ReviewEvent], ver: u64, time: f64| -> Vec<String> {
+            fc.sync_events(log, ver, &settings);
+            let input = RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 760.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    fc.ui(ui, &books, 1, Some(&mut tok), Some(&lookup), &settings, now_ms, 20.0, reader::DEFAULT_PITCH_GAP, &FlashcardFontConfig::default(), palette, false);
+                });
+            });
+            output.textures_delta.clear();
+            let mut items = Vec::new();
+            for clipped in &output.shapes {
+                collect_text_positions(&clipped.shape, &mut items);
+            }
+            items.into_iter().map(|(t, _)| t).collect()
+        };
+
+        // 1. New card: 0/6 learned · 0.0% covered
+        let texts_0 = render_texts(&mut fc, &[], 1, 1.0);
+        assert!(texts_0.iter().any(|t| t.contains("0/6 learned · 0.0% covered")), "missing initial progress: {texts_0:?}");
+
+        // 2. Relearning card (犬 failed 2 minutes ago, never Correct): still shows 0/6 learned · 0.0% covered
+        let log_relearn = vec![ReviewEvent { t: now_ms - 120_000, w: "犬".into(), g: GRADE_AGAIN, m: None, b: Some("h0".into()), c: Some(0) }];
+        let texts_1 = render_texts(&mut fc, &log_relearn, 2, 2.0);
+        assert!(texts_1.iter().any(|t| t.contains("0/6 learned · 0.0% covered")), "relearning card must not count as learned yet: {texts_1:?}");
+
+        // 3. Due review card (犬 answered Good 10 days ago): shows 1/6 learned · 12.5% covered
+        let log_due = vec![ReviewEvent { t: now_ms - 10 * srs::MS_PER_DAY, w: "犬".into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0) }];
+        fc.current = None;
+        let texts_2 = render_texts(&mut fc, &log_due, 3, 3.0);
+        assert!(texts_2.iter().any(|t| t.contains("1/6 learned · 12.5% covered")), "missing progress on due card: {texts_2:?}");
+
+        // 4. Caught-up empty state (5 new words introduced today == max_new_per_day): shows 5/6 learned · 87.5% covered
+        let log_caught_up: Vec<ReviewEvent> = ["犬", "走る", "猫", "寝る", "食べる"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, w)| ReviewEvent { t: now_ms - 10_000 + i as u64 * 1000, w: w.into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0) })
+            .collect();
+        fc.current = None;
+        let texts_3 = render_texts(&mut fc, &log_caught_up, 4, 4.0);
+        assert!(texts_3.iter().any(|t| t.contains("All caught up for today!")), "expected caught-up state: {texts_3:?}");
+        assert!(texts_3.iter().any(|t| t.contains("5/6 learned · 87.5% covered")), "missing progress on caught-up screen: {texts_3:?}");
     }
 }

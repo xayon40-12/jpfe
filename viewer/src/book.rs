@@ -144,6 +144,8 @@ pub struct Book {
     pub words: Vec<Vec<String>>,
     /// Whether `words` have already been filtered against JMdict definitions.
     pub definitions_applied: bool,
+    /// Whether particles and auxiliary verbs were included when counting words.
+    pub include_particles: bool,
     /// Position of the last chapter whose words the reader has learned; `None` before the first one.
     pub learned: Option<usize>,
     /// See [`SavedBook`]
@@ -162,9 +164,10 @@ impl Book {
     ) -> Self {
         let words = word_lists(&analyzer, &counts, settings, definitions);
         let chapters = texts.iter().map(ChapterInfo::of).collect();
-        Self::with_words(saved, chapters, texts, analyzer, counts, words, definitions.is_some())
+        Self::with_words(saved, chapters, texts, analyzer, counts, words, definitions.is_some(), settings.include_particles)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_words(
         saved: SavedBook,
         chapters: Vec<ChapterInfo>,
@@ -173,11 +176,12 @@ impl Book {
         counts: Vec<ChapterCounts>,
         words: Vec<Vec<String>>,
         definitions_applied: bool,
+        include_particles: bool,
     ) -> Self {
         let SavedBook { id, name, file_name, learned, hash, modified } = saved;
         // A new build may find fewer chapters than when the progress was saved
         let learned = learned.map(|pos| pos.min(texts.len().saturating_sub(1)));
-        Book { id, file_name, name, chapters, texts, analyzer, counts, words, definitions_applied, learned, hash, modified }
+        Book { id, file_name, name, chapters, texts, analyzer, counts, words, definitions_applied, include_particles, learned, hash, modified }
     }
 
     pub fn saved(&self) -> SavedBook {
@@ -299,6 +303,11 @@ impl Book {
     pub fn chapter_label(&self, pos: usize) -> String {
         let c = &self.chapters[pos];
         format!("{}: {}", c.index, c.title)
+    }
+
+    /// Total listed words in the chapter at `pos` (matching `BookStats::chapter_words`).
+    pub fn chapter_word_count(&self, pos: usize) -> usize {
+        self.counts.get(pos).map_or(0, |c| c.total)
     }
 
     /// Words of each chapter, minus the words already learned in the other books.
@@ -560,6 +569,7 @@ impl RestoringBook {
             self.counts,
             self.words,
             self.definitions_applied,
+            self.settings.include_particles,
         );
         if self.settings != *settings || (!book.definitions_applied && definitions.is_some()) {
             book.apply(settings, definitions);
@@ -615,6 +625,7 @@ mod tests {
             counts: Vec::new(),
             words: words.iter().map(|ws| ws.iter().map(|w| w.to_string()).collect()).collect(),
             definitions_applied: false,
+            include_particles: false,
             learned: None,
             hash: None,
             modified: 0,

@@ -175,6 +175,8 @@ pub struct CardState {
     pub due_day: u64,
     pub relearning: bool,
     pub relearn_due_ms: u64,
+    /// True once the card has been graded Correct at least once.
+    pub ever_correct: bool,
     pub source_book: Option<String>,
     pub source_chapter: Option<usize>,
 }
@@ -281,6 +283,8 @@ fn step_card(prev: Option<&CardState>, word: &str, grade: u8, event_ms: u64, r_t
         }
     };
 
+    let ever_correct = prev.is_some_and(|s| s.ever_correct) || grade != GRADE_AGAIN;
+
     if grade == GRADE_AGAIN {
         CardState {
             s,
@@ -293,6 +297,7 @@ fn step_card(prev: Option<&CardState>, word: &str, grade: u8, event_ms: u64, r_t
             due_day: event_day,
             relearning: true,
             relearn_due_ms: event_ms.saturating_add(RELEARN_DELAY_MS),
+            ever_correct,
             source_book,
             source_chapter,
         }
@@ -310,6 +315,7 @@ fn step_card(prev: Option<&CardState>, word: &str, grade: u8, event_ms: u64, r_t
             due_day: event_day + days as u64,
             relearning: false,
             relearn_due_ms: 0,
+            ever_correct,
             source_book,
             source_chapter,
         }
@@ -531,6 +537,7 @@ mod tests {
                 due_day: today + 1,
                 relearning: false,
                 relearn_due_ms: 0,
+                ever_correct: true,
                 source_book: None,
                 source_chapter: None,
             },
@@ -553,6 +560,7 @@ mod tests {
                     due_day: today,
                     relearning: false,
                     relearn_due_ms: 0,
+                    ever_correct: true,
                     source_book: None,
                     source_chapter: None,
                 },
@@ -627,5 +635,29 @@ mod tests {
         let mut s = SrsSettings::default();
         let only_deleted = vec![ReviewEvent { t: t0, w: "猫".into(), g: GRADE_DELETED, m: None, b: None, c: None }];
         assert!(!adapt_alpha_if_due(&only_deleted, 200, &mut s));
+    }
+
+    #[test]
+    fn ever_correct_tracks_first_good_and_survives_lapses_until_overwritten() {
+        let settings = SrsSettings::default();
+        let t0 = day_ms(100, 10);
+        let t1 = day_ms(100, 11);
+        let t2 = day_ms(103, 10);
+
+        // First review Again -> not ever_correct
+        let mut log = vec![ReviewEvent { t: t0, w: "猫".into(), g: GRADE_AGAIN, m: None, b: None, c: None }];
+        assert!(!replay(&log, &settings)["猫"].ever_correct);
+
+        // Subsequent Good -> ever_correct becomes true
+        log.push(ReviewEvent { t: t1, w: "猫".into(), g: GRADE_GOOD, m: None, b: None, c: None });
+        assert!(replay(&log, &settings)["猫"].ever_correct);
+
+        // Later lapse Again -> ever_correct remains true
+        log.push(ReviewEvent { t: t2, w: "猫".into(), g: GRADE_AGAIN, m: None, b: None, c: None });
+        assert!(replay(&log, &settings)["猫"].ever_correct);
+
+        // Overwriting the only Good to Again -> ever_correct reverts to false
+        assert!(overwrite_review(&mut log, t1, "猫", GRADE_AGAIN, t2 + 1000));
+        assert!(!replay(&log, &settings)["猫"].ever_correct);
     }
 }
