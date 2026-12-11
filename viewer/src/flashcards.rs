@@ -9,7 +9,7 @@ use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichTe
 use jpfe::tokenizer::{base_word_of_key, JapaneseTokenizer, ParsedWord, WordKind};
 
 use crate::book::Book;
-use crate::fonts::FlashcardFontConfig;
+use crate::fonts::{FlashcardFontConfig, FrontFontOption};
 use crate::reader::{self, Lookup, WordDisplay};
 use crate::srs::{
     self, CardState, ReviewEvent, SrsSettings, GRADE_AGAIN, GRADE_GOOD,
@@ -271,6 +271,7 @@ struct ActiveCard {
     word: String,
     kind: CardOrigin,
     context: Option<WordContext>,
+    shown_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,6 +301,7 @@ struct RolledFrontFont {
 #[derive(Debug, Clone, PartialEq)]
 pub enum FlashcardAction {
     GradeNew {
+        t: u64,
         word: String,
         grade: u8,
         book_hash: Option<String>,
@@ -313,6 +315,10 @@ pub enum FlashcardAction {
     },
     Delete {
         word: String,
+    },
+    /// Rolled font id disabled from the flashcard front random pool via the card popover.
+    DisableFrontFont {
+        font_id: String,
     },
 }
 
@@ -334,11 +340,15 @@ pub struct Flashcards {
     drag: Option<SwipeDrag>,
     kanji_popup: Option<reader::KanjiPopup>,
     pending_delete: Option<(String, String)>,
+    font_popup_open: bool,
     #[cfg(test)]
     last_delete_btn_rect: Rect,
+    #[cfg(test)]
+    last_font_btn_rect: Rect,
     popups: u64,
     hint_dismissed: bool,
     card_serial: u64,
+    max_event_t: u64,
     rng_state: u64,
     front_font: Option<RolledFrontFont>,
 }
@@ -381,11 +391,15 @@ impl Flashcards {
             drag: None,
             kanji_popup: None,
             pending_delete: None,
+            font_popup_open: false,
             #[cfg(test)]
             last_delete_btn_rect: Rect::NOTHING,
+            #[cfg(test)]
+            last_font_btn_rect: Rect::NOTHING,
             popups: 0,
             hint_dismissed: false,
             card_serial: 0,
+            max_event_t: 0,
             rng_state: 0,
             front_font: None,
         }
@@ -409,7 +423,7 @@ impl Flashcards {
         fonts: &FlashcardFontConfig,
         revealed: bool,
         now_ms: u64,
-    ) -> Option<(Option<egui::FontFamily>, String)> {
+    ) -> Option<FrontFontOption> {
         if fonts.random_pool.is_empty() {
             self.front_font = None;
             return None;
@@ -433,7 +447,7 @@ impl Flashcards {
         }
         let rolled = self.front_font.as_ref()?;
         let opt = fonts.random_pool.iter().find(|o| o.id == rolled.font_id)?;
-        Some((opt.family.clone(), opt.name.clone()))
+        Some(opt.clone())
     }
 
     /// Switch the active book feeding new cards.
@@ -451,6 +465,7 @@ impl Flashcards {
         self.card_serial = self.card_serial.wrapping_add(1);
         self.kanji_popup = None;
         self.pending_delete = None;
+        self.font_popup_open = false;
         self.drag = None;
     }
 
@@ -458,6 +473,7 @@ impl Flashcards {
     pub fn sync_events(&mut self, events: &[ReviewEvent], events_version: u64, srs_settings: &SrsSettings) {
         let key = (events_version, SrsSettingsKey::from(srs_settings));
         if self.states_key != Some(key) {
+            self.max_event_t = events.iter().map(|e| e.t).max().unwrap_or(0);
             self.deleted = srs::deleted_words(events);
             self.states = srs::replay(events, srs_settings);
             self.states_key = Some(key);
@@ -504,6 +520,7 @@ impl Flashcards {
 
     /// Record a newly created event in local session state & history.
     pub fn on_graded_new(&mut self, event: &ReviewEvent) {
+        self.max_event_t = self.max_event_t.max(event.t);
         for count in self.relearn_cooldown.values_mut() {
             *count = count.saturating_sub(1);
         }
@@ -530,6 +547,7 @@ impl Flashcards {
         self.current_revealed = false;
         self.card_serial = self.card_serial.wrapping_add(1);
         self.kanji_popup = None;
+        self.font_popup_open = false;
         self.drag = None;
         self.hint_dismissed = true;
     }
@@ -547,6 +565,7 @@ impl Flashcards {
             self.current_revealed = false;
         }
         self.kanji_popup = None;
+        self.font_popup_open = false;
         self.drag = None;
         self.hint_dismissed = true;
     }
@@ -583,6 +602,7 @@ impl Flashcards {
         self.kanji_popup = None;
         self.drag = None;
         self.pending_delete = None;
+        self.font_popup_open = false;
     }
 
     /// Ensure `self.current` holds the next card to study (if any).
@@ -596,15 +616,20 @@ impl Flashcards {
         now_ms: u64,
     ) {
         let today = srs::study_day(now_ms);
+        let max_event_t = self.max_event_t;
         // Validate pinned card if its origin is no longer valid (e.g. overwritten in history or deleted)
-        if let Some(active) = &self.current {
+        if let Some(active) = &mut self.current {
             let still_valid = !self.deleted.contains(&active.word)
                 && match active.kind {
                     CardOrigin::Relearning => self.states.get(&active.word).is_some_and(|s| s.relearning),
                     CardOrigin::Due => self.states.get(&active.word).is_some_and(|s| !s.relearning && s.due_day <= today),
                     CardOrigin::New { .. } => !self.states.contains_key(&active.word),
                 };
-            if !still_valid {
+            if still_valid {
+                if active.shown_ms <= max_event_t || srs::study_day(active.shown_ms) != today {
+                    active.shown_ms = now_ms.max(max_event_t.saturating_add(1));
+                }
+            } else {
                 self.current = None;
                 self.current_revealed = false;
                 self.card_serial = self.card_serial.wrapping_add(1);
@@ -628,6 +653,7 @@ impl Flashcards {
         now_ms: u64,
     ) -> Option<ActiveCard> {
         let today = srs::study_day(now_ms);
+        let shown_ms = now_ms.max(self.max_event_t.saturating_add(1));
 
         // 1. Ready relearning cards
         let mut ready_relearn: Vec<(&String, &CardState)> = self
@@ -640,7 +666,7 @@ impl Flashcards {
             .collect();
         ready_relearn.sort_by(|a, b| a.1.last_review_ms.cmp(&b.1.last_review_ms).then_with(|| a.0.cmp(b.0)));
         if let Some((word, _)) = ready_relearn.first() {
-            return Some(ActiveCard { word: (*word).clone(), kind: CardOrigin::Relearning, context: None });
+            return Some(ActiveCard { word: (*word).clone(), kind: CardOrigin::Relearning, context: None, shown_ms });
         }
 
         // 2. Due multi-day cards
@@ -656,7 +682,7 @@ impl Flashcards {
                 .then_with(|| a.0.cmp(b.0))
         });
         if let Some((word, _)) = due.first() {
-            return Some(ActiveCard { word: (*word).clone(), kind: CardOrigin::Due, context: None });
+            return Some(ActiveCard { word: (*word).clone(), kind: CardOrigin::Due, context: None, shown_ms });
         }
 
         // 3. New words from active book (starting after Learned up to, in chapter first-appearance order)
@@ -687,6 +713,7 @@ impl Flashcards {
                             word: ctx.key.clone(),
                             kind: CardOrigin::New { chapter: ch },
                             context: Some(ctx.clone()),
+                            shown_ms,
                         });
                     }
                 }
@@ -697,7 +724,7 @@ impl Flashcards {
         let mut rest_relearn: Vec<(&String, &CardState)> = self.states.iter().filter(|(_, s)| s.relearning).collect();
         rest_relearn.sort_by(|a, b| a.1.last_review_ms.cmp(&b.1.last_review_ms).then_with(|| a.0.cmp(b.0)));
         if let Some((word, _)) = rest_relearn.first() {
-            return Some(ActiveCard { word: (*word).clone(), kind: CardOrigin::Relearning, context: None });
+            return Some(ActiveCard { word: (*word).clone(), kind: CardOrigin::Relearning, context: None, shown_ms });
         }
 
         None
@@ -904,6 +931,7 @@ impl Flashcards {
                 self.history_revealed = true;
                 self.kanji_popup = None;
                 self.pending_delete = None;
+                self.font_popup_open = false;
                 self.drag = None;
             }
             if ui.add_enabled(can_next, egui::Button::new("›")).on_hover_text("Next reviewed card").clicked() {
@@ -914,12 +942,14 @@ impl Flashcards {
                 self.history_revealed = true;
                 self.kanji_popup = None;
                 self.pending_delete = None;
+                self.font_popup_open = false;
                 self.drag = None;
             }
             if ui.add_enabled(can_next, egui::Button::new("Current")).on_hover_text("Return to current card").clicked() {
                 self.history_cursor = None;
                 self.kanji_popup = None;
                 self.pending_delete = None;
+                self.font_popup_open = false;
                 self.drag = None;
             }
             ui.add_space(6.0);
@@ -973,7 +1003,7 @@ impl Flashcards {
             return None;
         }
 
-        let (word_key, badge_text, history_info, word_ctx) = if let Some((hist_idx, entry)) = viewing_history {
+        let (word_key, badge_text, history_info, word_ctx, card_t) = if let Some((hist_idx, entry)) = viewing_history {
             let context = self.resolve_context(
                 &entry.word,
                 entry.book_hash.as_deref(),
@@ -987,7 +1017,8 @@ impl Flashcards {
             } else {
                 "Reviewed · Correct".to_string()
             };
-            (entry.word.clone(), badge, Some((hist_idx, entry)), context)
+            let entry_t = entry.t;
+            (entry.word.clone(), badge, Some((hist_idx, entry)), context, entry_t)
         } else {
             let active = self.current.clone().unwrap();
             let context = match active.context {
@@ -1005,7 +1036,7 @@ impl Flashcards {
                     }
                 }
             };
-            (active.word, badge, None, context)
+            (active.word, badge, None, context, active.shown_ms)
         };
 
         let revealed = if history_info.is_some() { self.history_revealed } else { self.current_revealed };
@@ -1014,8 +1045,11 @@ impl Flashcards {
         let card_key = (self.history_cursor, word_key.clone(), if history_info.is_some() { 0 } else { self.card_serial });
         let active_front_font = self.resolve_front_font(card_key, fonts, revealed, now_ms);
         let random_active = active_front_font.is_some();
+        if revealed || modal_open || !random_active {
+            self.font_popup_open = false;
+        }
         let (now_sec, pointer_down) = ctx.input(|i| (i.time, i.pointer.primary_down()));
-        if !revealed && !modal_open && random_active && pointer_down {
+        if !revealed && !modal_open && !self.font_popup_open && random_active && pointer_down {
             if let Some(drag) = &mut self.drag {
                 if drag.locked.is_none() {
                     let elapsed = now_sec - drag.pressed_at;
@@ -1034,6 +1068,8 @@ impl Flashcards {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 if self.pending_delete.is_some() {
                     self.pending_delete = None;
+                } else if self.font_popup_open {
+                    self.font_popup_open = false;
                 } else {
                     self.kanji_popup = None;
                 }
@@ -1045,12 +1081,13 @@ impl Flashcards {
                     } else {
                         self.current_revealed = !self.current_revealed;
                     }
+                    self.font_popup_open = false;
                 }
-                if self.kanji_popup.is_none() {
+                if self.kanji_popup.is_none() && !self.font_popup_open {
                     let (left, right) = ctx.input(|i| (i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight)));
                     if left != right {
                         let grade = if left { GRADE_AGAIN } else { GRADE_GOOD };
-                        action = Some(make_action(&word_key, grade, &word_ctx, &history_info));
+                        action = Some(make_action(card_t, &word_key, grade, &word_ctx, &history_info));
                     }
                 }
             }
@@ -1068,6 +1105,8 @@ impl Flashcards {
         let mut card_rect = Rect::NOTHING;
         let mut delete_btn_rect = Rect::NOTHING;
         let mut delete_clicked = false;
+        let mut font_btn_rect = Rect::NOTHING;
+        let mut font_btn_clicked = false;
         let mut clicked_kanji: Option<char> = None;
         let mut flip_requested = false;
         let mut swipe_grade: Option<u8> = None;
@@ -1101,15 +1140,33 @@ impl Flashcards {
                 ui.set_width(inner_w);
                 ui.set_min_height(inner_h);
                 if !revealed {
-                    // Front of card: header row with centered badge and subtle top-right delete icon
+                    // Front of card: header row with subtle top-left font button, centered badge,
+                    // and subtle top-right delete icon, plus centered word body
+                    let card_inner_left = ui.cursor().left();
+                    let card_inner_top = ui.cursor().top();
+                    let item_gap = ui.spacing().item_spacing.y;
                     let header_h = 26.0;
-                    let (header_rect, _) = ui.allocate_exact_size(vec2(inner_w, header_h), Sense::hover());
+                    let body_h = (inner_h - header_h - item_gap).max(114.0);
+                    let header_rect = Rect::from_min_size(pos2(card_inner_left, card_inner_top), vec2(inner_w, header_h));
+                    let front_rect = Rect::from_min_size(pos2(card_inner_left, header_rect.bottom() + item_gap), vec2(inner_w, body_h));
+
                     ui.scope_builder(egui::UiBuilder::new().max_rect(header_rect), |ui| {
                         ui.vertical_centered(|ui| {
                             ui.add_space(4.0);
                             ui.label(RichText::new(&badge_text).small().color(palette.secondary_text));
                         });
                     });
+                    if random_active {
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(header_rect), |ui| {
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                let font_resp = font_info_button(ui, self.font_popup_open, palette);
+                                font_btn_rect = font_resp.rect;
+                                if font_resp.clicked() {
+                                    font_btn_clicked = true;
+                                }
+                            });
+                        });
+                    }
                     ui.scope_builder(egui::UiBuilder::new().max_rect(header_rect), |ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let del_resp = delete_card_button(ui, palette);
@@ -1119,26 +1176,20 @@ impl Flashcards {
                             }
                         });
                     });
-                    let body_h = (inner_h - header_h).max(114.0);
-                    let (front_rect, resp) = ui.allocate_exact_size(vec2(inner_w, body_h), Sense::click_and_drag());
+                    let resp = ui.interact(front_rect, ui.scope_id().with("flashcard-front-body"), Sense::click_and_drag());
                     ui.scope_builder(egui::UiBuilder::new().max_rect(front_rect), |ui| {
                         ui.vertical_centered(|ui| {
                             ui.add_space(((body_h - 90.0) * 0.45).max(12.0));
                             let word_size = (font_size * 2.4).clamp(36.0, 64.0);
                             let word_family = if peeking_default {
                                 egui::FontFamily::Proportional
-                            } else if let Some((Some(family), _)) = &active_front_font {
+                            } else if let Some(FrontFontOption { family: Some(family), .. }) = &active_front_font {
                                 family.clone()
                             } else {
                                 egui::FontFamily::Proportional
                             };
                             ui.label(RichText::new(&word_ctx.display_word).font(FontId::new(word_size, word_family)));
-                            if peeking_default {
-                                if let Some((_, ref font_name)) = active_front_font {
-                                    ui.add_space(10.0);
-                                    ui.label(RichText::new(font_name).small().color(palette.secondary_text));
-                                }
-                            } else if !self.hint_dismissed {
+                            if !peeking_default && !self.hint_dismissed {
                                 ui.add_space(18.0);
                                 let hint = if random_active {
                                     "Tap or Space to reveal · Hold for default font · Swipe or ← / → to grade"
@@ -1152,10 +1203,13 @@ impl Flashcards {
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
                         && self.drag.is_none_or(|d| d.locked != Some(true) && !d.peeked_default)
                         && !delete_clicked
+                        && !font_btn_clicked
+                        && !self.font_popup_open
                         && !modal_open
                     {
                         flip_requested = true;
                     }
+                    ui.advance_cursor_after_rect(Rect::from_min_max(header_rect.min, front_rect.max));
                 } else {
                     // Back of card: optional history banner + top-right delete icon, dictionary window, then first sentence at bottom
                     let card_inner_bottom = ui.cursor().top() + inner_h;
@@ -1340,8 +1394,8 @@ impl Flashcards {
                         }
                     } else {
                         let card_state = self.states.get(&word_key);
-                        let good_hint = srs::preview_next_interval(card_state, &word_key, GRADE_GOOD, now_ms, srs_settings);
-                        let again_hint = srs::preview_next_interval(card_state, &word_key, GRADE_AGAIN, now_ms, srs_settings);
+                        let good_hint = srs::preview_next_interval(card_state, &word_key, GRADE_GOOD, card_t, srs_settings);
+                        let again_hint = srs::preview_next_interval(card_state, &word_key, GRADE_AGAIN, card_t, srs_settings);
                         let half = ((card_width - 8.0) / 2.0).max(100.0);
                         let wrong_btn = egui::Button::new(format!("← Wrong ({again_hint})"))
                             .stroke(Stroke::new(1.0, Color32::from_rgb(0xE0, 0x4F, 0x5F)));
@@ -1365,15 +1419,23 @@ impl Flashcards {
 
         if delete_clicked {
             self.pending_delete = Some((word_key.clone(), word_ctx.display_word.clone()));
+            self.font_popup_open = false;
+            self.drag = None;
+            self.kanji_popup = None;
+        }
+        if font_btn_clicked && !delete_clicked {
+            self.font_popup_open = !self.font_popup_open;
             self.drag = None;
             self.kanji_popup = None;
         }
         #[cfg(test)]
         {
             self.last_delete_btn_rect = delete_btn_rect;
+            self.last_font_btn_rect = font_btn_rect;
         }
 
         if flip_requested {
+            self.font_popup_open = false;
             if history_info.is_some() {
                 self.history_revealed = true;
             } else {
@@ -1382,7 +1444,7 @@ impl Flashcards {
         }
 
         // Swipe & click gesture tracking on the card body (front or back)
-        if self.kanji_popup.is_none() && self.pending_delete.is_none() {
+        if self.kanji_popup.is_none() && self.pending_delete.is_none() && !self.font_popup_open {
             let (pressed, down, clicked, origin, pos, release_pos) = ctx.input(|i| {
                 (
                     i.pointer.primary_pressed(),
@@ -1393,9 +1455,12 @@ impl Flashcards {
                     i.pointer.interact_pos().or(i.pointer.latest_pos()),
                 )
             });
-            if pressed && !show_settings && !delete_clicked {
+            if pressed && !show_settings && !delete_clicked && !font_btn_clicked {
                 if let Some(orig) = origin.filter(|o| {
-                    card_rect.contains(*o) && !delete_btn_rect.contains(*o) && ctx.layer_id_at(*o) == Some(ui.layer_id())
+                    card_rect.contains(*o)
+                        && !delete_btn_rect.contains(*o)
+                        && !font_btn_rect.contains(*o)
+                        && ctx.layer_id_at(*o) == Some(ui.layer_id())
                 }) {
                     self.drag = Some(SwipeDrag {
                         origin: orig,
@@ -1471,7 +1536,62 @@ impl Flashcards {
         }
 
         if let Some(grade) = swipe_grade.or(button_grade) {
-            action = Some(make_action(&word_key, grade, &word_ctx, &history_info));
+            action = Some(make_action(card_t, &word_key, grade, &word_ctx, &history_info));
+        }
+
+        // Font info & disable popover (opened from top-left Aa button on the front of the card)
+        if self.font_popup_open && !modal_open && !revealed {
+            if let Some(ref font_opt) = active_front_font {
+                let screen = ctx.content_rect();
+                let scrim_resp = egui::Area::new(egui::Id::unique("flashcard-font-scrim"))
+                    .order(egui::Order::Middle)
+                    .fixed_pos(screen.min)
+                    .interactable(true)
+                    .show(&ctx, |ui| ui.allocate_exact_size(screen.size(), Sense::click_and_drag()).1)
+                    .inner;
+                let scrim_dismissed = (scrim_resp.clicked() || scrim_resp.drag_stopped()) && !font_btn_clicked;
+
+                let mut disable_font_id: Option<String> = None;
+                let popup_anchor = pos2(font_btn_rect.left(), font_btn_rect.bottom() + 6.0);
+                let popup_resp = egui::Area::new(egui::Id::unique("flashcard-font-popup"))
+                    .order(egui::Order::Foreground)
+                    .interactable(true)
+                    .pivot(Align2::LEFT_TOP)
+                    .fixed_pos(popup_anchor)
+                    .constrain(true)
+                    .show(&ctx, |ui| {
+                        egui::Frame::popup(ui.style())
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_min_width(150.0);
+                                ui.label(RichText::new(&font_opt.name).strong());
+                                ui.add_space(6.0);
+                                if font_opt.family.is_some() {
+                                    if ui.button("Disable font").clicked() {
+                                        disable_font_id = Some(font_opt.id.clone());
+                                    }
+                                } else {
+                                    ui.label(
+                                        RichText::new("UI default (always enabled)")
+                                            .small()
+                                            .color(palette.secondary_text),
+                                    );
+                                }
+                            });
+                    });
+                let popup_rect = popup_resp.response.rect;
+                if let Some(font_id) = disable_font_id {
+                    self.font_popup_open = false;
+                    action = Some(FlashcardAction::DisableFrontFont { font_id });
+                } else if scrim_dismissed {
+                    let click_in_popup = ctx
+                        .input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()))
+                        .is_some_and(|p| popup_rect.contains(p));
+                    if !click_in_popup {
+                        self.font_popup_open = false;
+                    }
+                }
+            }
         }
 
         // Permanent delete confirmation modal
@@ -1650,7 +1770,23 @@ fn delete_card_button(ui: &mut Ui, palette: Palette) -> egui::Response {
         .on_hover_text("Delete card permanently")
 }
 
-fn make_action(word: &str, grade: u8, ctx: &WordContext, history_info: &Option<(usize, HistoryEntry)>) -> FlashcardAction {
+/// Minimalist light-grey `Aa` button at the top left of a card to inspect or disable its font.
+fn font_info_button(ui: &mut Ui, active: bool, palette: Palette) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = active || resp.hovered() || resp.is_pointer_button_down_on();
+        let color = if hovered {
+            palette.accent
+        } else {
+            palette.secondary_text.gamma_multiply(0.50)
+        };
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Aa", FontId::proportional(13.5), color);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Font info")
+}
+
+fn make_action(t: u64, word: &str, grade: u8, ctx: &WordContext, history_info: &Option<(usize, HistoryEntry)>) -> FlashcardAction {
     match history_info {
         Some((history_index, entry)) => FlashcardAction::Overwrite {
             t: entry.t,
@@ -1659,6 +1795,7 @@ fn make_action(word: &str, grade: u8, ctx: &WordContext, history_info: &Option<(
             history_index: *history_index,
         },
         None => FlashcardAction::GradeNew {
+            t,
             word: word.to_string(),
             grade,
             book_hash: ctx.book_hash.clone(),
@@ -1868,6 +2005,7 @@ mod tests {
                 word: target_key.to_string(),
                 kind: CardOrigin::New { chapter: 0 },
                 context: Some(word_ctx),
+                shown_ms: now_ms,
             });
             fc.current_revealed = true;
             let input = egui::RawInput {
@@ -2031,7 +2169,7 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn random_font_front_hold_shows_default_font_and_name_without_flipping() {
+    fn random_font_front_hold_peeks_default_font_without_showing_name_or_flipping() {
         use crate::fonts::FrontFontOption;
         use egui::{Event, Modifiers, PointerButton, RawInput};
 
@@ -2083,10 +2221,10 @@ mod tests {
         run(1.05, vec![Event::PointerMoved(mid)]);
         run(1.1, vec![Event::PointerButton { pos: mid, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
 
-        // Holding >= HOLD_PEEK_SECS switches to the default Proportional font and subtly shows the font name
+        // Holding >= HOLD_PEEK_SECS switches to the default Proportional font without displaying the font name text
         let (revealed, held_shapes) = run(1.35, vec![]);
         assert_eq!(find_text_font_family(&held_shapes, "犬"), Some(egui::FontFamily::Proportional));
-        assert!(held_shapes.iter().any(|s| find_text_rect(&s.shape, "Yuji Boku").is_some()));
+        assert!(!held_shapes.iter().any(|s| find_text_rect(&s.shape, "Yuji Boku").is_some()));
         assert!(!revealed);
 
         // Releasing after hold returns to the random font without flipping the card
@@ -2101,6 +2239,137 @@ mod tests {
         run(2.0, vec![Event::PointerButton { pos: mid, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
         let (revealed, _) = run(2.05, vec![Event::PointerButton { pos: mid, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
         assert!(revealed, "quick tap should still flip the card");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn font_logo_popover_shows_name_closes_outside_and_disables_font() {
+        use crate::fonts::FrontFontOption;
+        use egui::{Event, Key, Modifiers, PointerButton, RawInput};
+
+        let mut tok = tokenizer();
+        let lookup = Lookup::embedded();
+        let book = make_book(&[("第1話", "犬が走る。")], None);
+        let books = [book];
+        let mut fc = Flashcards::new(books[0].id);
+        let settings = SrsSettings::default();
+        let now_ms = 1_800_000_000_000;
+        let palette = Palette::of(&egui::Visuals::light());
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+
+        let mut run = |fc: &mut Flashcards, cfg: &FlashcardFontConfig, time: f64, events: Vec<Event>| -> (Option<FlashcardAction>, Vec<egui::epaint::ClippedShape>) {
+            let input = RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 700.0))),
+                events,
+                ..Default::default()
+            };
+            let mut act = None;
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    act = fc.ui(ui, &books, 1, Some(&mut tok), Some(&lookup), &settings, now_ms, 20.0, reader::DEFAULT_PITCH_GAP, cfg, palette, false);
+                });
+            });
+            output.textures_delta.clear();
+            (act, output.shapes)
+        };
+
+        macro_rules! click {
+            ($fc:expr, $cfg:expr, $t:expr, $pos:expr) => {{
+                let pos = $pos;
+                run($fc, $cfg, $t, vec![Event::PointerMoved(pos)]);
+                $t += 0.05;
+                run($fc, $cfg, $t, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+                $t += 0.05;
+                let res = run($fc, $cfg, $t, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+                $t += 0.05;
+                let _ = $t;
+                res
+            }};
+        }
+
+        // 1. Font logo is hidden when random_pool is empty
+        let empty_cfg = FlashcardFontConfig::default();
+        let (_, shapes) = run(&mut fc, &empty_cfg, 1.0, vec![]);
+        assert_eq!(fc.last_font_btn_rect, Rect::NOTHING);
+        assert!(!shapes.iter().any(|s| find_text_rect(&s.shape, "Aa").is_some()));
+
+        // 2. Shown at top left symmetric with the top-right delete button when random_pool is non-empty
+        let custom_family = crate::fonts::named_family("yuji-boku");
+        let mut custom_cfg = FlashcardFontConfig {
+            default_name: "Default (System)".into(),
+            random_pool: vec![FrontFontOption {
+                id: "yuji-boku".into(),
+                name: "Yuji Boku".into(),
+                family: Some(custom_family),
+            }],
+            ..Default::default()
+        };
+        let (_, shapes) = run(&mut fc, &custom_cfg, 1.1, vec![]);
+        assert_ne!(fc.last_font_btn_rect, Rect::NOTHING);
+        assert!((fc.last_font_btn_rect.top() - fc.last_delete_btn_rect.top()).abs() < 1.0);
+        assert!((fc.last_font_btn_rect.bottom() - fc.last_delete_btn_rect.bottom()).abs() < 1.0);
+        assert!(fc.last_font_btn_rect.left() < 60.0);
+        assert!(shapes.iter().any(|s| find_text_rect(&s.shape, "Aa").is_some()));
+
+        let font_btn_pos = fc.last_font_btn_rect.center();
+        let mut t = 1.2;
+
+        // 3. Clicking font logo opens popover showing font name and "Disable font" without flipping
+        let (act, _) = click!(&mut fc, &custom_cfg, t, font_btn_pos);
+        assert!(act.is_none());
+        assert!(!fc.current_revealed);
+        assert!(fc.font_popup_open);
+        let (_, shapes) = run(&mut fc, &custom_cfg, t, vec![]);
+        t += 0.05;
+        let name_rect = shapes.iter().find_map(|s| find_text_rect(&s.shape, "Yuji Boku")).unwrap();
+        let disable_rect = shapes.iter().find_map(|s| find_text_rect(&s.shape, "Disable font")).unwrap();
+
+        // 4. Clicking inside the popover on the font name keeps it open
+        click!(&mut fc, &custom_cfg, t, name_rect.center());
+        assert!(fc.font_popup_open);
+        assert!(!fc.current_revealed);
+
+        // 5. Clicking outside the popover closes it without flipping the card
+        let outside = pos2(300.0, 350.0);
+        click!(&mut fc, &custom_cfg, t, outside);
+        assert!(!fc.font_popup_open);
+        assert!(!fc.current_revealed);
+
+        // 6. Reopen and press Escape to close it
+        click!(&mut fc, &custom_cfg, t, font_btn_pos);
+        assert!(fc.font_popup_open);
+        run(&mut fc, &custom_cfg, t, vec![Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        t += 0.05;
+        assert!(!fc.font_popup_open);
+
+        // 7. Reopen and click "Disable font" -> closes popover and emits DisableFrontFont
+        click!(&mut fc, &custom_cfg, t, font_btn_pos);
+        assert!(fc.font_popup_open);
+        let (act, _) = click!(&mut fc, &custom_cfg, t, disable_rect.center());
+        assert_eq!(act, Some(FlashcardAction::DisableFrontFont { font_id: "yuji-boku".into() }));
+        assert!(!fc.font_popup_open);
+
+        // 8. When rolled font is UI default (family: None), popover shows "UI default (always enabled)" without Disable button
+        custom_cfg.random_pool = vec![FrontFontOption {
+            id: crate::fonts::BUILTIN_FONT_ID.into(),
+            name: "Default (System)".into(),
+            family: None,
+        }];
+        click!(&mut fc, &custom_cfg, t, font_btn_pos);
+        assert!(fc.font_popup_open);
+        let (_, shapes) = run(&mut fc, &custom_cfg, t, vec![]);
+        let _ = t;
+        assert!(shapes.iter().any(|s| find_text_rect(&s.shape, "Default (System)").is_some()));
+        assert!(shapes.iter().any(|s| find_text_rect(&s.shape, "UI default (always enabled)").is_some()));
+        assert!(!shapes.iter().any(|s| find_text_rect(&s.shape, "Disable font").is_some()));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2130,6 +2399,7 @@ mod tests {
             word: "猫".into(),
             kind: CardOrigin::New { chapter: 0 },
             context: Some(word_ctx),
+            shown_ms: now_ms,
         });
         fc.current_revealed = true;
         let font_cfg = FlashcardFontConfig {
@@ -2332,5 +2602,96 @@ mod tests {
         let texts_3 = render_texts(&mut fc, &log_caught_up, 4, 4.0);
         assert!(texts_3.iter().any(|t| t.contains("All caught up for today!")), "expected caught-up state: {texts_3:?}");
         assert!(texts_3.iter().any(|t| t.contains("5/6 learned · 87.5% covered")), "missing progress on caught-up screen: {texts_3:?}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn correct_button_interval_stays_fixed_across_frames_and_matches_scheduled_fuzz() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+
+        let mut tok = tokenizer();
+        let lookup = Lookup::embedded();
+        let book = make_book(&[("第1話", "猫が走る。")], None);
+        let books = [book];
+        let settings = SrsSettings::default();
+        let palette = Palette::of(&egui::Visuals::light());
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+
+        // Seed a due card whose next Good interval lands around ~55 days (~1.8-1.9 mo),
+        // where different millisecond timestamps would cross the 1.8 / 1.9 mo boundary under ±5% fuzz.
+        let base_ms: u64 = 1_800_000_000_000;
+        let mut log = vec![
+            ReviewEvent { t: base_ms - 50 * srs::MS_PER_DAY, w: "猫".into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None },
+            ReviewEvent { t: base_ms - 47 * srs::MS_PER_DAY, w: "猫".into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None },
+            ReviewEvent { t: base_ms - 35 * srs::MS_PER_DAY, w: "猫".into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None },
+        ];
+        let mut fc = Flashcards::new(books[0].id);
+        fc.sync_events(&log, 1, &settings);
+
+        let mut run_at = |fc: &mut Flashcards, now_ms: u64, time: f64, events: Vec<Event>| -> (Option<FlashcardAction>, Vec<egui::epaint::ClippedShape>) {
+            let input = RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 700.0))),
+                events,
+                ..Default::default()
+            };
+            let mut act = None;
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    act = fc.ui(ui, &books, 1, Some(&mut tok), Some(&lookup), &settings, now_ms, 20.0, reader::DEFAULT_PITCH_GAP, &FlashcardFontConfig::default(), palette, false);
+                });
+            });
+            output.textures_delta.clear();
+            (act, output.shapes)
+        };
+
+        // Card first appears at base_ms, locking shown_ms = base_ms, then is flipped.
+        run_at(&mut fc, base_ms, 1.0, vec![]);
+        fc.current_revealed = true;
+
+        let find_correct_label = |shapes: &[egui::epaint::ClippedShape]| -> String {
+            let mut items = Vec::new();
+            for clipped in shapes {
+                collect_text_positions(&clipped.shape, &mut items);
+            }
+            items.into_iter().map(|(t, _)| t).find(|t| t.starts_with("Correct (")).unwrap()
+        };
+
+        let (_, shapes_0) = run_at(&mut fc, base_ms, 1.05, vec![]);
+        let first_label = find_correct_label(&shapes_0);
+
+        // Advance now_ms across 20 frames (simulating scrolling/swiping); the label stays fixed.
+        for i in 1..=20u64 {
+            let (_, shapes) = run_at(&mut fc, base_ms + i * 37, 1.05 + i as f64 * 0.02, vec![]);
+            assert_eq!(find_correct_label(&shapes), first_label, "Correct label oscillated on frame {i}");
+        }
+
+        // Click Correct at a later now_ms; GradeNew carries base_ms and replay matches the exact shown interval.
+        let (_, shapes_click) = run_at(&mut fc, base_ms + 5000, 1.5, vec![]);
+        let btn_rect = shapes_click.iter().find_map(|s| find_text_rect(&s.shape, "Correct (")).unwrap();
+        let pos = btn_rect.center();
+        run_at(&mut fc, base_ms + 5000, 1.55, vec![Event::PointerMoved(pos)]);
+        run_at(&mut fc, base_ms + 5000, 1.60, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        let (act, _) = run_at(&mut fc, base_ms + 5000, 1.65, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        let Some(FlashcardAction::GradeNew { t, word, grade, book_hash, chapter }) = act else {
+            panic!("expected GradeNew action, got {act:?}");
+        };
+        assert_eq!(grade, GRADE_GOOD);
+        assert_eq!(t, base_ms);
+
+        log.push(ReviewEvent { t, w: word.clone(), g: grade, m: None, b: book_hash, c: chapter, s: None, d: None });
+        let replayed = &srs::replay(&log, &settings)[&word];
+        let days = replayed.interval_days.round() as u64;
+        let expected_hint = if days <= 1 {
+            "1 day".to_string()
+        } else if days < 30 {
+            format!("{days} days")
+        } else if days < 365 {
+            format!("{:.1} mo", days as f64 / 30.0)
+        } else {
+            format!("{:.1} yr", days as f64 / 365.0)
+        };
+        assert_eq!(first_label, format!("Correct ({expected_hint}) →"));
     }
 }

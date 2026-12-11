@@ -893,4 +893,33 @@ not json
         assert_eq!(format_study_day_short(19_782), "Feb 29");
         assert_eq!(format_study_day_short(20_796), "Dec 9");
     }
+
+    #[test]
+    fn preview_next_interval_matches_replayed_fuzzed_interval() {
+        let settings = SrsSettings::default();
+        let t_prev = day_ms(20_750, 10);
+        let t_now = day_ms(20_800, 12);
+        let mut log = vec![
+            rev(t_prev, "猫", GRADE_GOOD),
+            rev(t_prev + 3 * MS_PER_DAY, "猫", GRADE_GOOD),
+        ];
+        let states_before = replay(&log, &settings);
+        let card = &states_before["猫"];
+
+        let preview = preview_next_interval(Some(card), "猫", GRADE_GOOD, t_now, &settings);
+
+        log.push(rev(t_now, "猫", GRADE_GOOD));
+        let replayed = &replay(&log, &settings)["猫"];
+        let days = replayed.interval_days.round() as u64;
+        let expected = if days <= 1 {
+            "1 day".to_string()
+        } else if days < 30 {
+            format!("{days} days")
+        } else if days < 365 {
+            format!("{:.1} mo", days as f64 / 30.0)
+        } else {
+            format!("{:.1} yr", days as f64 / 365.0)
+        };
+        assert_eq!(preview, expected);
+    }
 }

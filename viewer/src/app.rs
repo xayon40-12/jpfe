@@ -1864,9 +1864,10 @@ impl ViewerApp {
             self.show_settings,
         ) {
             match action {
-                FlashcardAction::GradeNew { word, grade, book_hash, chapter } => {
+                FlashcardAction::GradeNew { t, word, grade, book_hash, chapter } => {
                     let max_t = self.reviews.iter().map(|e| e.t).max().unwrap_or(0);
-                    let t = now_ms.max(max_t.saturating_add(1));
+                    let base_t = if grade == srs::GRADE_AGAIN { now_ms } else { t };
+                    let t = base_t.max(max_t.saturating_add(1));
                     let event = ReviewEvent { t, w: word, g: grade, m: None, b: book_hash, c: chapter, s: None, d: None };
                     self.reviews.push(event.clone());
                     self.reviews_version += 1;
@@ -1884,6 +1885,10 @@ impl ViewerApp {
                     self.reviews.push(ReviewEvent { t, w: word.clone(), g: srs::GRADE_DELETED, m: None, b: None, c: None, s: None, d: None });
                     self.reviews_version += 1;
                     fc.on_deleted(&word);
+                }
+                FlashcardAction::DisableFrontFont { font_id } => {
+                    self.font_settings.random_pool.remove(&font_id);
+                    ui.ctx().request_repaint();
                 }
             }
         }
@@ -2769,7 +2774,7 @@ fn font_settings_ui(
     ui.checkbox(&mut settings.random_flashcard_font, "Randomize flashcard front font");
     ui.label(
         RichText::new(
-            "Picks a random font on the front of each flashcard (including the UI default font). Hold the front of a card to peek in the UI default font and see its name.",
+            "Picks a random font on the front of each flashcard (including the UI default font). Hold the front of a card to peek in the UI default font, or tap Aa at the top left to see or disable the current font.",
         )
         .small()
         .color(palette.secondary_text),
