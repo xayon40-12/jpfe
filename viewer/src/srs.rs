@@ -490,6 +490,76 @@ pub fn incoming_reviews_by_day(states: &HashMap<String, CardState>, today: u64, 
     counts
 }
 
+/// Daily SRS review accuracy summary for one study day.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DailyReviewAccuracy {
+    /// Study day index (`study_day(t)`).
+    pub day: u64,
+    /// Distinct cards answered correctly (`g != GRADE_AGAIN`) on their first review that day.
+    pub first_try_correct: usize,
+    /// Distinct cards reviewed that day (excluding same-day re-learning retries).
+    pub unique_cards: usize,
+    /// Total real review events that day (including re-learning retries of failed cards).
+    pub total_reviews: usize,
+}
+
+impl DailyReviewAccuracy {
+    /// First-try review accuracy in `0.0..=1.0`, or `None` if no cards were reviewed that day.
+    pub fn review_accuracy(&self) -> Option<f64> {
+        (self.unique_cards > 0).then(|| self.first_try_correct as f64 / self.unique_cards as f64)
+    }
+
+    /// Effective accuracy in `0.0..=1.0` (`first_try_correct / total_reviews`), or `None` if no reviews occurred.
+    pub fn effective_accuracy(&self) -> Option<f64> {
+        (self.total_reviews > 0).then(|| self.first_try_correct as f64 / self.total_reviews as f64)
+    }
+}
+
+/// Compute daily first-try review accuracy and effective accuracy over the past `days` study days ending at `today`.
+/// Returns entries ordered chronologically from oldest day (`today - (days - 1)`) to `today`.
+pub fn daily_review_accuracy(events: &[ReviewEvent], today: u64, days: usize) -> Vec<DailyReviewAccuracy> {
+    if days == 0 {
+        return Vec::new();
+    }
+    let start_day = today.saturating_sub((days - 1) as u64);
+    let len = (today - start_day + 1) as usize;
+    let mut total_reviews = vec![0usize; len];
+    let mut first_by_word: Vec<HashMap<&str, (u64, u8)>> = vec![HashMap::new(); len];
+
+    for event in events {
+        if event.g == GRADE_DELETED || event.g == GRADE_IMPORTED {
+            continue;
+        }
+        let day = study_day(event.t);
+        if day < start_day || day > today {
+            continue;
+        }
+        let idx = (day - start_day) as usize;
+        total_reviews[idx] += 1;
+        first_by_word[idx]
+            .entry(event.w.as_str())
+            .and_modify(|(first_t, first_g)| {
+                if event.t < *first_t {
+                    *first_t = event.t;
+                    *first_g = event.g;
+                }
+            })
+            .or_insert((event.t, event.g));
+    }
+
+    (0..len)
+        .map(|i| {
+            let first_try_correct = first_by_word[i].values().filter(|&&(_, g)| g != GRADE_AGAIN).count();
+            DailyReviewAccuracy {
+                day: start_day + i as u64,
+                first_try_correct,
+                unique_cards: first_by_word[i].len(),
+                total_reviews: total_reviews[i],
+            }
+        })
+        .collect()
+}
+
 /// Short calendar date (e.g., `"Dec 9"`) for a Unix study day index (`day = 0` is 1970-01-01),
 /// using Howard Hinnant's civil-from-days algorithm.
 pub fn format_study_day_short(day: u64) -> String {
@@ -921,5 +991,69 @@ not json
             format!("{:.1} yr", days as f64 / 365.0)
         };
         assert_eq!(preview, expected);
+    }
+
+    #[test]
+    fn daily_review_accuracy_tracks_first_try_and_effective_accuracy() {
+        let today = 20_796;
+        assert!(daily_review_accuracy(&[], today, 0).is_empty());
+
+        let empty = daily_review_accuracy(&[], today, 5);
+        assert_eq!(empty.len(), 5);
+        assert_eq!(empty[0].day, today - 4);
+        assert_eq!(empty[4].day, today);
+        assert!(empty.iter().all(|d| d.unique_cards == 0 && d.review_accuracy().is_none() && d.effective_accuracy().is_none()));
+
+        let d_prev = today - 1;
+        let mut log = vec![
+            // 2 cards correct on first try on d_prev
+            rev(day_ms(d_prev, 10), "猫", GRADE_GOOD),
+            rev(day_ms(d_prev, 10) + 1000, "犬", GRADE_GOOD),
+            // 1 card failed then re-learned on d_prev
+            rev(day_ms(d_prev, 10) + 2000, "鳥", GRADE_AGAIN),
+            rev(day_ms(d_prev, 10) + 70_000, "鳥", GRADE_GOOD),
+            // 1 card failed twice then passed (submitted unsorted: later Good before earlier Again)
+            rev(day_ms(d_prev, 12), "魚", GRADE_GOOD),
+            rev(day_ms(d_prev, 10) + 3000, "魚", GRADE_AGAIN),
+            rev(day_ms(d_prev, 11), "魚", GRADE_AGAIN),
+            // Deleted and imported events are ignored
+            rev(day_ms(d_prev, 13), "消", GRADE_DELETED),
+            ReviewEvent { t: day_ms(d_prev, 14), w: "入".into(), g: GRADE_IMPORTED, m: None, b: None, c: None, s: Some(5.0), d: Some(4.0) },
+            // Study-day rollover: 02:30 UTC on `today` still belongs to `today - 1`; 04:00 UTC belongs to `today`
+            rev(day_ms(today, 2) + 1_800_000, "夜", GRADE_GOOD),
+            rev(day_ms(today, 4), "朝", GRADE_GOOD),
+            // Outside window (older than 3 days, and future day)
+            rev(day_ms(today - 3, 12), "昔", GRADE_GOOD),
+            rev(day_ms(today + 1, 12), "未来", GRADE_GOOD),
+        ];
+
+        let series = daily_review_accuracy(&log, today, 3);
+        assert_eq!(series.len(), 3);
+        assert_eq!(series[0], DailyReviewAccuracy { day: today - 2, first_try_correct: 0, unique_cards: 0, total_reviews: 0 });
+
+        // On d_prev: 猫, 犬, 夜 = 3 first-try Good; 鳥, 魚 = 2 first-try Again -> 3/5 review accuracy, 3/8 effective
+        let prev = series[1];
+        assert_eq!(prev.day, d_prev);
+        assert_eq!(prev.first_try_correct, 3);
+        assert_eq!(prev.unique_cards, 5);
+        assert_eq!(prev.total_reviews, 8);
+        assert!((prev.review_accuracy().unwrap() - 3.0 / 5.0).abs() < 1e-12);
+        assert!((prev.effective_accuracy().unwrap() - 3.0 / 8.0).abs() < 1e-12);
+
+        // On today: 朝 = 1/1
+        let cur = series[2];
+        assert_eq!(cur.day, today);
+        assert_eq!(cur.first_try_correct, 1);
+        assert_eq!(cur.unique_cards, 1);
+        assert_eq!(cur.total_reviews, 1);
+        assert!((cur.review_accuracy().unwrap() - 1.0).abs() < 1e-12);
+        assert!((cur.effective_accuracy().unwrap() - 1.0).abs() < 1e-12);
+
+        // Overwriting 鳥's initial Again to Good increases first_try_correct to 4
+        assert!(overwrite_review(&mut log, day_ms(d_prev, 10) + 2000, "鳥", GRADE_GOOD, day_ms(today, 5)));
+        let updated = daily_review_accuracy(&log, today, 3);
+        assert_eq!(updated[1].first_try_correct, 4);
+        assert!((updated[1].review_accuracy().unwrap() - 4.0 / 5.0).abs() < 1e-12);
+        assert!((updated[1].effective_accuracy().unwrap() - 4.0 / 8.0).abs() < 1e-12);
     }
 }

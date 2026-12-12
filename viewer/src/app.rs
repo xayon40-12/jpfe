@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use egui::{Color32, RichText, Ui};
-use egui_plot::{Bar, BarChart, GridInput, GridMark, HoverPosition, Line, Plot, Points, VLine};
+use egui_plot::{Bar, BarChart, GridInput, GridMark, HLine, HoverPosition, Line, LineStyle, Plot, Points, VLine};
 use crate::chart::{format_count, format_ratio, log_ticks};
 use jpfe::tokenizer::JapaneseTokenizer;
 use web_time::{Duration, Instant};
@@ -193,6 +193,8 @@ pub struct ViewerApp {
     reviews_import_status: Option<String>,
     srs_forecast_days: usize,
     srs_states_cache: Option<(u64, u64, HashMap<String, srs::CardState>)>,
+    srs_accuracy_days: usize,
+    srs_accuracy_cache: Option<(u64, u64, usize, Vec<srs::DailyReviewAccuracy>)>,
     alpha_checked: bool,
     reader_font_size: f32,
     reader_vertical: bool,
@@ -286,6 +288,8 @@ pub struct ViewerApp {
     inspected_chapter: Option<f64>,
     /// Day offset under the finger while inspecting the SRS forecast chart
     inspected_srs_day: Option<usize>,
+    /// Index under the finger while inspecting the SRS accuracy chart
+    inspected_accuracy_day: Option<usize>,
     load_times: LoadTimes,
     /// When this frame started: the dictionary is unpacked in what is left of the frame's time
     frame_started: Instant,
@@ -359,6 +363,8 @@ impl ViewerApp {
             reviews_import_status: None,
             srs_forecast_days: DEFAULT_SRS_FORECAST_DAYS,
             srs_states_cache: None,
+            srs_accuracy_days: DEFAULT_SRS_FORECAST_DAYS,
+            srs_accuracy_cache: None,
             alpha_checked: false,
             reader_font_size: reader::DEFAULT_FONT_SIZE,
             reader_vertical: reader::DEFAULT_VERTICAL,
@@ -413,6 +419,7 @@ impl ViewerApp {
             plot_rects: Vec::new(),
             inspected_chapter: None,
             inspected_srs_day: None,
+            inspected_accuracy_day: None,
             load_times: LoadTimes::new(),
             frame_started: Instant::now(),
             #[cfg(target_arch = "wasm32")]
@@ -1085,6 +1092,15 @@ impl ViewerApp {
             self.srs_states_cache = Some((key.0, key.1, states));
         }
         &self.srs_states_cache.as_ref().unwrap().2
+    }
+
+    fn srs_daily_accuracy(&mut self, today: u64, days: usize) -> &[srs::DailyReviewAccuracy] {
+        let key = (self.reviews_version, today, days);
+        if self.srs_accuracy_cache.as_ref().is_none_or(|(v, d, n, _)| (*v, *d, *n) != key) {
+            let series = srs::daily_review_accuracy(&self.reviews, today, days);
+            self.srs_accuracy_cache = Some((key.0, key.1, key.2, series));
+        }
+        &self.srs_accuracy_cache.as_ref().unwrap().3
     }
 
     fn import_reviews(&mut self, ctx: &egui::Context, name: &str, bytes: &[u8]) {
@@ -2379,9 +2395,11 @@ impl ViewerApp {
         // While inspecting (touch screens), the finger is not a hover for egui, so the charts draw
         // the inspected bar/chapter themselves, and a tooltip follows the finger
         let finger = if self.inspecting.active { ui.ctx().input(|i| i.pointer.latest_pos()) } else { None };
-        let mut plot_rects = Vec::with_capacity(5);
+        let mut plot_rects = Vec::with_capacity(6);
         let mut inspected_srs_day = None;
         let mut srs_tooltip = None;
+        let mut inspected_accuracy_day = None;
+        let mut accuracy_tooltip = None;
 
         if !self.books.is_empty() || !self.reviews.is_empty() {
             let today = srs::study_day(crate::state::now_millis());
@@ -2412,13 +2430,40 @@ impl ViewerApp {
                 srs_tooltip = Some(srs_day_tooltip(&counts, today, day));
             }
             ui.add_space(6.0);
+
+            let mut accuracy_days = self.srs_accuracy_days;
+            let target_retention = self.srs_settings.clamped().target_retention;
+            let prev_inspected_accuracy = finger.and(self.inspected_accuracy_day);
+            let accuracy = self.srs_daily_accuracy(today, accuracy_days).to_vec();
+            theme::card(palette).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let drawn = srs_accuracy_plot(
+                    ui,
+                    &accuracy,
+                    today,
+                    target_retention,
+                    &mut accuracy_days,
+                    MIN_PLOT_HEIGHT,
+                    palette,
+                    finger,
+                    prev_inspected_accuracy,
+                );
+                plot_rects.push(drawn.rect);
+                inspected_accuracy_day = drawn.inspected;
+            });
+            self.srs_accuracy_days = accuracy_days;
+            if let Some(idx) = inspected_accuracy_day {
+                accuracy_tooltip = Some(srs_accuracy_tooltip(&accuracy, today, idx));
+            }
+            ui.add_space(6.0);
         }
 
         if self.books.is_empty() {
             self.plot_rects = plot_rects;
             self.inspected_srs_day = inspected_srs_day;
+            self.inspected_accuracy_day = inspected_accuracy_day;
             self.inspected_chapter = None;
-            if let (Some(finger), Some(text)) = (finger, srs_tooltip) {
+            if let (Some(finger), Some(text)) = (finger, srs_tooltip.or(accuracy_tooltip)) {
                 show_inspect_tooltip(ui.ctx(), finger, text);
             }
             ui.vertical_centered(|ui| {
@@ -2595,8 +2640,9 @@ impl ViewerApp {
         }
         self.plot_rects = plot_rects;
         self.inspected_srs_day = inspected_srs_day;
+        self.inspected_accuracy_day = inspected_accuracy_day;
         self.inspected_chapter = inspected;
-        if let (Some(finger), Some(text)) = (finger, srs_tooltip.or_else(|| inspected.and_then(|x| chapter_text(stats, x)))) {
+        if let (Some(finger), Some(text)) = (finger, srs_tooltip.or(accuracy_tooltip).or_else(|| inspected.and_then(|x| chapter_text(stats, x)))) {
             show_inspect_tooltip(ui.ctx(), finger, text);
         }
         if let Some(i) = toggled {
@@ -3411,6 +3457,203 @@ fn srs_forecast_plot(
     DrawnSrsPlot { rect: shown.response.rect, inspected: shown.inner }
 }
 
+fn srs_accuracy_tooltip(data: &[srs::DailyReviewAccuracy], today: u64, idx: usize) -> String {
+    let Some(d) = data.get(idx) else {
+        return String::new();
+    };
+    let days_ago = today.saturating_sub(d.day);
+    let date = srs::format_study_day_short(d.day);
+    let label = if days_ago == 0 {
+        format!("Today ({date})")
+    } else {
+        format!("-{days_ago}d ({date})")
+    };
+    if d.unique_cards == 0 {
+        return format!("{label}\nNo reviews");
+    }
+    let rev_pct = d.review_accuracy().unwrap_or(0.0) * 100.0;
+    let eff_pct = d.effective_accuracy().unwrap_or(0.0) * 100.0;
+    let relearn = d.total_reviews.saturating_sub(d.unique_cards);
+    format!(
+        "{label}\nReview accuracy: {rev_pct:.1}% ({}/{})\nEffective accuracy: {eff_pct:.1}% ({}/{})\nRe-learning reviews: {}",
+        format_count(&(d.first_try_correct as f64)),
+        format_count(&(d.unique_cards as f64)),
+        format_count(&(d.first_try_correct as f64)),
+        format_count(&(d.total_reviews as f64)),
+        format_count(&(relearn as f64)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn srs_accuracy_plot(
+    ui: &mut Ui,
+    data: &[srs::DailyReviewAccuracy],
+    today: u64,
+    target_retention: f64,
+    horizon: &mut usize,
+    height: f32,
+    palette: Palette,
+    finger: Option<egui::Pos2>,
+    inspected_day: Option<usize>,
+) -> DrawnSrsPlot {
+    let first_correct: usize = data.iter().map(|d| d.first_try_correct).sum();
+    let unique_cards: usize = data.iter().map(|d| d.unique_cards).sum();
+    let total_reviews: usize = data.iter().map(|d| d.total_reviews).sum();
+    let horizon_days = *horizon;
+    let wide = ui.available_width() > 680.0;
+
+    let show_summary = |ui: &mut Ui| {
+        if unique_cards == 0 {
+            ui.label(RichText::new(format!("No reviews in the past {horizon_days} days")).small().color(palette.secondary_text));
+            return;
+        }
+        let rev_pct = 100.0 * first_correct as f64 / unique_cards as f64;
+        let eff_pct = 100.0 * first_correct as f64 / total_reviews.max(1) as f64;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(RichText::new("●").small().color(palette.green));
+            ui.label(RichText::new(format!("Review {rev_pct:.1}%")).small().color(palette.secondary_text));
+            ui.label(RichText::new("·").small().color(palette.secondary_text));
+            ui.label(RichText::new("●").small().color(palette.orange));
+            ui.label(RichText::new(format!("Effective {eff_pct:.1}%")).small().color(palette.secondary_text));
+            ui.label(
+                RichText::new(format!(
+                    "({} cards · {} reviews)",
+                    format_count(&(unique_cards as f64)),
+                    format_count(&(total_reviews as f64)),
+                ))
+                .small()
+                .color(palette.secondary_text),
+            );
+        });
+    };
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("SRS review accuracy").strong()).on_hover_text(format!(
+            "Review accuracy: first-try correct / cards reviewed\nEffective accuracy: first-try correct / total reviews (including re-learning)\nDashed line: target retention ({:.0}%)",
+            target_retention * 100.0
+        ));
+        for &opt in &SRS_FORECAST_OPTIONS {
+            let selected = *horizon == opt;
+            let text = RichText::new(format!("{opt}d"))
+                .small()
+                .color(if selected { palette.accent } else { palette.secondary_text });
+            let text = if selected { text.strong() } else { text };
+            let button = egui::Button::new(text).frame(selected).min_size(egui::vec2(26.0, 18.0));
+            if ui
+                .add(button)
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(format!("Show review accuracy for the past {opt} days"))
+                .clicked()
+            {
+                *horizon = opt;
+            }
+        }
+        if wide {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                show_summary(ui);
+            });
+        }
+    });
+    if !wide {
+        show_summary(ui);
+    }
+
+    let len = data.len().max(1);
+    let min_x = -((len - 1) as f64);
+    let mut review_points = Vec::with_capacity(data.len());
+    let mut effective_points = Vec::with_capacity(data.len());
+    for d in data {
+        let x = -(today.saturating_sub(d.day) as f64);
+        if let Some(acc) = d.review_accuracy() {
+            review_points.push([x, acc * 100.0]);
+        }
+        if let Some(eff) = d.effective_accuracy() {
+            effective_points.push([x, eff * 100.0]);
+        }
+    }
+
+    let data_for_hover = data.to_vec();
+    let x_ticks = (ui.available_width() as f64 / 64.0).clamp(4.0, 10.0);
+
+    let plot = Plot::new(("srs-accuracy", *horizon))
+        .height(height)
+        .sense(egui::Sense::hover())
+        .allow_zoom(false)
+        .allow_drag(false)
+        .allow_scroll(false)
+        .allow_boxed_zoom(false)
+        .allow_double_click_reset(false)
+        .allow_axis_zoom_drag(false)
+        .y_axis_min_width(48.0)
+        .show_grid([false, true])
+        .include_x(min_x - 0.5)
+        .include_x(0.5)
+        .include_y(0.0)
+        .include_y(104.0)
+        .x_grid_spacer(move |input| nice_grid(input, x_ticks, 1.0))
+        .y_grid_spacer(|_| {
+            [0.0, 25.0, 50.0, 75.0, 100.0]
+                .into_iter()
+                .map(|value| GridMark { value, step_size: 25.0 })
+                .collect()
+        })
+        .x_axis_formatter(move |mark, _| {
+            if mark.value.fract() != 0.0 || mark.value < min_x || mark.value > 0.0 {
+                return String::new();
+            }
+            let offset = (-mark.value) as usize;
+            if offset == 0 { "Today".to_string() } else { format!("-{offset}d") }
+        })
+        .y_axis_formatter(|mark, _| {
+            if (0.0..=100.0).contains(&mark.value) && mark.value.fract() == 0.0 {
+                format!("{:.0}%", mark.value)
+            } else {
+                String::new()
+            }
+        })
+        .label_formatter(move |pos| {
+            let x = match pos {
+                HoverPosition::NearDataPoint { position, .. } | HoverPosition::Elsewhere { position } => position.x,
+            };
+            let rounded = x.round();
+            if rounded < min_x || rounded > 0.0 {
+                return None;
+            }
+            let days_ago = (-rounded) as usize;
+            let idx = data_for_hover.len().checked_sub(1 + days_ago)?;
+            Some(srs_accuracy_tooltip(&data_for_hover, today, idx))
+        });
+
+    let inspected_x = inspected_day.and_then(|idx| data.get(idx)).map(|d| -(today.saturating_sub(d.day) as f64));
+    let shown = plot.show(ui, |plot_ui| {
+        plot_ui.hline(
+            HLine::new("Target retention", target_retention * 100.0)
+                .color(palette.secondary_text.linear_multiply(0.55))
+                .width(1.0)
+                .style(LineStyle::dashed_dense()),
+        );
+        if let Some(x) = inspected_x {
+            plot_ui.vline(VLine::new("Inspected", x).color(palette.secondary_text).width(1.0));
+        }
+        plot_ui.line(Line::new("Review accuracy", review_points.clone()).color(palette.green).width(2.0));
+        plot_ui.points(Points::new("Review accuracy", review_points).color(palette.green).radius(3.2));
+        plot_ui.line(Line::new("Effective accuracy", effective_points.clone()).color(palette.orange).width(1.8));
+        plot_ui.points(Points::new("Effective accuracy", effective_points).color(palette.orange).radius(2.8));
+        finger
+            .filter(|&p| plot_ui.response().rect.contains(p))
+            .and_then(|p| {
+                let rounded = plot_ui.plot_from_screen(p).x.round();
+                if rounded < min_x || rounded > 0.0 {
+                    return None;
+                }
+                let days_ago = (-rounded) as usize;
+                data.len().checked_sub(1 + days_ago)
+            })
+    });
+    DrawnSrsPlot { rect: shown.response.rect, inspected: shown.inner }
+}
+
 struct Metric {
     title: &'static str,
     /// Shown when hovering the title
@@ -3987,6 +4230,64 @@ mod tests {
                 });
             });
             out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn srs_accuracy_plot_renders_tooltips_and_switches_horizons() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let palette = Palette::for_theme(&egui::Visuals::light(), ColorSettings::default());
+        let today = 20_799;
+        let sample = vec![
+            srs::DailyReviewAccuracy { day: today - 2, first_try_correct: 0, unique_cards: 0, total_reviews: 0 },
+            srs::DailyReviewAccuracy { day: today - 1, first_try_correct: 8, unique_cards: 10, total_reviews: 13 },
+            srs::DailyReviewAccuracy { day: today, first_try_correct: 5, unique_cards: 5, total_reviews: 5 },
+        ];
+
+        let empty_tip = srs_accuracy_tooltip(&sample, today, 0);
+        assert!(empty_tip.contains("-2d (Dec 10)"));
+        assert!(empty_tip.contains("No reviews"));
+
+        let active_tip = srs_accuracy_tooltip(&sample, today, 1);
+        assert!(active_tip.contains("-1d (Dec 11)"));
+        assert!(active_tip.contains("Review accuracy: 80.0% (8/10)"));
+        assert!(active_tip.contains("Effective accuracy: 61.5% (8/13)"));
+        assert!(active_tip.contains("Re-learning reviews: 3"));
+
+        let today_tip = srs_accuracy_tooltip(&sample, today, 2);
+        assert!(today_tip.contains("Today (Dec 12)"));
+        assert!(today_tip.contains("Review accuracy: 100.0% (5/5)"));
+        assert!(today_tip.contains("Effective accuracy: 100.0% (5/5)"));
+
+        for days in SRS_FORECAST_OPTIONS {
+            for populated in [true, false] {
+                let mut horizon = days;
+                let data: Vec<srs::DailyReviewAccuracy> = (0..days)
+                    .map(|i| {
+                        let day = today.saturating_sub((days - 1 - i) as u64);
+                        if !populated || i % 3 == 0 {
+                            srs::DailyReviewAccuracy { day, first_try_correct: 0, unique_cards: 0, total_reviews: 0 }
+                        } else if i % 2 == 0 {
+                            srs::DailyReviewAccuracy { day, first_try_correct: 10, unique_cards: 10, total_reviews: 10 }
+                        } else {
+                            srs::DailyReviewAccuracy { day, first_try_correct: 8, unique_cards: 10, total_reviews: 13 }
+                        }
+                    })
+                    .collect();
+                let input = RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(520.0, 320.0))),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let drawn = srs_accuracy_plot(ui, &data, today, 0.85, &mut horizon, MIN_PLOT_HEIGHT, palette, None, None);
+                        assert!(drawn.rect.height() > 100.0, "unexpected plot height {}", drawn.rect.height());
+                        assert!(drawn.rect.width() > 300.0, "unexpected plot width {}", drawn.rect.width());
+                    });
+                });
+                out.textures_delta.clear();
+            }
         }
     }
 }
