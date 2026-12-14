@@ -654,3 +654,37 @@ fn font_settings_roundtrip_and_merge_through_settings_record() {
     Pair::settle(&mut pair.computer, pair.time);
     assert_eq!(pair.computer.0.state.fonts, pair.phone.0.state.fonts);
 }
+
+#[test]
+fn srs_chart_days_roundtrip_and_sync_through_settings_record() {
+    use crate::srs::DEFAULT_CHART_DAYS;
+
+    let legacy_json = r#"{"modified":42,"reader_font_size":22.0}"#;
+    let legacy: SettingsRecord = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(legacy.srs_forecast_days, DEFAULT_CHART_DAYS);
+    assert_eq!(legacy.srs_accuracy_days, DEFAULT_CHART_DAYS);
+
+    let mut invalid_doc = SyncDoc::default();
+    invalid_doc.settings = Some(SettingsRecord {
+        modified: 100,
+        srs_forecast_days: 0,
+        srs_accuracy_days: 99,
+        ..SettingsRecord::default()
+    });
+    let mut local_state = SavedState::default();
+    let adopted = adopt(&mut local_state, &invalid_doc, None, false);
+    assert!(adopted.settings);
+    assert_eq!(local_state.srs_forecast_days, DEFAULT_CHART_DAYS);
+    assert_eq!(local_state.srs_accuracy_days, DEFAULT_CHART_DAYS);
+
+    let mut pair = Pair::new();
+    pair.sync_both();
+    pair.phone.0.state.settings_modified = 5_000;
+    pair.phone.0.state.srs_forecast_days = 7;
+    pair.phone.0.state.srs_accuracy_days = 30;
+    pair.sync(true);
+    pair.time += engine::CHECK_EVERY + 1.0;
+    Pair::settle(&mut pair.computer, pair.time);
+    assert_eq!(pair.computer.0.state.srs_forecast_days, 7);
+    assert_eq!(pair.computer.0.state.srs_accuracy_days, 30);
+}

@@ -68,6 +68,8 @@ pub struct SettingsRecord {
     pub theme_mode: ThemeMode,
     pub colors: ColorSettings,
     pub srs: SrsSettings,
+    pub srs_forecast_days: usize,
+    pub srs_accuracy_days: usize,
     pub fonts: FontSettings,
 }
 
@@ -91,6 +93,8 @@ impl SettingsRecord {
             theme_mode: state.theme_mode,
             colors: state.colors,
             srs: state.srs,
+            srs_forecast_days: state.srs_forecast_days,
+            srs_accuracy_days: state.srs_accuracy_days,
             fonts: state.fonts.clone(),
         }
     }
@@ -108,6 +112,8 @@ impl SettingsRecord {
         state.theme_mode = self.theme_mode;
         state.colors = self.colors.clamped();
         state.srs = self.srs;
+        state.srs_forecast_days = crate::srs::sanitize_chart_days(self.srs_forecast_days);
+        state.srs_accuracy_days = crate::srs::sanitize_chart_days(self.srs_accuracy_days);
         state.fonts = self.fonts.sanitized();
     }
 }

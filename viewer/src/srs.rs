@@ -24,6 +24,14 @@ pub const MS_PER_DAY: u64 = 86_400_000;
 pub const DAY_ROLLOVER_MS: u64 = 3 * 3_600_000;
 /// Short delay (ms) before a failed card is eligible to reappear within the same session.
 pub const RELEARN_DELAY_MS: u64 = 60_000;
+/// Horizon choices (days) for the SRS forecast and review accuracy charts.
+pub const CHART_DAY_OPTIONS: [usize; 3] = [7, 15, 30];
+pub const DEFAULT_CHART_DAYS: usize = 15;
+
+/// Sanitize a stored or synced SRS chart horizon to one of [`CHART_DAY_OPTIONS`].
+pub fn sanitize_chart_days(days: usize) -> usize {
+    if CHART_DAY_OPTIONS.contains(&days) { days } else { DEFAULT_CHART_DAYS }
+}
 
 /// Study day index for a UTC timestamp in milliseconds.
 pub fn study_day(ms: u64) -> u64 {

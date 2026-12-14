@@ -41,6 +41,10 @@ pub struct SavedState {
     pub colors: ColorSettings,
     /// Spaced repetition flashcard settings (retention target, daily review budget, new cap, adapted alpha)
     pub srs: SrsSettings,
+    /// Horizon (days) shown in the incoming SRS reviews forecast chart
+    pub srs_forecast_days: usize,
+    /// Horizon (days) shown in the SRS review accuracy chart
+    pub srs_accuracy_days: usize,
     /// Japanese font selection and flashcard font randomization settings
     pub fonts: FontSettings,
     /// When the synced settings (the word-list settings, the plots' scales and the reader's settings) last
@@ -87,6 +91,8 @@ impl Default for SavedState {
             theme_mode: ThemeMode::default(),
             colors: ColorSettings::default(),
             srs: SrsSettings::default(),
+            srs_forecast_days: crate::srs::DEFAULT_CHART_DAYS,
+            srs_accuracy_days: crate::srs::DEFAULT_CHART_DAYS,
             fonts: FontSettings::default(),
             settings_modified: 0,
             reader_books: BTreeMap::new(),
@@ -102,6 +108,8 @@ impl SavedState {
     /// to any change made since.
     pub fn load(bytes: Option<&[u8]>) -> Self {
         let mut state: SavedState = bytes.and_then(|b| serde_json::from_slice(b).ok()).unwrap_or_default();
+        state.srs_forecast_days = crate::srs::sanitize_chart_days(state.srs_forecast_days);
+        state.srs_accuracy_days = crate::srs::sanitize_chart_days(state.srs_accuracy_days);
         if state.settings_modified == 0 && !state.has_default_settings() {
             state.settings_modified = 1;
         }
@@ -116,6 +124,7 @@ impl SavedState {
         let default = SavedState::default();
         (self.settings, &self.log_scales, self.reader_font_size, self.reader_vertical, self.reader_paginate, self.reader_highlight, self.reader_pitch_gap, self.theme_mode, self.colors, self.srs, &self.fonts)
             == (default.settings, &default.log_scales, default.reader_font_size, default.reader_vertical, default.reader_paginate, default.reader_highlight, default.reader_pitch_gap, default.theme_mode, default.colors, default.srs, &default.fonts)
+            && (self.srs_forecast_days, self.srs_accuracy_days) == (default.srs_forecast_days, default.srs_accuracy_days)
     }
 }
 
@@ -170,6 +179,8 @@ mod tests {
         assert_eq!(back.theme_mode, ThemeMode::Auto);
         assert_eq!(back.colors, ColorSettings::default());
         assert_eq!(back.srs, SrsSettings::default());
+        assert_eq!(back.srs_forecast_days, crate::srs::DEFAULT_CHART_DAYS);
+        assert_eq!(back.srs_accuracy_days, crate::srs::DEFAULT_CHART_DAYS);
         assert_eq!(back.fonts, FontSettings::default());
         assert!(!back.view.flashcards);
     }
@@ -197,6 +208,28 @@ mod tests {
         state.settings_modified = 9;
         let back = SavedState::load(Some(&serde_json::to_vec(&state).unwrap()));
         assert_eq!(back, state);
+    }
+
+    #[test]
+    fn srs_chart_days_load_sanitize_and_mark_modified() {
+        let legacy = SavedState::load(Some(br#"{"reader_font_size":20.0}"#));
+        assert_eq!(legacy.srs_forecast_days, crate::srs::DEFAULT_CHART_DAYS);
+        assert_eq!(legacy.srs_accuracy_days, crate::srs::DEFAULT_CHART_DAYS);
+        assert_eq!(legacy.settings_modified, 0);
+
+        let invalid = SavedState::load(Some(br#"{"srs_forecast_days":0,"srs_accuracy_days":99}"#));
+        assert_eq!(invalid.srs_forecast_days, crate::srs::DEFAULT_CHART_DAYS);
+        assert_eq!(invalid.srs_accuracy_days, crate::srs::DEFAULT_CHART_DAYS);
+        assert_eq!(invalid.settings_modified, 0);
+
+        let changed = SavedState::load(Some(br#"{"srs_forecast_days":7,"srs_accuracy_days":30}"#));
+        assert_eq!(changed.srs_forecast_days, 7);
+        assert_eq!(changed.srs_accuracy_days, 30);
+        assert_eq!(changed.settings_modified, 1);
+
+        let roundtrip = SavedState::load(Some(&serde_json::to_vec(&changed).unwrap()));
+        assert_eq!(roundtrip.srs_forecast_days, 7);
+        assert_eq!(roundtrip.srs_accuracy_days, 30);
     }
 
     #[test]

@@ -22,9 +22,6 @@ use crate::timeline;
 const STACK_BELOW_WIDTH: f32 = 760.0;
 /// Below this the charts stop shrinking and the page scrolls.
 const MIN_PLOT_HEIGHT: f32 = 170.0;
-/// Horizon choices (days) for the incoming SRS reviews forecast chart.
-const SRS_FORECAST_OPTIONS: [usize; 3] = [7, 15, 30];
-const DEFAULT_SRS_FORECAST_DAYS: usize = 15;
 
 /// Tokenizing time per frame, so the window keeps redrawing while books load.
 const WORK_PER_FRAME: Duration = Duration::from_millis(25);
@@ -361,9 +358,9 @@ impl ViewerApp {
             reviews_loaded: false,
             saved_reviews: None,
             reviews_import_status: None,
-            srs_forecast_days: DEFAULT_SRS_FORECAST_DAYS,
+            srs_forecast_days: srs::DEFAULT_CHART_DAYS,
             srs_states_cache: None,
-            srs_accuracy_days: DEFAULT_SRS_FORECAST_DAYS,
+            srs_accuracy_days: srs::DEFAULT_CHART_DAYS,
             srs_accuracy_cache: None,
             alpha_checked: false,
             reader_font_size: reader::DEFAULT_FONT_SIZE,
@@ -602,6 +599,8 @@ impl ViewerApp {
                 self.edited_settings = state.settings;
                 self.srs_settings = state.srs.clamped();
                 self.edited_srs_settings = self.srs_settings;
+                self.srs_forecast_days = srs::sanitize_chart_days(state.srs_forecast_days);
+                self.srs_accuracy_days = srs::sanitize_chart_days(state.srs_accuracy_days);
                 self.log_scales = std::array::from_fn(|i| state.log_scales.get(i).copied().unwrap_or(DEFAULT_LOG_SCALES[i]));
                 self.debug = state.debug;
                 self.reader_font_size = state.reader_font_size.clamp(*reader::FONT_SIZES.start(), *reader::FONT_SIZES.end());
@@ -1059,6 +1058,8 @@ impl ViewerApp {
             theme_mode: self.theme_mode,
             colors: self.color_settings,
             srs: self.srs_settings,
+            srs_forecast_days: self.srs_forecast_days,
+            srs_accuracy_days: self.srs_accuracy_days,
             fonts: self.font_settings.clone(),
             settings_modified: self.settings_modified,
             reader_books: self.reader_books.clone(),
@@ -1156,6 +1157,8 @@ impl ViewerApp {
             theme_mode: self.theme_mode,
             colors: self.color_settings,
             srs: self.edited_srs_settings,
+            srs_forecast_days: self.srs_forecast_days,
+            srs_accuracy_days: self.srs_accuracy_days,
             fonts: self.font_settings.clone(),
         }
     }
@@ -1272,6 +1275,8 @@ impl ViewerApp {
             self.edited_settings = state.settings;
             self.edited_srs_settings = state.srs.clamped();
             self.srs_settings = self.edited_srs_settings;
+            self.srs_forecast_days = srs::sanitize_chart_days(state.srs_forecast_days);
+            self.srs_accuracy_days = srs::sanitize_chart_days(state.srs_accuracy_days);
             self.log_scales = std::array::from_fn(|i| state.log_scales.get(i).copied().unwrap_or(DEFAULT_LOG_SCALES[i]));
             self.reader_font_size = state.reader_font_size.clamp(*reader::FONT_SIZES.start(), *reader::FONT_SIZES.end());
             self.reader_vertical = state.reader_vertical;
@@ -1449,6 +1454,8 @@ impl ViewerApp {
                     if ui.button("Restore defaults").clicked() {
                         self.edited_settings = Settings::default();
                         self.edited_srs_settings = SrsSettings::default();
+                        self.srs_forecast_days = srs::DEFAULT_CHART_DAYS;
+                        self.srs_accuracy_days = srs::DEFAULT_CHART_DAYS;
                         self.reader_font_size = reader::DEFAULT_FONT_SIZE;
                         self.reader_vertical = reader::DEFAULT_VERTICAL;
                         self.reader_paginate = reader::DEFAULT_PAGINATE;
@@ -3364,7 +3371,7 @@ fn srs_forecast_plot(
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Incoming SRS reviews").strong())
             .on_hover_text("Scheduled flashcards due each day (today includes overdue and relearning cards)");
-        for &opt in &SRS_FORECAST_OPTIONS {
+        for &opt in &srs::CHART_DAY_OPTIONS {
             let selected = *horizon == opt;
             let text = RichText::new(format!("{opt}d"))
                 .small()
@@ -3533,7 +3540,7 @@ fn srs_accuracy_plot(
             "Review accuracy: first-try correct / cards reviewed\nEffective accuracy: first-try correct / total reviews (including re-learning)\nDashed line: target retention ({:.0}%)",
             target_retention * 100.0
         ));
-        for &opt in &SRS_FORECAST_OPTIONS {
+        for &opt in &srs::CHART_DAY_OPTIONS {
             let selected = *horizon == opt;
             let text = RichText::new(format!("{opt}d"))
                 .small()
@@ -3766,7 +3773,12 @@ fn metric_plot(
     plot = if log { plot.y_grid_spacer(log_grid) } else { plot.y_grid_spacer(|input| nice_grid(input, 5.0, 0.0)) };
     let shown = plot.show(ui, |plot_ui| {
         if let Some(x) = learned_x {
-            plot_ui.vline(VLine::new("Learned up to here", x).color(palette.orange).width(2.0));
+            plot_ui.vline(
+                VLine::new("Learned up to here", x)
+                    .color(palette.secondary_text.linear_multiply(0.55))
+                    .width(1.5)
+                    .style(LineStyle::dashed_dense()),
+            );
         }
         if let Some(x) = inspect.chapter {
             plot_ui.vline(VLine::new("Inspected", x).color(palette.secondary_text).width(1.0));
@@ -4215,7 +4227,7 @@ mod tests {
         assert!(tip.contains("Reviews due: 8"));
         assert!(tip.contains("Cumulative: 20"));
 
-        for days in SRS_FORECAST_OPTIONS {
+        for days in srs::CHART_DAY_OPTIONS {
             let mut horizon = days;
             let counts = vec![4; days];
             let input = RawInput {
@@ -4260,7 +4272,7 @@ mod tests {
         assert!(today_tip.contains("Review accuracy: 100.0% (5/5)"));
         assert!(today_tip.contains("Effective accuracy: 100.0% (5/5)"));
 
-        for days in SRS_FORECAST_OPTIONS {
+        for days in srs::CHART_DAY_OPTIONS {
             for populated in [true, false] {
                 let mut horizon = days;
                 let data: Vec<srs::DailyReviewAccuracy> = (0..days)
