@@ -1563,7 +1563,7 @@ impl ViewerApp {
         });
         note(ui, "Auto follows your device or phone's light/dark mode.");
 
-        egui::CollapsingHeader::new("Dictionary colors").default_open(true).show(ui, |ui| {
+        egui::CollapsingHeader::new("Colors").default_open(true).show(ui, |ui| {
             color_settings_ui(ui, &mut self.color_settings, palette, numeric_rects);
         });
         ui.separator();
@@ -2796,7 +2796,8 @@ fn button_width(ui: &Ui, text: &str, size: Option<f32>, min: f32) -> f32 {
 
 fn round_decimals(value: f64, decimals: usize) -> f64 {
     let scale = 10f64.powi(decimals as i32);
-    (value * scale).round() / scale
+    let rounded = (value * scale).round() / scale;
+    if rounded == 0.0 { 0.0 } else { rounded }
 }
 
 fn font_picker_ui(
@@ -3075,17 +3076,21 @@ fn color_settings_ui(
             LightnessMode::Symmetric => {
                 let half = ((i16::from(snapshot.dark_lightness) - i16::from(snapshot.light_lightness)) / 2).clamp(0, 35);
                 colors.contrast_split = half as u8;
+                let g_half = ((i16::from(snapshot.graphics_dark_lightness) - i16::from(snapshot.graphics_light_lightness)) / 2).clamp(-35, 35);
+                colors.graphics_contrast_split = g_half as i8;
             }
             LightnessMode::Separate => {
                 colors.light_lightness = snapshot.effective_lightness(false).clamp(10, 75);
                 colors.dark_lightness = snapshot.effective_lightness(true).clamp(35, 92);
+                colors.graphics_light_lightness = snapshot.effective_graphics_lightness(false).clamp(10, 92);
+                colors.graphics_dark_lightness = snapshot.effective_graphics_lightness(true).clamp(10, 92);
             }
         }
     }
 
     match colors.light_mode {
         LightnessMode::Symmetric => {
-            ui.label("Light/Dark d");
+            ui.label("Text Light/Dark d");
             let mut split = f64::from(colors.contrast_split);
             if numeric_slider(ui, "color-split", &mut split, 0.0..=35.0, 1.0, 0, "%", palette, numeric_rects) {
                 colors.contrast_split = split.round().clamp(0.0, 35.0) as u8;
@@ -3100,18 +3105,55 @@ fn color_settings_ui(
                     .monospace()
                     .color(palette.secondary_text),
             );
+
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.label("Graphics Light/Dark d");
+                graphics_swatch_strip(ui, cur, palette, dark);
+            });
+            let mut g_split = f64::from(colors.graphics_contrast_split);
+            if numeric_slider(ui, "color-graphics-split", &mut g_split, -35.0..=35.0, 1.0, 0, "%", palette, numeric_rects) {
+                colors.graphics_contrast_split = g_split.round().clamp(-35.0, 35.0) as i8;
+            }
+            let g_cur = colors.clamped();
+            let g_mid = g_cur.mid_lightness();
+            let gl_light = g_cur.effective_graphics_lightness(false);
+            let gl_dark = g_cur.effective_graphics_lightness(true);
+            ui.label(
+                RichText::new(format!("Light L = {gl_light}% · Mid = {g_mid}% · Dark L = {gl_dark}%"))
+                    .small()
+                    .monospace()
+                    .color(palette.secondary_text),
+            );
         }
         LightnessMode::Separate => {
-            ui.label(if dark { "Light lightness" } else { "Light lightness (active)" });
+            ui.label(if dark { "Text light lightness" } else { "Text light lightness (active)" });
             let mut light_l = f64::from(colors.light_lightness);
             if numeric_slider(ui, "color-light-l", &mut light_l, 10.0..=75.0, 1.0, 0, "%", palette, numeric_rects) {
                 colors.light_lightness = light_l.round().clamp(10.0, 75.0) as u8;
             }
 
-            ui.label(if dark { "Dark lightness (active)" } else { "Dark lightness" });
+            ui.label(if dark { "Text dark lightness (active)" } else { "Text dark lightness" });
             let mut dark_l = f64::from(colors.dark_lightness);
             if numeric_slider(ui, "color-dark-l", &mut dark_l, 35.0..=92.0, 1.0, 0, "%", palette, numeric_rects) {
                 colors.dark_lightness = dark_l.round().clamp(35.0, 92.0) as u8;
+            }
+
+            let g_cur = colors.clamped();
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.label(if dark { "Graphics light lightness" } else { "Graphics light lightness (active)" });
+                graphics_swatch_strip(ui, g_cur, palette, dark);
+            });
+            let mut g_light_l = f64::from(colors.graphics_light_lightness);
+            if numeric_slider(ui, "color-graphics-light-l", &mut g_light_l, 10.0..=92.0, 1.0, 0, "%", palette, numeric_rects) {
+                colors.graphics_light_lightness = g_light_l.round().clamp(10.0, 92.0) as u8;
+            }
+
+            ui.label(if dark { "Graphics dark lightness (active)" } else { "Graphics dark lightness" });
+            let mut g_dark_l = f64::from(colors.graphics_dark_lightness);
+            if numeric_slider(ui, "color-graphics-dark-l", &mut g_dark_l, 10.0..=92.0, 1.0, 0, "%", palette, numeric_rects) {
+                colors.graphics_dark_lightness = g_dark_l.round().clamp(10.0, 92.0) as u8;
             }
         }
     }
@@ -3145,6 +3187,21 @@ fn color_settings_ui(
     shift_color_picker(ui, "Intonation", &mut colors.pitch_shift, snapshot, palette, dark);
     shift_color_picker(ui, "On'yomi", &mut colors.onyomi_shift, snapshot, palette, dark);
     shift_color_picker(ui, "Marker", &mut colors.marker_shift, snapshot, palette, dark);
+}
+
+fn graphics_swatch_strip(ui: &mut Ui, snapshot: ColorSettings, palette: Palette, dark: bool) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let old_spacing = ui.spacing().item_spacing.x;
+        ui.spacing_mut().item_spacing.x = 3.0;
+        for hue in [0u16, 60, 150, 210, 270, 300].into_iter().rev() {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(11.0, 11.0), egui::Sense::hover());
+            if ui.is_rect_visible(rect) {
+                ui.painter().rect_filled(rect, 2.0, snapshot.semantic_color(hue, dark));
+                ui.painter().rect_stroke(rect, 2.0, egui::Stroke::new(1.0, palette.separator), egui::StrokeKind::Inside);
+            }
+        }
+        ui.spacing_mut().item_spacing.x = old_spacing;
+    });
 }
 
 fn shift_color_picker(
@@ -3401,8 +3458,6 @@ fn show_inspect_tooltip(ctx: &egui::Context, finger: egui::Pos2, text: String) {
         .show(ctx, |ui| egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(text)));
 }
 
-const SRS_RELEARN_DONE_RED: Color32 = Color32::from_rgb(0xE0, 0x4F, 0x5F);
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct DoneToday {
     /// Distinct cards already reviewed today.
@@ -3419,18 +3474,19 @@ impl DoneToday {
     }
 }
 
-/// Remaining `(scheduled, cards, extra, relearn)` on `today` after excluding `active_relearning` already counted in `done_today.cards`.
-fn day0_remaining(d0: srs::ForecastDay, done_today: DoneToday) -> (usize, usize, usize, usize) {
+/// Remaining `(scheduled, recurring, new_cards, total_cards, relearn)` on `today` after excluding `active_relearning` already counted in `done_today.cards`.
+fn day0_remaining(d0: srs::ForecastDay, done_today: DoneToday) -> (usize, usize, usize, usize, usize) {
     let rem_sched = d0.scheduled.saturating_sub(done_today.active_relearning);
-    let rem_cards = d0.projected_total().saturating_sub(done_today.active_relearning);
-    let rem_extra = rem_cards.saturating_sub(rem_sched);
+    let rem_recurring = d0.projected_recurring();
+    let rem_new = d0.projected_new;
+    let rem_cards = rem_sched + rem_recurring + rem_new;
     let rem_relearn = d0.projected_swipes.saturating_sub(rem_cards);
-    (rem_sched, rem_cards, rem_extra, rem_relearn)
+    (rem_sched, rem_recurring, rem_new, rem_cards, rem_relearn)
 }
 
 fn day_totals(d: srs::ForecastDay, day: usize, done_today: DoneToday) -> (usize, usize) {
     if day == 0 {
-        let (_, rem_cards, _, _) = day0_remaining(d, done_today);
+        let (_, _, _, rem_cards, _) = day0_remaining(d, done_today);
         (done_today.cards + rem_cards, done_today.total_swipes() + d.projected_swipes)
     } else {
         (d.projected_total(), d.projected_swipes)
@@ -3476,13 +3532,23 @@ fn srs_day_tooltip(forecast: &[srs::ForecastDay], done_today: DoneToday, today: 
             )
         };
         let rem_lines = if d.projected_swipes > 0 {
-            let (_, rem_cards, _, _) = day0_remaining(d, done_today);
-            format!(
-                "Remaining scheduled: {}\nRemaining projected: ~{} cards · ~{} swipes",
-                format_count(&(d.scheduled as f64)),
-                format_count(&(rem_cards as f64)),
-                format_count(&(d.projected_swipes as f64)),
-            )
+            let (_, _, rem_new, rem_cards, _) = day0_remaining(d, done_today);
+            if rem_new > 0 {
+                format!(
+                    "Remaining scheduled: {}\nRemaining projected: ~{} cards (+{} new) · ~{} swipes",
+                    format_count(&(d.scheduled as f64)),
+                    format_count(&(rem_cards as f64)),
+                    format_count(&(rem_new as f64)),
+                    format_count(&(d.projected_swipes as f64)),
+                )
+            } else {
+                format!(
+                    "Remaining scheduled: {}\nRemaining projected: ~{} cards · ~{} swipes",
+                    format_count(&(d.scheduled as f64)),
+                    format_count(&(rem_cards as f64)),
+                    format_count(&(d.projected_swipes as f64)),
+                )
+            }
         } else {
             "Remaining today: 0".to_string()
         };
@@ -3549,28 +3615,30 @@ fn srs_forecast_plot(
 ) -> DrawnSrsPlot {
     let days = forecast.len().max(1);
     let sched_sum: usize = forecast.iter().map(|d| d.scheduled).sum();
+    let new_sum: usize = forecast.iter().map(|d| d.projected_new).sum();
     let (cards_sum, swipes_sum, max_swipes) =
         forecast.iter().enumerate().fold((0usize, 0usize, 0usize), |(c_acc, s_acc, max_s), (i, &d)| {
             let (c, s) = day_totals(d, i, done_today);
             (c_acc + c, s_acc + s, max_s.max(s))
         });
     let cards_avg = cards_sum as f64 / days as f64;
+    let new_avg = new_sum as f64 / days as f64;
     let swipes_avg = swipes_sum as f64 / days as f64;
     let due_today = forecast.first().map_or(0, |d| d.scheduled);
-    let wide = ui.available_width() > 780.0;
+    let wide = ui.available_width() > 860.0;
 
     let proj_fill = Color32::from_rgba_unmultiplied(palette.blue.r(), palette.blue.g(), palette.blue.b(), 85);
     let proj_stroke = egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(palette.blue.r(), palette.blue.g(), palette.blue.b(), 150));
     let proj_swatch = Color32::from_rgba_unmultiplied(palette.blue.r(), palette.blue.g(), palette.blue.b(), 130);
-    let relearn_fill = Color32::from_rgba_unmultiplied(palette.orange.r(), palette.orange.g(), palette.orange.b(), 105);
-    let relearn_stroke = egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(palette.orange.r(), palette.orange.g(), palette.orange.b(), 175));
-    let relearn_swatch = Color32::from_rgba_unmultiplied(palette.orange.r(), palette.orange.g(), palette.orange.b(), 165);
+    let new_fill = Color32::from_rgba_unmultiplied(palette.purple.r(), palette.purple.g(), palette.purple.b(), 85);
+    let new_stroke = egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(palette.purple.r(), palette.purple.g(), palette.purple.b(), 155));
+    let new_swatch = Color32::from_rgba_unmultiplied(palette.purple.r(), palette.purple.g(), palette.purple.b(), 155);
+    let relearn_fill = Color32::from_rgba_unmultiplied(palette.red.r(), palette.red.g(), palette.red.b(), 95);
+    let relearn_stroke = egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(palette.red.r(), palette.red.g(), palette.red.b(), 165));
+    let relearn_swatch = Color32::from_rgba_unmultiplied(palette.red.r(), palette.red.g(), palette.red.b(), 165);
     let done_cards_fill = Color32::from_rgba_unmultiplied(palette.green.r(), palette.green.g(), palette.green.b(), 85);
     let done_cards_stroke = egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(palette.green.r(), palette.green.g(), palette.green.b(), 150));
     let done_cards_swatch = Color32::from_rgba_unmultiplied(palette.green.r(), palette.green.g(), palette.green.b(), 145);
-    let done_relearn_fill = Color32::from_rgba_unmultiplied(SRS_RELEARN_DONE_RED.r(), SRS_RELEARN_DONE_RED.g(), SRS_RELEARN_DONE_RED.b(), 95);
-    let done_relearn_stroke = egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(SRS_RELEARN_DONE_RED.r(), SRS_RELEARN_DONE_RED.g(), SRS_RELEARN_DONE_RED.b(), 165));
-    let done_relearn_swatch = Color32::from_rgba_unmultiplied(SRS_RELEARN_DONE_RED.r(), SRS_RELEARN_DONE_RED.g(), SRS_RELEARN_DONE_RED.b(), 165);
 
     let summary_job = if total_cards == 0 && swipes_sum == 0 {
         small_colored_job(ui, &[("No cards yet · start flashcards or import reviews.jsonl", palette.secondary_text)])
@@ -3580,7 +3648,7 @@ fn srs_forecast_plot(
             parts.push(("■".into(), done_cards_swatch));
             parts.push((format!(" Today {} ", format_count(&(done_today.cards as f64))), palette.secondary_text));
             if done_today.relearn_swipes > 0 {
-                parts.push(("■".into(), done_relearn_swatch));
+                parts.push(("■".into(), relearn_swatch));
                 parts.push((format!(" +{}", format_count(&(done_today.relearn_swipes as f64))), palette.secondary_text));
             }
             if due_today > 0 {
@@ -3592,6 +3660,13 @@ fn srs_forecast_plot(
         parts.push((format!(" Scheduled {} · ", format_count(&(sched_sum as f64))), palette.secondary_text));
         parts.push(("■".into(), proj_swatch));
         parts.push((format!(" Cards ~{}/day · ", format_count(&cards_avg.round())), palette.secondary_text));
+        let new_rate = if new_sum > 0 && new_avg < 0.5 {
+            "<1".to_string()
+        } else {
+            format_count(&new_avg.round())
+        };
+        parts.push(("■".into(), new_swatch));
+        parts.push((format!(" New ~{new_rate}/day · "), palette.secondary_text));
         parts.push(("■".into(), relearn_swatch));
         let tail = if done_today.total_swipes() == 0 {
             format!(
@@ -3616,8 +3691,9 @@ fn srs_forecast_plot(
         ui.label(RichText::new("Incoming SRS reviews").strong()).on_hover_text(format!(
             "Today (done): light green = cards reviewed, light red = re-learning swipes\n\
              Solid blue: cards already scheduled due each day (today includes remaining overdue and relearning)\n\
-             Light blue: FSRS-6 projected additional cards (recurring follow-ups and daily new-card quota)\n\
-             Light orange: expected same-day re-learning swipes (full bar = expected total effective reviews)\n\
+             Light blue: FSRS-6 projected recurring reviews\n\
+             Light purple: expected new words (from the damped daily quota)\n\
+             Light red: expected same-day re-learning swipes (due lapses + new words; full bar = expected total swipes)\n\
              Dashed line: daily review budget ({})",
             format_count(&(daily_budget as f64))
         ));
@@ -3661,21 +3737,22 @@ fn srs_forecast_plot(
             Bar::new(0.0, done_today.relearn_swipes as f64)
                 .base_offset(done_today.cards as f64)
                 .width(0.72)
-                .fill(done_relearn_fill)
-                .stroke(done_relearn_stroke)
+                .fill(relearn_fill)
+                .stroke(relearn_stroke)
         })
         .into_iter()
         .collect();
 
     let mut scheduled_bars = Vec::with_capacity(forecast.len());
     let mut projected_bars = Vec::with_capacity(forecast.len());
+    let mut new_bars = Vec::with_capacity(forecast.len());
     let mut relearn_bars = Vec::with_capacity(forecast.len());
     for (i, &d) in forecast.iter().enumerate() {
-        let (base, sched, extra, relearn) = if i == 0 {
-            let (rem_sched, _, rem_extra, rem_relearn) = day0_remaining(d, done_today);
-            (done_today.total_swipes() as f64, rem_sched, rem_extra, rem_relearn)
+        let (base, sched, recurring, new_cards, relearn) = if i == 0 {
+            let (rem_sched, rem_recurring, rem_new, _, rem_relearn) = day0_remaining(d, done_today);
+            (done_today.total_swipes() as f64, rem_sched, rem_recurring, rem_new, rem_relearn)
         } else {
-            (0.0, d.scheduled, d.projected_extra(), d.projected_relearn())
+            (0.0, d.scheduled, d.projected_recurring(), d.projected_new, d.projected_relearn())
         };
         if sched > 0 {
             scheduled_bars.push(
@@ -3685,19 +3762,28 @@ fn srs_forecast_plot(
                     .fill(palette.blue),
             );
         }
-        if extra > 0 {
+        if recurring > 0 {
             projected_bars.push(
-                Bar::new(i as f64, extra as f64)
+                Bar::new(i as f64, recurring as f64)
                     .base_offset(base + sched as f64)
                     .width(0.72)
                     .fill(proj_fill)
                     .stroke(proj_stroke),
             );
         }
+        if new_cards > 0 {
+            new_bars.push(
+                Bar::new(i as f64, new_cards as f64)
+                    .base_offset(base + (sched + recurring) as f64)
+                    .width(0.72)
+                    .fill(new_fill)
+                    .stroke(new_stroke),
+            );
+        }
         if relearn > 0 {
             relearn_bars.push(
                 Bar::new(i as f64, relearn as f64)
-                    .base_offset(base + (sched + extra) as f64)
+                    .base_offset(base + (sched + recurring + new_cards) as f64)
                     .width(0.72)
                     .fill(relearn_fill)
                     .stroke(relearn_stroke),
@@ -3706,9 +3792,10 @@ fn srs_forecast_plot(
     }
 
     let done_cards_chart = BarChart::new("Reviewed today", done_cards_bars).color(done_cards_swatch);
-    let done_relearn_chart = BarChart::new("Re-learning today", done_relearn_bars).color(done_relearn_swatch);
+    let done_relearn_chart = BarChart::new("Re-learning today", done_relearn_bars).color(relearn_swatch);
     let scheduled_chart = BarChart::new("Scheduled reviews", scheduled_bars).color(palette.blue);
-    let projected_chart = BarChart::new("Projected cards", projected_bars).color(proj_swatch);
+    let projected_chart = BarChart::new("Projected recurring reviews", projected_bars).color(proj_swatch);
+    let new_chart = BarChart::new("Projected new words", new_bars).color(new_swatch);
     let relearn_chart = BarChart::new("Projected re-learning swipes", relearn_bars).color(relearn_swatch);
     let forecast_for_hover = forecast.to_vec();
     let x_ticks = (ui.available_width() as f64 / 64.0).clamp(4.0, 10.0);
@@ -3774,6 +3861,7 @@ fn srs_forecast_plot(
         plot_ui.bar_chart(done_relearn_chart);
         plot_ui.bar_chart(scheduled_chart);
         plot_ui.bar_chart(projected_chart);
+        plot_ui.bar_chart(new_chart);
         plot_ui.bar_chart(relearn_chart);
         finger
             .filter(|&p| plot_ui.response().rect.contains(p))
@@ -4491,6 +4579,7 @@ mod tests {
         state.colors.light_mode = LightnessMode::Separate;
         state.colors.hue = 90;
         state.colors.contrast_split = 12;
+        state.colors.graphics_contrast_split = -8;
         state.colors.bg_light = 92;
         state.colors.bg_dark = 22;
         state.colors.pitch_shift = 120;
@@ -4518,7 +4607,7 @@ mod tests {
             });
         });
         out.textures_delta.clear();
-        assert_eq!(rects.len(), 4, "expected 4 numeric input rects in symmetric mode (saturation, d, bg_light, bg_dark)");
+        assert_eq!(rects.len(), 5, "expected 5 numeric input rects in symmetric mode (saturation, text d, graphics d, bg_light, bg_dark)");
         assert!(rects.iter().all(|&(_, decimal)| !decimal));
 
         let mut sep_colors = ColorSettings { light_mode: LightnessMode::Separate, ..ColorSettings::default() };
@@ -4529,7 +4618,7 @@ mod tests {
             });
         });
         out.textures_delta.clear();
-        assert_eq!(sep_rects.len(), 5, "expected 5 numeric input rects in separate mode (saturation, light L, dark L, bg_light, bg_dark)");
+        assert_eq!(sep_rects.len(), 7, "expected 7 numeric input rects in separate mode (saturation, text light/dark L, graphics light/dark L, bg_light, bg_dark)");
         assert!(sep_rects.iter().all(|&(_, decimal)| !decimal));
     }
 
@@ -4561,6 +4650,12 @@ mod tests {
 
         let next_tip = srs_day_tooltip(&with_done, done, today, 1);
         assert!(next_tip.contains("Cumulative: 8 scheduled · ~170 cards · ~219 swipes"));
+
+        let mut mid_session = sample.clone();
+        mid_session[0] = srs::ForecastDay { scheduled: 3, projected_reviews: 3, projected_new: 4, projected_swipes: 10 };
+        let mid_tip = srs_day_tooltip(&mid_session, done, today, 0);
+        assert!(mid_tip.contains("Remaining scheduled: 3"));
+        assert!(mid_tip.contains("Remaining projected: ~7 cards (+4 new) · ~10 swipes"));
 
         for days in srs::CHART_DAY_OPTIONS {
             for d_today in [DoneToday::default(), done] {

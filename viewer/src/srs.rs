@@ -519,9 +519,9 @@ impl ForecastDay {
         self.projected_reviews + self.projected_new
     }
 
-    /// Projected cards above what is already scheduled (`projected_total - scheduled`).
-    pub fn projected_extra(&self) -> usize {
-        self.projected_total().saturating_sub(self.scheduled)
+    /// Projected recurring review cards above what is already scheduled (`projected_reviews - scheduled`).
+    pub fn projected_recurring(&self) -> usize {
+        self.projected_reviews.saturating_sub(self.scheduled)
     }
 
     /// Projected same-day re-learning swipes above unique cards (`projected_swipes - projected_total`).

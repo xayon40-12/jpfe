@@ -54,8 +54,11 @@ pub struct ColorSettings {
     pub hue: u16,
     pub saturation: u8,
     pub contrast_split: u8,
+    pub graphics_contrast_split: i8,
     pub light_lightness: u8,
     pub dark_lightness: u8,
+    pub graphics_light_lightness: u8,
+    pub graphics_dark_lightness: u8,
     pub bg_light: u8,
     pub bg_dark: u8,
     pub grammar_shift: u16,
@@ -74,8 +77,11 @@ impl Default for ColorSettings {
             hue: 270,
             saturation: 85,
             contrast_split: 9,
+            graphics_contrast_split: 0,
             light_lightness: 49,
             dark_lightness: 67,
+            graphics_light_lightness: 58,
+            graphics_dark_lightness: 58,
             bg_light: 100,
             bg_dark: 16,
             grammar_shift: 330,
@@ -101,8 +107,11 @@ impl ColorSettings {
             hue: snap_shift(self.hue),
             saturation: self.saturation.min(100),
             contrast_split: self.contrast_split.min(35),
+            graphics_contrast_split: self.graphics_contrast_split.clamp(-35, 35),
             light_lightness: self.light_lightness.clamp(10, 75),
             dark_lightness: self.dark_lightness.clamp(35, 92),
+            graphics_light_lightness: self.graphics_light_lightness.clamp(10, 92),
+            graphics_dark_lightness: self.graphics_dark_lightness.clamp(10, 92),
             bg_light: self.bg_light.clamp(70, 100),
             bg_dark: self.bg_dark.min(45),
             grammar_shift: snap_shift(self.grammar_shift),
@@ -152,6 +161,20 @@ impl ColorSettings {
         }
     }
 
+    pub fn effective_graphics_lightness(self, dark: bool) -> u8 {
+        let c = self.clamped();
+        match c.light_mode {
+            LightnessMode::Symmetric => {
+                let mid = i16::from(c.mid_lightness());
+                let split = i16::from(c.graphics_contrast_split);
+                (if dark { mid + split } else { mid - split }).clamp(0, 100) as u8
+            }
+            LightnessMode::Separate => {
+                if dark { c.graphics_dark_lightness } else { c.graphics_light_lightness }
+            }
+        }
+    }
+
     pub fn neutral(self, l_pct: i16) -> Color32 {
         color_to_color32(0, 0, l_pct.clamp(0, 100) as u8, self.space)
     }
@@ -164,6 +187,17 @@ impl ColorSettings {
     pub fn swatch_color(self, hue: u16, dark: bool) -> Color32 {
         let c = self.clamped();
         color_to_color32(hue % 360, c.saturation, c.effective_lightness(dark), c.space)
+    }
+
+    /// Semantic color at `okhsl_hue` on the 30-degree OKHSL grid, adapting to the active color space,
+    /// saturation, and light/dark perceptual graphics lightness.
+    pub fn semantic_color(self, okhsl_hue: u16, dark: bool) -> Color32 {
+        let c = self.clamped();
+        let hue = match c.space {
+            ColorSpace::Okhsl => okhsl_hue % 360,
+            ColorSpace::Hsl => (okhsl_hue + 330) % 360,
+        };
+        color_to_color32(hue, c.saturation, c.effective_graphics_lightness(dark), c.space)
     }
 }
 
@@ -420,6 +454,7 @@ pub struct Palette {
     pub separator: Color32,
     pub secondary_text: Color32,
     pub accent: Color32,
+    pub red: Color32,
     pub orange: Color32,
     pub blue: Color32,
     pub teal: Color32,
@@ -471,11 +506,12 @@ const LIGHT: Palette = Palette {
     separator: Color32::from_rgb(0xDC, 0xDC, 0xE0),
     secondary_text: Color32::from_rgb(0x6E, 0x6E, 0x73),
     accent: Color32::from_rgb(0x00, 0x7A, 0xFF),
-    orange: Color32::from_rgb(0xFF, 0x95, 0x00),
-    blue: Color32::from_rgb(0x00, 0x7A, 0xFF),
-    teal: Color32::from_rgb(0x30, 0xB0, 0xC7),
-    purple: Color32::from_rgb(0xAF, 0x52, 0xDE),
-    green: Color32::from_rgb(0x34, 0xC7, 0x59),
+    red: Color32::from_rgb(0xE9, 0x40, 0x86),
+    orange: Color32::from_rgb(0xC7, 0x74, 0x20),
+    blue: Color32::from_rgb(0x65, 0x82, 0xF0),
+    teal: Color32::from_rgb(0x23, 0x9C, 0xAE),
+    purple: Color32::from_rgb(0xA1, 0x66, 0xF2),
+    green: Color32::from_rgb(0x41, 0xA2, 0x5D),
     reading: Color32::from_rgb(0x8C, 0x44, 0xE1),
     pitch: Color32::from_rgb(0xB8, 0x29, 0xB2),
     grammar: Color32::from_rgb(0x1C, 0x7C, 0xB3),
@@ -506,11 +542,12 @@ const DARK: Palette = Palette {
     separator: Color32::from_rgb(0x35, 0x35, 0x35),
     secondary_text: Color32::from_rgb(0x98, 0x98, 0x9D),
     accent: Color32::from_rgb(0x0A, 0x84, 0xFF),
-    orange: Color32::from_rgb(0xFF, 0x9F, 0x0A),
-    blue: Color32::from_rgb(0x0A, 0x84, 0xFF),
-    teal: Color32::from_rgb(0x40, 0xC8, 0xE0),
-    purple: Color32::from_rgb(0xBF, 0x5A, 0xF2),
-    green: Color32::from_rgb(0x30, 0xD1, 0x58),
+    red: Color32::from_rgb(0xE9, 0x40, 0x86),
+    orange: Color32::from_rgb(0xC7, 0x74, 0x20),
+    blue: Color32::from_rgb(0x65, 0x82, 0xF0),
+    teal: Color32::from_rgb(0x23, 0x9C, 0xAE),
+    purple: Color32::from_rgb(0xA1, 0x66, 0xF2),
+    green: Color32::from_rgb(0x41, 0xA2, 0x5D),
     reading: Color32::from_rgb(0xB4, 0x89, 0xF8),
     pitch: Color32::from_rgb(0xE5, 0x6E, 0xDD),
     grammar: Color32::from_rgb(0x47, 0xAD, 0xED),
@@ -557,6 +594,12 @@ impl Palette {
             palette.sidebar = c.neutral(bg - 5);
             palette.separator = c.neutral(bg - 12);
         }
+        palette.red = c.semantic_color(0, dark);
+        palette.orange = c.semantic_color(60, dark);
+        palette.green = c.semantic_color(150, dark);
+        palette.teal = c.semantic_color(210, dark);
+        palette.blue = c.semantic_color(270, dark);
+        palette.purple = c.semantic_color(300, dark);
         palette.grammar = c.color(c.grammar_shift, dark);
         palette.link = c.color(c.accent_shift, dark);
         palette.reading = c.color(c.reading_shift, dark);
@@ -692,6 +735,8 @@ mod tests {
         assert_eq!(c.light_mode, LightnessMode::Symmetric);
         assert_eq!(c.mid_lightness(), 58);
         assert_eq!((c.effective_lightness(false), c.effective_lightness(true)), (49, 67));
+        assert_eq!(c.graphics_contrast_split, 0);
+        assert_eq!((c.effective_graphics_lightness(false), c.effective_graphics_lightness(true)), (58, 58));
         assert_eq!(hex_string(c.neutral(i16::from(c.bg_light))), "#FFFFFF");
         assert_eq!(hex_string(c.neutral(i16::from(c.bg_dark))), "#252525");
         assert_eq!(hex_string(c.color(c.grammar_shift, false)), "#1C7CB3");
@@ -728,8 +773,11 @@ mod tests {
             hue: 394,
             saturation: 120,
             contrast_split: 90,
+            graphics_contrast_split: -90,
             light_lightness: 5,
             dark_lightness: 99,
+            graphics_light_lightness: 5,
+            graphics_dark_lightness: 99,
             bg_light: 40,
             bg_dark: 90,
             grammar_shift: 214,
@@ -743,8 +791,11 @@ mod tests {
         assert_eq!(dirty.hue, 30);
         assert_eq!(dirty.saturation, 100);
         assert_eq!(dirty.contrast_split, 35);
+        assert_eq!(dirty.graphics_contrast_split, -35);
         assert_eq!(dirty.light_lightness, 10);
         assert_eq!(dirty.dark_lightness, 92);
+        assert_eq!(dirty.graphics_light_lightness, 10);
+        assert_eq!(dirty.graphics_dark_lightness, 92);
         assert_eq!(dirty.bg_light, 70);
         assert_eq!(dirty.bg_dark, 45);
         assert_eq!(dirty.grammar_shift, 210);
@@ -753,6 +804,14 @@ mod tests {
         assert_eq!(dirty.pitch_shift, 300);
         assert_eq!(dirty.onyomi_shift, 330);
         assert_eq!(dirty.marker_shift, 0);
+
+        let pos_dirty = ColorSettings { graphics_contrast_split: 90, ..ColorSettings::default() }.clamped();
+        assert_eq!(pos_dirty.graphics_contrast_split, 35);
+
+        let neg_split = ColorSettings { graphics_contrast_split: -10, ..ColorSettings::default() };
+        assert_eq!((neg_split.effective_graphics_lightness(false), neg_split.effective_graphics_lightness(true)), (68, 48));
+        let pos_split = ColorSettings { graphics_contrast_split: 10, ..ColorSettings::default() };
+        assert_eq!((pos_split.effective_graphics_lightness(false), pos_split.effective_graphics_lightness(true)), (48, 68));
     }
 
     #[test]
@@ -776,5 +835,36 @@ mod tests {
         settings.hue = 0;
         settings.set_space(ColorSpace::Hsl);
         assert_eq!(settings.hue, 330);
+    }
+
+    #[test]
+    fn chart_palette_uses_30_degree_okhsl_wheel() {
+        let light = Palette::for_theme(&Visuals::light(), ColorSettings::default());
+        assert_eq!(hex_string(light.accent), "#007AFF");
+        assert_eq!(hex_string(light.red), "#E94086");
+        assert_eq!(hex_string(light.orange), "#C77420");
+        assert_eq!(hex_string(light.green), "#41A25D");
+        assert_eq!(hex_string(light.teal), "#239CAE");
+        assert_eq!(hex_string(light.blue), "#6582F0");
+        assert_eq!(hex_string(light.purple), "#A166F2");
+
+        let dark = Palette::for_theme(&Visuals::dark(), ColorSettings::default());
+        assert_eq!(hex_string(dark.accent), "#0A84FF");
+        assert_eq!(hex_string(dark.red), "#E94086");
+        assert_eq!(hex_string(dark.orange), "#C77420");
+        assert_eq!(hex_string(dark.green), "#41A25D");
+        assert_eq!(hex_string(dark.teal), "#239CAE");
+        assert_eq!(hex_string(dark.blue), "#6582F0");
+        assert_eq!(hex_string(dark.purple), "#A166F2");
+
+        let neg = ColorSettings { graphics_contrast_split: -10, ..ColorSettings::default() };
+        let light_bright = Palette::for_theme(&Visuals::light(), neg);
+        let dark_dim = Palette::for_theme(&Visuals::dark(), neg);
+        let lum = |c: Color32| u16::from(c.r()) + u16::from(c.g()) + u16::from(c.b());
+        assert!(lum(light_bright.blue) > lum(light.blue));
+        assert!(lum(dark_dim.blue) < lum(dark.blue));
+        assert_eq!(light_bright.reading, light.reading);
+        assert_eq!(light_bright.grammar, light.grammar);
+        assert_eq!(dark_dim.reading, dark.reading);
     }
 }
