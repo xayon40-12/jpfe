@@ -190,6 +190,7 @@ pub struct ViewerApp {
     reviews_import_status: Option<String>,
     srs_forecast_days: usize,
     srs_states_cache: Option<(u64, u64, HashMap<String, srs::CardState>)>,
+    srs_forecast_cache: Option<(ForecastCacheKey, Vec<srs::ForecastDay>)>,
     srs_accuracy_days: usize,
     srs_accuracy_cache: Option<(u64, u64, usize, Vec<srs::DailyReviewAccuracy>)>,
     alpha_checked: bool,
@@ -312,6 +313,20 @@ struct StatsKey {
     learned: Vec<Option<usize>>,
 }
 
+#[derive(PartialEq, Eq)]
+struct ForecastCacheKey {
+    reviews_version: u64,
+    today: u64,
+    days: usize,
+    target_retention_bits: u64,
+    daily_budget: usize,
+    max_new_per_day: usize,
+    alpha_bits: u64,
+    books_generation: u64,
+    learned: Vec<Option<usize>>,
+    has_lookup: bool,
+}
+
 impl ViewerApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::apply(&cc.egui_ctx);
@@ -360,6 +375,7 @@ impl ViewerApp {
             reviews_import_status: None,
             srs_forecast_days: srs::DEFAULT_CHART_DAYS,
             srs_states_cache: None,
+            srs_forecast_cache: None,
             srs_accuracy_days: srs::DEFAULT_CHART_DAYS,
             srs_accuracy_cache: None,
             alpha_checked: false,
@@ -1102,6 +1118,59 @@ impl ViewerApp {
             self.srs_accuracy_cache = Some((key.0, key.1, key.2, series));
         }
         &self.srs_accuracy_cache.as_ref().unwrap().3
+    }
+
+    fn available_new_srs_cards(&self, states: &HashMap<String, srs::CardState>, max_needed: usize) -> usize {
+        if self.books.is_empty() || max_needed == 0 {
+            return 0;
+        }
+        let deleted = srs::deleted_words(&self.reviews);
+        let known_elsewhere: HashSet<&str> = self.books.iter().flat_map(|b| b.learned_words()).collect();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for book in &self.books {
+            let start = book.learned.map_or(0, |p| p + 1);
+            for chapter_words in book.words.get(start..).into_iter().flatten() {
+                for w in chapter_words {
+                    let key = w.as_str();
+                    if deleted.contains(key) || states.contains_key(key) || known_elsewhere.contains(key) {
+                        continue;
+                    }
+                    if let Some(lookup) = &self.lookup {
+                        if !lookup.words.contains(jpfe::tokenizer::base_word_of_key(key)) {
+                            continue;
+                        }
+                    }
+                    if seen.insert(key) && seen.len() >= max_needed {
+                        return seen.len();
+                    }
+                }
+            }
+        }
+        seen.len()
+    }
+
+    fn srs_forecast(&mut self, today: u64, days: usize) -> &[srs::ForecastDay] {
+        let clamped = self.srs_settings.clamped();
+        let key = ForecastCacheKey {
+            reviews_version: self.reviews_version,
+            today,
+            days,
+            target_retention_bits: clamped.target_retention.to_bits(),
+            daily_budget: clamped.daily_budget,
+            max_new_per_day: clamped.max_new_per_day,
+            alpha_bits: clamped.alpha.to_bits(),
+            books_generation: self.generation,
+            learned: self.books.iter().map(|b| b.learned).collect(),
+            has_lookup: self.lookup.is_some(),
+        };
+        if self.srs_forecast_cache.as_ref().is_none_or(|(k, _)| *k != key) {
+            let _ = self.srs_states();
+            let states = &self.srs_states_cache.as_ref().unwrap().2;
+            let available_new = self.available_new_srs_cards(states, days.saturating_mul(clamped.max_new_per_day));
+            let series = srs::forecast_incoming_reviews(states, today, days, &clamped, available_new);
+            self.srs_forecast_cache = Some((key, series));
+        }
+        &self.srs_forecast_cache.as_ref().unwrap().1
     }
 
     fn import_reviews(&mut self, ctx: &egui::Context, name: &str, bytes: &[u8]) {
@@ -2411,18 +2480,33 @@ impl ViewerApp {
         if !self.books.is_empty() || !self.reviews.is_empty() {
             let today = srs::study_day(crate::state::now_millis());
             let mut forecast_days = self.srs_forecast_days;
-            let (counts, total_cards) = {
+            let mut accuracy_days = self.srs_accuracy_days;
+            let accuracy = self.srs_daily_accuracy(today, accuracy_days).to_vec();
+            let (total_cards, active_relearning) = {
                 let states = self.srs_states();
-                (srs::incoming_reviews_by_day(states, today, forecast_days), states.len())
+                (
+                    states.len(),
+                    states.values().filter(|c| c.relearning && c.last_day == today).count(),
+                )
             };
+            let today_acc = accuracy.last().filter(|d| d.day == today).copied().unwrap_or_default();
+            let done_today = DoneToday {
+                cards: today_acc.unique_cards,
+                relearn_swipes: today_acc.total_reviews.saturating_sub(today_acc.unique_cards),
+                active_relearning,
+            };
+            let daily_budget = self.srs_settings.clamped().daily_budget;
+            let forecast = self.srs_forecast(today, forecast_days).to_vec();
             let prev_inspected_srs = finger.and(self.inspected_srs_day);
             theme::card(palette).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let drawn = srs_forecast_plot(
                     ui,
-                    &counts,
+                    &forecast,
+                    done_today,
                     today,
                     total_cards,
+                    daily_budget,
                     &mut forecast_days,
                     MIN_PLOT_HEIGHT,
                     palette,
@@ -2434,14 +2518,12 @@ impl ViewerApp {
             });
             self.srs_forecast_days = forecast_days;
             if let Some(day) = inspected_srs_day {
-                srs_tooltip = Some(srs_day_tooltip(&counts, today, day));
+                srs_tooltip = Some(srs_day_tooltip(&forecast, done_today, today, day));
             }
             ui.add_space(6.0);
 
-            let mut accuracy_days = self.srs_accuracy_days;
             let target_retention = self.srs_settings.clamped().target_retention;
             let prev_inspected_accuracy = finger.and(self.inspected_accuracy_day);
-            let accuracy = self.srs_daily_accuracy(today, accuracy_days).to_vec();
             theme::card(palette).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let drawn = srs_accuracy_plot(
@@ -3319,58 +3401,226 @@ fn show_inspect_tooltip(ctx: &egui::Context, finger: egui::Pos2, text: String) {
         .show(ctx, |ui| egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(text)));
 }
 
-fn srs_day_tooltip(counts: &[usize], today: u64, day: usize) -> String {
-    let due = counts.get(day).copied().unwrap_or(0);
-    let cum: usize = counts.iter().take(day + 1).sum();
+const SRS_RELEARN_DONE_RED: Color32 = Color32::from_rgb(0xE0, 0x4F, 0x5F);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DoneToday {
+    /// Distinct cards already reviewed today.
+    cards: usize,
+    /// Same-day re-learning swipes already done today (`total_reviews - unique_cards`).
+    relearn_swipes: usize,
+    /// Cards currently still in `relearning` that were already reviewed today.
+    active_relearning: usize,
+}
+
+impl DoneToday {
+    fn total_swipes(self) -> usize {
+        self.cards + self.relearn_swipes
+    }
+}
+
+/// Remaining `(scheduled, cards, extra, relearn)` on `today` after excluding `active_relearning` already counted in `done_today.cards`.
+fn day0_remaining(d0: srs::ForecastDay, done_today: DoneToday) -> (usize, usize, usize, usize) {
+    let rem_sched = d0.scheduled.saturating_sub(done_today.active_relearning);
+    let rem_cards = d0.projected_total().saturating_sub(done_today.active_relearning);
+    let rem_extra = rem_cards.saturating_sub(rem_sched);
+    let rem_relearn = d0.projected_swipes.saturating_sub(rem_cards);
+    (rem_sched, rem_cards, rem_extra, rem_relearn)
+}
+
+fn day_totals(d: srs::ForecastDay, day: usize, done_today: DoneToday) -> (usize, usize) {
+    if day == 0 {
+        let (_, rem_cards, _, _) = day0_remaining(d, done_today);
+        (done_today.cards + rem_cards, done_today.total_swipes() + d.projected_swipes)
+    } else {
+        (d.projected_total(), d.projected_swipes)
+    }
+}
+
+fn small_colored_job(ui: &Ui, parts: &[(&str, Color32)]) -> egui::text::LayoutJob {
+    let font_id = egui::TextStyle::Small.resolve(ui.style());
+    let mut job = egui::text::LayoutJob::default();
+    for &(text, color) in parts {
+        job.append(text, 0.0, egui::TextFormat { font_id: font_id.clone(), color, ..Default::default() });
+    }
+    job
+}
+
+fn srs_day_tooltip(forecast: &[srs::ForecastDay], done_today: DoneToday, today: u64, day: usize) -> String {
+    let d = forecast.get(day).copied().unwrap_or_default();
+    let cum_sched: usize = forecast.iter().take(day + 1).map(|x| x.scheduled).sum();
+    let (cum_cards, cum_swipes) = forecast.iter().enumerate().take(day + 1).fold((0usize, 0usize), |(c_acc, s_acc), (i, &x)| {
+        let (c, s) = day_totals(x, i, done_today);
+        (c_acc + c, s_acc + s)
+    });
     let date = srs::format_study_day_short(today + day as u64);
     let label = if day == 0 {
         format!("Today ({date})")
     } else {
         format!("+{day}d ({date})")
     };
+
+    if day == 0 && done_today.total_swipes() > 0 {
+        let done_line = if done_today.relearn_swipes > 0 {
+            format!(
+                "Done today: {} cards · {} swipes (+{} re-learning)",
+                format_count(&(done_today.cards as f64)),
+                format_count(&(done_today.total_swipes() as f64)),
+                format_count(&(done_today.relearn_swipes as f64)),
+            )
+        } else {
+            format!(
+                "Done today: {} cards · {} swipes",
+                format_count(&(done_today.cards as f64)),
+                format_count(&(done_today.total_swipes() as f64)),
+            )
+        };
+        let rem_lines = if d.projected_swipes > 0 {
+            let (_, rem_cards, _, _) = day0_remaining(d, done_today);
+            format!(
+                "Remaining scheduled: {}\nRemaining projected: ~{} cards · ~{} swipes",
+                format_count(&(d.scheduled as f64)),
+                format_count(&(rem_cards as f64)),
+                format_count(&(d.projected_swipes as f64)),
+            )
+        } else {
+            "Remaining today: 0".to_string()
+        };
+        return format!(
+            "{label}\n{done_line}\n{rem_lines}\nCumulative: {} scheduled · ~{} cards · ~{} swipes",
+            format_count(&(cum_sched as f64)),
+            format_count(&(cum_cards as f64)),
+            format_count(&(cum_swipes as f64)),
+        );
+    }
+
+    let recurring = d.projected_reviews.saturating_sub(d.scheduled);
+    let proj_line = match (recurring, d.projected_new) {
+        (r, n) if r > 0 && n > 0 => format!(
+            "Projected cards: ~{} (+{} recurring, +{} new)",
+            format_count(&(d.projected_total() as f64)),
+            format_count(&(r as f64)),
+            format_count(&(n as f64)),
+        ),
+        (r, 0) if r > 0 => format!(
+            "Projected cards: ~{} (+{} recurring)",
+            format_count(&(d.projected_total() as f64)),
+            format_count(&(r as f64)),
+        ),
+        (0, n) if n > 0 => format!(
+            "Projected cards: ~{} (+{} new)",
+            format_count(&(d.projected_total() as f64)),
+            format_count(&(n as f64)),
+        ),
+        _ => format!("Projected cards: ~{}", format_count(&(d.projected_total() as f64))),
+    };
+    let relearn = d.projected_relearn();
+    let swipes_line = if relearn > 0 {
+        format!(
+            "Expected total swipes: ~{} (+{} re-learning)",
+            format_count(&(d.projected_swipes as f64)),
+            format_count(&(relearn as f64)),
+        )
+    } else {
+        format!("Expected total swipes: ~{}", format_count(&(d.projected_swipes as f64)))
+    };
     format!(
-        "{label}\nReviews due: {}\nCumulative: {}",
-        format_count(&(due as f64)),
-        format_count(&(cum as f64))
+        "{label}\nScheduled now: {}\n{proj_line}\n{swipes_line}\nCumulative: {} scheduled · ~{} cards · ~{} swipes",
+        format_count(&(d.scheduled as f64)),
+        format_count(&(cum_sched as f64)),
+        format_count(&(cum_cards as f64)),
+        format_count(&(cum_swipes as f64)),
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn srs_forecast_plot(
     ui: &mut Ui,
-    counts: &[usize],
+    forecast: &[srs::ForecastDay],
+    done_today: DoneToday,
     today: u64,
     total_cards: usize,
+    daily_budget: usize,
     horizon: &mut usize,
     height: f32,
     palette: Palette,
     finger: Option<egui::Pos2>,
     inspected_day: Option<usize>,
 ) -> DrawnSrsPlot {
-    let days = counts.len().max(1);
-    let sum: usize = counts.iter().sum();
-    let max = counts.iter().copied().max().unwrap_or(0);
-    let avg = sum as f64 / days as f64;
-    let due_today = counts.first().copied().unwrap_or(0);
-    let wide = ui.available_width() > 640.0;
-    let summary = if total_cards == 0 {
-        "No cards yet · start flashcards or import reviews.jsonl".to_string()
+    let days = forecast.len().max(1);
+    let sched_sum: usize = forecast.iter().map(|d| d.scheduled).sum();
+    let (cards_sum, swipes_sum, max_swipes) =
+        forecast.iter().enumerate().fold((0usize, 0usize, 0usize), |(c_acc, s_acc, max_s), (i, &d)| {
+            let (c, s) = day_totals(d, i, done_today);
+            (c_acc + c, s_acc + s, max_s.max(s))
+        });
+    let cards_avg = cards_sum as f64 / days as f64;
+    let swipes_avg = swipes_sum as f64 / days as f64;
+    let due_today = forecast.first().map_or(0, |d| d.scheduled);
+    let wide = ui.available_width() > 780.0;
+
+    let proj_fill = Color32::from_rgba_unmultiplied(palette.blue.r(), palette.blue.g(), palette.blue.b(), 85);
+    let proj_stroke = egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(palette.blue.r(), palette.blue.g(), palette.blue.b(), 150));
+    let proj_swatch = Color32::from_rgba_unmultiplied(palette.blue.r(), palette.blue.g(), palette.blue.b(), 130);
+    let relearn_fill = Color32::from_rgba_unmultiplied(palette.orange.r(), palette.orange.g(), palette.orange.b(), 105);
+    let relearn_stroke = egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(palette.orange.r(), palette.orange.g(), palette.orange.b(), 175));
+    let relearn_swatch = Color32::from_rgba_unmultiplied(palette.orange.r(), palette.orange.g(), palette.orange.b(), 165);
+    let done_cards_fill = Color32::from_rgba_unmultiplied(palette.green.r(), palette.green.g(), palette.green.b(), 85);
+    let done_cards_stroke = egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(palette.green.r(), palette.green.g(), palette.green.b(), 150));
+    let done_cards_swatch = Color32::from_rgba_unmultiplied(palette.green.r(), palette.green.g(), palette.green.b(), 145);
+    let done_relearn_fill = Color32::from_rgba_unmultiplied(SRS_RELEARN_DONE_RED.r(), SRS_RELEARN_DONE_RED.g(), SRS_RELEARN_DONE_RED.b(), 95);
+    let done_relearn_stroke = egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(SRS_RELEARN_DONE_RED.r(), SRS_RELEARN_DONE_RED.g(), SRS_RELEARN_DONE_RED.b(), 165));
+    let done_relearn_swatch = Color32::from_rgba_unmultiplied(SRS_RELEARN_DONE_RED.r(), SRS_RELEARN_DONE_RED.g(), SRS_RELEARN_DONE_RED.b(), 165);
+
+    let summary_job = if total_cards == 0 && swipes_sum == 0 {
+        small_colored_job(ui, &[("No cards yet · start flashcards or import reviews.jsonl", palette.secondary_text)])
     } else {
-        format!(
-            "today {} · {}d total {} · avg {}/day · max {} ({} cards)",
-            format_count(&(due_today as f64)),
-            *horizon,
-            format_count(&(sum as f64)),
-            format_count(&avg.round()),
-            format_count(&(max as f64)),
-            format_count(&(total_cards as f64)),
-        )
+        let mut parts: Vec<(String, Color32)> = Vec::new();
+        if done_today.total_swipes() > 0 {
+            parts.push(("■".into(), done_cards_swatch));
+            parts.push((format!(" Today {} ", format_count(&(done_today.cards as f64))), palette.secondary_text));
+            if done_today.relearn_swipes > 0 {
+                parts.push(("■".into(), done_relearn_swatch));
+                parts.push((format!(" +{}", format_count(&(done_today.relearn_swipes as f64))), palette.secondary_text));
+            }
+            if due_today > 0 {
+                parts.push((format!(" ({} left)", format_count(&(due_today as f64))), palette.secondary_text));
+            }
+            parts.push((" · ".into(), palette.secondary_text));
+        }
+        parts.push(("■".into(), palette.blue));
+        parts.push((format!(" Scheduled {} · ", format_count(&(sched_sum as f64))), palette.secondary_text));
+        parts.push(("■".into(), proj_swatch));
+        parts.push((format!(" Cards ~{}/day · ", format_count(&cards_avg.round())), palette.secondary_text));
+        parts.push(("■".into(), relearn_swatch));
+        let tail = if done_today.total_swipes() == 0 {
+            format!(
+                " Swipes ~{}/day · today {} ({} cards)",
+                format_count(&swipes_avg.round()),
+                format_count(&(due_today as f64)),
+                format_count(&(total_cards as f64)),
+            )
+        } else {
+            format!(
+                " Swipes ~{}/day ({} cards)",
+                format_count(&swipes_avg.round()),
+                format_count(&(total_cards as f64)),
+            )
+        };
+        parts.push((tail, palette.secondary_text));
+        let borrowed: Vec<(&str, Color32)> = parts.iter().map(|(s, c)| (s.as_str(), *c)).collect();
+        small_colored_job(ui, &borrowed)
     };
-    let summary = RichText::new(summary).small().color(palette.secondary_text);
 
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Incoming SRS reviews").strong())
-            .on_hover_text("Scheduled flashcards due each day (today includes overdue and relearning cards)");
+        ui.label(RichText::new("Incoming SRS reviews").strong()).on_hover_text(format!(
+            "Today (done): light green = cards reviewed, light red = re-learning swipes\n\
+             Solid blue: cards already scheduled due each day (today includes remaining overdue and relearning)\n\
+             Light blue: FSRS-6 projected additional cards (recurring follow-ups and daily new-card quota)\n\
+             Light orange: expected same-day re-learning swipes (full bar = expected total effective reviews)\n\
+             Dashed line: daily review budget ({})",
+            format_count(&(daily_budget as f64))
+        ));
         for &opt in &srs::CHART_DAY_OPTIONS {
             let selected = *horizon == opt;
             let text = RichText::new(format!("{opt}d"))
@@ -3388,24 +3638,85 @@ fn srs_forecast_plot(
             }
         }
         if wide {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(summary.clone()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(summary_job.clone());
+            });
         }
     });
     if !wide {
-        ui.label(summary);
+        ui.add(egui::Label::new(summary_job).wrap());
     }
 
-    let bars: Vec<Bar> = counts
-        .iter()
-        .enumerate()
-        .map(|(i, &c)| {
-            let color = if i == 0 { palette.orange } else { palette.blue };
-            Bar::new(i as f64, c as f64).width(0.72).fill(color)
+    let done_cards_bars: Vec<Bar> = (done_today.cards > 0)
+        .then(|| {
+            Bar::new(0.0, done_today.cards as f64)
+                .width(0.72)
+                .fill(done_cards_fill)
+                .stroke(done_cards_stroke)
         })
+        .into_iter()
         .collect();
-    let chart = BarChart::new("Reviews", bars).color(palette.blue);
-    let counts_for_hover = counts.to_vec();
+    let done_relearn_bars: Vec<Bar> = (done_today.relearn_swipes > 0)
+        .then(|| {
+            Bar::new(0.0, done_today.relearn_swipes as f64)
+                .base_offset(done_today.cards as f64)
+                .width(0.72)
+                .fill(done_relearn_fill)
+                .stroke(done_relearn_stroke)
+        })
+        .into_iter()
+        .collect();
+
+    let mut scheduled_bars = Vec::with_capacity(forecast.len());
+    let mut projected_bars = Vec::with_capacity(forecast.len());
+    let mut relearn_bars = Vec::with_capacity(forecast.len());
+    for (i, &d) in forecast.iter().enumerate() {
+        let (base, sched, extra, relearn) = if i == 0 {
+            let (rem_sched, _, rem_extra, rem_relearn) = day0_remaining(d, done_today);
+            (done_today.total_swipes() as f64, rem_sched, rem_extra, rem_relearn)
+        } else {
+            (0.0, d.scheduled, d.projected_extra(), d.projected_relearn())
+        };
+        if sched > 0 {
+            scheduled_bars.push(
+                Bar::new(i as f64, sched as f64)
+                    .base_offset(base)
+                    .width(0.72)
+                    .fill(palette.blue),
+            );
+        }
+        if extra > 0 {
+            projected_bars.push(
+                Bar::new(i as f64, extra as f64)
+                    .base_offset(base + sched as f64)
+                    .width(0.72)
+                    .fill(proj_fill)
+                    .stroke(proj_stroke),
+            );
+        }
+        if relearn > 0 {
+            relearn_bars.push(
+                Bar::new(i as f64, relearn as f64)
+                    .base_offset(base + (sched + extra) as f64)
+                    .width(0.72)
+                    .fill(relearn_fill)
+                    .stroke(relearn_stroke),
+            );
+        }
+    }
+
+    let done_cards_chart = BarChart::new("Reviewed today", done_cards_bars).color(done_cards_swatch);
+    let done_relearn_chart = BarChart::new("Re-learning today", done_relearn_bars).color(done_relearn_swatch);
+    let scheduled_chart = BarChart::new("Scheduled reviews", scheduled_bars).color(palette.blue);
+    let projected_chart = BarChart::new("Projected cards", projected_bars).color(proj_swatch);
+    let relearn_chart = BarChart::new("Projected re-learning swipes", relearn_bars).color(relearn_swatch);
+    let forecast_for_hover = forecast.to_vec();
     let x_ticks = (ui.available_width() as f64 / 64.0).clamp(4.0, 10.0);
+    let y_max = if max_swipes >= daily_budget / 2 {
+        max_swipes.max(daily_budget)
+    } else {
+        max_swipes.max(4)
+    };
 
     let plot = Plot::new(("srs-incoming", *horizon))
         .height(height)
@@ -3421,7 +3732,7 @@ fn srs_forecast_plot(
         .include_x(-0.6)
         .include_x(days as f64 - 0.4)
         .include_y(0.0)
-        .include_y((max.max(4) as f64) * 1.15)
+        .include_y(y_max as f64 * 1.12)
         .x_grid_spacer(move |input| nice_grid(input, x_ticks, 1.0))
         .y_grid_spacer(|input| nice_grid(input, 4.0, 1.0))
         .x_axis_formatter(move |mark, _| {
@@ -3443,17 +3754,27 @@ fn srs_forecast_plot(
                 HoverPosition::NearDataPoint { position, .. } | HoverPosition::Elsewhere { position } => position.x,
             };
             let idx = x.round();
-            if idx < 0.0 || idx >= counts_for_hover.len() as f64 {
+            if idx < 0.0 || idx >= forecast_for_hover.len() as f64 {
                 return None;
             }
-            Some(srs_day_tooltip(&counts_for_hover, today, idx as usize))
+            Some(srs_day_tooltip(&forecast_for_hover, done_today, today, idx as usize))
         });
 
     let shown = plot.show(ui, |plot_ui| {
+        plot_ui.hline(
+            HLine::new("Daily budget", daily_budget as f64)
+                .color(palette.secondary_text.linear_multiply(0.55))
+                .width(1.0)
+                .style(LineStyle::dashed_dense()),
+        );
         if let Some(day) = inspected_day {
             plot_ui.vline(VLine::new("Inspected", day as f64).color(palette.secondary_text).width(1.0));
         }
-        plot_ui.bar_chart(chart);
+        plot_ui.bar_chart(done_cards_chart);
+        plot_ui.bar_chart(done_relearn_chart);
+        plot_ui.bar_chart(scheduled_chart);
+        plot_ui.bar_chart(projected_chart);
+        plot_ui.bar_chart(relearn_chart);
         finger
             .filter(|&p| plot_ui.response().rect.contains(p))
             .and_then(|p| {
@@ -3509,30 +3830,26 @@ fn srs_accuracy_plot(
     let horizon_days = *horizon;
     let wide = ui.available_width() > 680.0;
 
-    let show_summary = |ui: &mut Ui| {
-        if unique_cards == 0 {
-            ui.label(RichText::new(format!("No reviews in the past {horizon_days} days")).small().color(palette.secondary_text));
-            return;
-        }
+    let summary_job = if unique_cards == 0 {
+        small_colored_job(ui, &[(&format!("No reviews in the past {horizon_days} days"), palette.secondary_text)])
+    } else {
         let rev_pct = 100.0 * first_correct as f64 / unique_cards as f64;
         let eff_pct = 100.0 * first_correct as f64 / total_reviews.max(1) as f64;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.label(RichText::new("●").small().color(palette.green));
-            ui.label(RichText::new(format!("Review {rev_pct:.1}%")).small().color(palette.secondary_text));
-            ui.label(RichText::new("·").small().color(palette.secondary_text));
-            ui.label(RichText::new("●").small().color(palette.orange));
-            ui.label(RichText::new(format!("Effective {eff_pct:.1}%")).small().color(palette.secondary_text));
-            ui.label(
-                RichText::new(format!(
-                    "({} cards · {} reviews)",
-                    format_count(&(unique_cards as f64)),
-                    format_count(&(total_reviews as f64)),
-                ))
-                .small()
-                .color(palette.secondary_text),
-            );
-        });
+        let rev_txt = format!(" Review {rev_pct:.1}% · ");
+        let eff_txt = format!(
+            " Effective {eff_pct:.1}% ({} cards · {} reviews)",
+            format_count(&(unique_cards as f64)),
+            format_count(&(total_reviews as f64)),
+        );
+        small_colored_job(
+            ui,
+            &[
+                ("●", palette.green),
+                (&rev_txt, palette.secondary_text),
+                ("●", palette.orange),
+                (&eff_txt, palette.secondary_text),
+            ],
+        )
     };
 
     ui.horizontal_wrapped(|ui| {
@@ -3558,12 +3875,12 @@ fn srs_accuracy_plot(
         }
         if wide {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                show_summary(ui);
+                ui.label(summary_job.clone());
             });
         }
     });
     if !wide {
-        show_summary(ui);
+        ui.add(egui::Label::new(summary_job).wrap());
     }
 
     let len = data.len().max(1);
@@ -4222,26 +4539,49 @@ mod tests {
         crate::theme::apply(&ctx);
         let palette = Palette::for_theme(&egui::Visuals::light(), ColorSettings::default());
         let today = 20_796;
-        let tip = srs_day_tooltip(&[12, 8, 5], today, 1);
+        let sample = vec![
+            srs::ForecastDay { scheduled: 12, projected_reviews: 12, projected_new: 0, projected_swipes: 14 },
+            srs::ForecastDay { scheduled: 8, projected_reviews: 15, projected_new: 5, projected_swipes: 27 },
+            srs::ForecastDay { scheduled: 5, projected_reviews: 14, projected_new: 6, projected_swipes: 26 },
+        ];
+        let tip = srs_day_tooltip(&sample, DoneToday::default(), today, 1);
         assert!(tip.contains("+1d (Dec 10)"));
-        assert!(tip.contains("Reviews due: 8"));
-        assert!(tip.contains("Cumulative: 20"));
+        assert!(tip.contains("Scheduled now: 8"));
+        assert!(tip.contains("Projected cards: ~20 (+7 recurring, +5 new)"));
+        assert!(tip.contains("Expected total swipes: ~27 (+7 re-learning)"));
+        assert!(tip.contains("Cumulative: 20 scheduled · ~32 cards · ~41 swipes"));
+
+        let done = DoneToday { cards: 150, relearn_swipes: 42, active_relearning: 0 };
+        let mut with_done = sample.clone();
+        with_done[0] = srs::ForecastDay::default();
+        let today_tip = srs_day_tooltip(&with_done, done, today, 0);
+        assert!(today_tip.contains("Done today: 150 cards · 192 swipes (+42 re-learning)"));
+        assert!(today_tip.contains("Remaining today: 0"));
+        assert!(today_tip.contains("Cumulative: 0 scheduled · ~150 cards · ~192 swipes"));
+
+        let next_tip = srs_day_tooltip(&with_done, done, today, 1);
+        assert!(next_tip.contains("Cumulative: 8 scheduled · ~170 cards · ~219 swipes"));
 
         for days in srs::CHART_DAY_OPTIONS {
-            let mut horizon = days;
-            let counts = vec![4; days];
-            let input = RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(520.0, 320.0))),
-                ..Default::default()
-            };
-            let mut out = ctx.run_ui(input, |ui| {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    let drawn = srs_forecast_plot(ui, &counts, today, 100, &mut horizon, MIN_PLOT_HEIGHT, palette, None, None);
-                    assert!(drawn.rect.height() > 100.0, "unexpected plot height {}", drawn.rect.height());
-                    assert!(drawn.rect.width() > 300.0, "unexpected plot width {}", drawn.rect.width());
+            for d_today in [DoneToday::default(), done] {
+                let mut horizon = days;
+                let forecast = vec![
+                    srs::ForecastDay { scheduled: 4, projected_reviews: 10, projected_new: 3, projected_swipes: 18 };
+                    days
+                ];
+                let input = RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(520.0, 320.0))),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let drawn = srs_forecast_plot(ui, &forecast, d_today, today, 100, 250, &mut horizon, MIN_PLOT_HEIGHT, palette, None, None);
+                        assert!(drawn.rect.height() > 100.0, "unexpected plot height {}", drawn.rect.height());
+                        assert!(drawn.rect.width() > 300.0, "unexpected plot width {}", drawn.rect.width());
+                    });
                 });
-            });
-            out.textures_delta.clear();
+                out.textures_delta.clear();
+            }
         }
     }
 

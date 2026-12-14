@@ -498,6 +498,241 @@ pub fn incoming_reviews_by_day(states: &HashMap<String, CardState>, today: u64, 
     counts
 }
 
+/// Scheduled and FSRS-6 projected incoming reviews for one future day (`today + offset`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ForecastDay {
+    /// Cards already scheduled as due on this day (index 0 includes overdue and relearning cards).
+    pub scheduled: usize,
+    /// Projected total due review cards on this day (always `>= scheduled`), including recurring
+    /// follow-ups from earlier days in the window and follow-ups of newly introduced cards.
+    pub projected_reviews: usize,
+    /// Projected new cards introduced on this day by the damped daily quota.
+    pub projected_new: usize,
+    /// Projected total effective reviews/swipes on this day (always `>= projected_total()`),
+    /// including expected same-day re-learning retries of failed due and new cards.
+    pub projected_swipes: usize,
+}
+
+impl ForecastDay {
+    /// Total projected unique cards for the day (`projected_reviews + projected_new`).
+    pub fn projected_total(&self) -> usize {
+        self.projected_reviews + self.projected_new
+    }
+
+    /// Projected cards above what is already scheduled (`projected_total - scheduled`).
+    pub fn projected_extra(&self) -> usize {
+        self.projected_total().saturating_sub(self.scheduled)
+    }
+
+    /// Projected same-day re-learning swipes above unique cards (`projected_swipes - projected_total`).
+    pub fn projected_relearn(&self) -> usize {
+        self.projected_swipes.saturating_sub(self.projected_total())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SimCard {
+    s: f64,
+    d: f64,
+    first_day: u64,
+    last_day: u64,
+    interval_days: f64,
+    due_day: u64,
+    relearning: bool,
+}
+
+fn sim_rand_unit(rng: &mut u64) -> f64 {
+    let mut x = *rng;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *rng = x;
+    ((x >> 11) as f64) / ((1u64 << 53) as f64)
+}
+
+fn sim_fuzz_interval(raw_days: f64, rng: &mut u64) -> f64 {
+    if raw_days < 3.0 {
+        raw_days
+    } else {
+        (raw_days * (0.95 + 0.10 * sim_rand_unit(rng))).round().max(2.0)
+    }
+}
+
+fn sim_relearn_swipes(rng: &mut u64) -> usize {
+    let mut tries = 1usize;
+    while tries < 5 && sim_rand_unit(rng) >= 0.80 {
+        tries += 1;
+    }
+    tries
+}
+
+/// Forward-simulate FSRS-6 reviews and the damped daily new-card controller over `today .. today + days`
+/// to predict both already-scheduled reviews and steady-state recurring/new workload.
+pub fn forecast_incoming_reviews(
+    states: &HashMap<String, CardState>,
+    today: u64,
+    days: usize,
+    settings: &SrsSettings,
+    available_new: usize,
+) -> Vec<ForecastDay> {
+    if days == 0 {
+        return Vec::new();
+    }
+    let scheduled = incoming_reviews_by_day(states, today, days);
+    if states.is_empty() && available_new == 0 {
+        return vec![ForecastDay::default(); days];
+    }
+
+    let settings = settings.clamped();
+    let w = &DEFAULT_WEIGHTS;
+    let end_day = today.saturating_add(days as u64);
+    let lapse_mult = 1.0 + (1.0 - settings.target_retention);
+    let introduced_today = new_introduced_today(states, today);
+
+    let mut base_active = Vec::new();
+    let mut static_inv_before_today = 0.0_f64;
+    let mut static_inv_from_today = 0.0_f64;
+
+    for c in states.values() {
+        if c.relearning || c.due_day < end_day {
+            base_active.push(SimCard {
+                s: c.s,
+                d: c.d,
+                first_day: c.first_day,
+                last_day: c.last_day,
+                interval_days: c.interval_days,
+                due_day: c.due_day,
+                relearning: c.relearning,
+            });
+        } else {
+            let inv = 1.0 / c.interval_days.max(1.0);
+            if c.first_day < today {
+                static_inv_before_today += inv;
+            } else {
+                static_inv_from_today += inv;
+            }
+        }
+    }
+
+    base_active.sort_by(|a, b| {
+        a.due_day
+            .cmp(&b.due_day)
+            .then_with(|| a.last_day.cmp(&b.last_day))
+            .then_with(|| a.first_day.cmp(&b.first_day))
+            .then_with(|| a.relearning.cmp(&b.relearning))
+            .then_with(|| a.s.to_bits().cmp(&b.s.to_bits()))
+            .then_with(|| a.d.to_bits().cmp(&b.d.to_bits()))
+    });
+
+    const TRIALS: usize = 16;
+    let mut sum_reviews = vec![0usize; days];
+    let mut sum_new = vec![0usize; days];
+    let mut sum_swipes = vec![0usize; days];
+
+    for trial in 0..TRIALS {
+        let mut rng = (0x9E37_79B9_7F4A_7C15_u64
+            ^ today.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ ((trial as u64 + 1).wrapping_mul(0x94D0_49BB_1331_11EB))
+            ^ (states.len() as u64))
+            | 1;
+        let mut active = base_active.clone();
+        let mut remaining_new = available_new;
+
+        for k in 0..days {
+            let day = today + k as u64;
+            let static_inv = static_inv_before_today + if day > today { static_inv_from_today } else { 0.0 };
+            let dyn_inv: f64 = active
+                .iter()
+                .filter(|c| c.first_day < day)
+                .map(|c| 1.0 / c.interval_days.max(1.0))
+                .sum();
+            let load = lapse_mult * (static_inv + dyn_inv);
+            let raw_quota = ((settings.daily_budget as f64 - load) / settings.alpha)
+                .floor()
+                .clamp(0.0, settings.max_new_per_day as f64) as usize;
+            let new_quota = if k == 0 {
+                raw_quota.saturating_sub(introduced_today)
+            } else {
+                raw_quota
+            }
+            .min(remaining_new);
+
+            let mut due_cnt = 0usize;
+            let mut swipes_cnt = 0usize;
+            for c in &mut active {
+                if c.relearning || c.due_day <= day {
+                    due_cnt += 1;
+                    if c.relearning {
+                        swipes_cnt += sim_relearn_swipes(&mut rng);
+                        c.d = next_difficulty(c.d, GRADE_GOOD, w);
+                        c.s = same_day_stability(c.s, GRADE_GOOD, w);
+                    } else {
+                        let elapsed = day.saturating_sub(c.last_day).max(1) as f64;
+                        let r = retrievability(elapsed, c.s, w[20]);
+                        if sim_rand_unit(&mut rng) < r {
+                            swipes_cnt += 1;
+                            c.d = next_difficulty(c.d, GRADE_GOOD, w);
+                            c.s = recall_stability(c.d, c.s, r, GRADE_GOOD, w);
+                        } else {
+                            swipes_cnt += 1 + sim_relearn_swipes(&mut rng);
+                            c.d = next_difficulty(c.d, GRADE_AGAIN, w);
+                            c.s = lapse_stability(c.d, c.s, r, w);
+                            c.d = next_difficulty(c.d, GRADE_GOOD, w);
+                            c.s = same_day_stability(c.s, GRADE_GOOD, w);
+                        }
+                    }
+                    let raw = next_interval(settings.target_retention, c.s, w[20]).round().max(1.0);
+                    let ivl = sim_fuzz_interval(raw, &mut rng);
+                    c.last_day = day;
+                    c.interval_days = ivl;
+                    c.due_day = day + ivl as u64;
+                    c.relearning = false;
+                }
+            }
+
+            remaining_new -= new_quota;
+            for _ in 0..new_quota {
+                let (s, d) = if sim_rand_unit(&mut rng) < 0.25 {
+                    swipes_cnt += 1;
+                    (init_stability(GRADE_GOOD, w), init_difficulty(GRADE_GOOD, w))
+                } else {
+                    swipes_cnt += 1 + sim_relearn_swipes(&mut rng);
+                    let s0 = init_stability(GRADE_AGAIN, w);
+                    let d0 = init_difficulty(GRADE_AGAIN, w);
+                    let d1 = next_difficulty(d0, GRADE_GOOD, w);
+                    let s1 = same_day_stability(s0, GRADE_GOOD, w);
+                    (s1, d1)
+                };
+                let raw = next_interval(settings.target_retention, s, w[20]).round().max(1.0);
+                let ivl = sim_fuzz_interval(raw, &mut rng);
+                active.push(SimCard {
+                    s,
+                    d,
+                    first_day: day,
+                    last_day: day,
+                    interval_days: ivl,
+                    due_day: day + ivl as u64,
+                    relearning: false,
+                });
+            }
+
+            sum_reviews[k] += due_cnt;
+            sum_new[k] += new_quota;
+            sum_swipes[k] += swipes_cnt;
+        }
+    }
+
+    (0..days)
+        .map(|k| {
+            let projected_reviews = ((sum_reviews[k] as f64 / TRIALS as f64).round() as usize).max(scheduled[k]);
+            let projected_new = (sum_new[k] as f64 / TRIALS as f64).round() as usize;
+            let projected_total = projected_reviews + projected_new;
+            let projected_swipes = ((sum_swipes[k] as f64 / TRIALS as f64).round() as usize).max(projected_total);
+            ForecastDay { scheduled: scheduled[k], projected_reviews, projected_new, projected_swipes }
+        })
+        .collect()
+}
+
 /// Daily SRS review accuracy summary for one study day.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DailyReviewAccuracy {
@@ -1063,5 +1298,67 @@ not json
         assert_eq!(updated[1].first_try_correct, 4);
         assert!((updated[1].review_accuracy().unwrap() - 4.0 / 5.0).abs() < 1e-12);
         assert!((updated[1].effective_accuracy().unwrap() - 4.0 / 8.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn forecast_incoming_reviews_projects_recurring_and_new_cards() {
+        let settings = SrsSettings::default();
+        let today = 20_800;
+
+        assert!(forecast_incoming_reviews(&HashMap::new(), today, 0, &settings, 500).is_empty());
+
+        let zero = forecast_incoming_reviews(&HashMap::new(), today, 5, &settings, 0);
+        assert_eq!(zero, vec![ForecastDay::default(); 5]);
+
+        // Empty deck with available new cards projects new-card quota + recurring follow-ups
+        let from_new = forecast_incoming_reviews(&HashMap::new(), today, 15, &settings, 500);
+        assert!(from_new.iter().all(|d| d.scheduled == 0 && d.projected_swipes >= d.projected_total()));
+        assert!(from_new[0].projected_new > 0);
+        assert!(from_new[0].projected_swipes > from_new[0].projected_total());
+        assert!(from_new[1..].iter().any(|d| d.projected_reviews > 0));
+
+        // Respects available_new cap across the window
+        let capped = forecast_incoming_reviews(&HashMap::new(), today, 15, &settings, 5);
+        assert!(capped.iter().map(|d| d.projected_new).sum::<usize>() <= 5);
+        assert!(capped.iter().all(|d| d.projected_swipes >= d.projected_total()));
+
+        // Short-interval active deck generates recurring follow-ups past initial scheduled days
+        let mut states = HashMap::new();
+        for i in 0..120 {
+            states.insert(
+                format!("w{i}"),
+                CardState {
+                    s: 1.0,
+                    d: 5.0,
+                    reps: 1,
+                    first_day: today - 2,
+                    last_review_ms: day_ms(today, 10),
+                    last_day: today,
+                    interval_days: 1.0,
+                    due_day: today + 1,
+                    relearning: false,
+                    relearn_due_ms: 0,
+                    ever_correct: true,
+                    source_book: None,
+                    source_chapter: None,
+                },
+            );
+        }
+        let expected_sched = incoming_reviews_by_day(&states, today, 15);
+        let forecast = forecast_incoming_reviews(&states, today, 15, &settings, 0);
+        assert_eq!(forecast.len(), 15);
+        for (k, d) in forecast.iter().enumerate() {
+            assert_eq!(d.scheduled, expected_sched[k]);
+            assert!(d.projected_reviews >= d.scheduled);
+            assert!(d.projected_swipes >= d.projected_total());
+        }
+        assert!(forecast[1].projected_swipes > forecast[1].projected_total());
+        let tail_sched: usize = forecast[2..].iter().map(|d| d.scheduled).sum();
+        let tail_proj: usize = forecast[2..].iter().map(|d| d.projected_reviews).sum();
+        assert_eq!(tail_sched, 0);
+        assert!(tail_proj > 0, "expected recurring reviews past +1d");
+
+        // Deterministic output
+        assert_eq!(forecast, forecast_incoming_reviews(&states, today, 15, &settings, 0));
     }
 }
