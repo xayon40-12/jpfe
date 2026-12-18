@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui};
-use jpfe::tokenizer::{base_word_of_key, JapaneseTokenizer, ParsedWord, WordKind};
+use jpfe::tokenizer::{base_word_of_key, is_cjk_kanji, JapaneseTokenizer, ParsedWord, WordKind};
 
 use crate::book::Book;
 use crate::fonts::{FlashcardFontConfig, FrontFontOption};
@@ -34,6 +34,7 @@ pub struct WordContext {
     pub key: String,
     pub display_word: String,
     pub kanji_display_word: String,
+    pub kanji_spellings: Vec<String>,
     pub parsed: ParsedWord,
     pub next: Next,
     pub surface: String,
@@ -53,6 +54,16 @@ impl WordContext {
             &self.kanji_display_word
         } else {
             &self.display_word
+        }
+    }
+
+    /// Spellings to display on the front of the card (one per line, most frequent first).
+    pub fn front_words(&self, prefer_kanji: bool, show_all_kanji: bool) -> Vec<&str> {
+        let primary = self.front_word(prefer_kanji);
+        if show_all_kanji && self.kanji_spellings.len() > 1 && primary.chars().any(is_cjk_kanji) {
+            self.kanji_spellings.iter().map(String::as_str).collect()
+        } else {
+            vec![primary]
         }
     }
 }
@@ -219,10 +230,12 @@ fn build_context(
     let (sentence, highlight) = reader::extract_sentence(text, word.span.clone());
     let display_word = book.spelling(&key).to_string();
     let kanji_display_word = book.kanji_spelling(&key).to_string();
+    let kanji_spellings = book.kanji_spellings(&key).into_iter().map(str::to_string).collect();
     WordContext {
         key,
         display_word,
         kanji_display_word,
+        kanji_spellings,
         parsed: word.clone(),
         next,
         surface,
@@ -243,6 +256,7 @@ fn synthetic_context(key: &str, active_book: Option<&Book>) -> WordContext {
     };
     let display_word = active_book.map_or_else(|| base.clone(), |b| b.spelling(key).to_string());
     let kanji_display_word = active_book.map_or_else(|| base.clone(), |b| b.kanji_spelling(key).to_string());
+    let kanji_spellings = active_book.map_or_else(Vec::new, |b| b.kanji_spellings(key).into_iter().map(str::to_string).collect());
     let parsed = ParsedWord {
         base_word: base,
         spelling: display_word.clone(),
@@ -260,6 +274,7 @@ fn synthetic_context(key: &str, active_book: Option<&Book>) -> WordContext {
         key: key.to_string(),
         display_word,
         kanji_display_word,
+        kanji_spellings,
         parsed,
         next: Next::Nothing,
         surface: String::new(),
@@ -1083,6 +1098,7 @@ impl Flashcards {
 
         let revealed = if history_info.is_some() { self.history_revealed } else { self.current_revealed };
         let front_word = word_ctx.front_word(srs_settings.prefer_kanji_front);
+        let front_words = word_ctx.front_words(srs_settings.prefer_kanji_front, srs_settings.show_all_kanji_front);
         let body = reader::popup_body(font_size);
         let modal_open = show_settings || self.pending_delete.is_some();
         let card_key = (self.history_cursor, word_key.clone(), if history_info.is_some() { 0 } else { self.card_serial });
@@ -1230,8 +1246,10 @@ impl Flashcards {
                     let resp = ui.interact(front_rect, ui.scope_id().with("flashcard-front-body"), Sense::click_and_drag());
                     ui.scope_builder(egui::UiBuilder::new().max_rect(front_rect), |ui| {
                         ui.vertical_centered(|ui| {
-                            ui.add_space(((body_h - 90.0) * 0.45).max(12.0));
                             let word_size = (font_size * 2.4).clamp(36.0, 64.0);
+                            let words_h = (front_words.len() as f32) * word_size * 1.25;
+                            let hint_h = if !peeking_default && !self.hint_dismissed { 36.0 } else { 0.0 };
+                            ui.add_space(((body_h - (words_h + hint_h).max(90.0)) * 0.45).max(12.0));
                             let word_family = if peeking_default {
                                 egui::FontFamily::Proportional
                             } else if let Some(FrontFontOption { family: Some(family), .. }) = &active_front_font {
@@ -1239,7 +1257,9 @@ impl Flashcards {
                             } else {
                                 egui::FontFamily::Proportional
                             };
-                            ui.label(RichText::new(front_word).font(FontId::new(word_size, word_family)));
+                            for w in &front_words {
+                                ui.label(RichText::new(*w).font(FontId::new(word_size, word_family.clone())));
+                            }
                             if !peeking_default && !self.hint_dismissed {
                                 ui.add_space(18.0);
                                 let hint = if random_active {
@@ -1290,6 +1310,7 @@ impl Flashcards {
                     ui.separator();
 
                     let used = lookup.map(|l| usage(&l.words, &word_ctx.parsed, word_ctx.next));
+                    let book_spellings: Vec<&str> = word_ctx.kanji_spellings.iter().map(String::as_str).collect();
                     let surface = if word_ctx.surface.is_empty() {
                         front_word
                     } else {
@@ -1330,6 +1351,7 @@ impl Flashcards {
                                     ui,
                                     &word_ctx.parsed,
                                     surface,
+                                    &book_spellings,
                                     lookup,
                                     used.as_ref(),
                                     WordDisplay::Dictionary,
@@ -1427,6 +1449,7 @@ impl Flashcards {
                                     ui,
                                     &word_ctx.parsed,
                                     surface,
+                                    &book_spellings,
                                     lookup,
                                     used.as_ref(),
                                     WordDisplay::Dictionary,
@@ -3171,5 +3194,132 @@ mod tests {
         let mut fc_kana = Flashcards::new(books_kana[0].id);
         let texts_kana_only = render_front(&mut fc_kana, &books_kana, &prefer_kanji, 3.0);
         assert!(texts_kana_only.iter().any(|t| t == "ねこ"), "expected kana front ねこ: {texts_kana_only:?}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn front_shows_all_kanji_spellings_sorted_by_frequency_then_first_appearance() {
+        use egui::RawInput;
+
+        let mut tok = tokenizer();
+        let lookup = Lookup::embedded();
+        let make_custom_book = |id: u64, spellings: &[&str]| -> Book {
+            let text = "可愛い。";
+            let tokens: Vec<ParsedWord> = spellings
+                .iter()
+                .map(|sp| ParsedWord {
+                    base_word: "可愛い".into(),
+                    spelling: (*sp).into(),
+                    pronunciation: "かわいい".into(),
+                    pos: "形容詞".into(),
+                    span: 0.."可愛い".len(),
+                    kind: WordKind::Word,
+                    affixes: Vec::new(),
+                    forms: Vec::new(),
+                    homograph: None,
+                    written_reading: None,
+                    proper_noun: false,
+                })
+                .collect();
+            let saved = SavedBook { id, name: "Test".into(), file_name: "test.epub".into(), learned: None, hash: Some(format!("h{id}")), modified: 1 };
+            let ch = vec![Chapter { index: 0, title: "第1話".into(), text: text.into() }];
+            PendingBook::from_tokens_for_test(saved, ch, vec![tokens])
+                .finish(&Settings { target_percentage: 100.0, min_book_count: 1, min_chapters: 1, ..Settings::default() }, None)
+        };
+
+        let now_ms = 1_800_000_000_000;
+        let palette = Palette::of(&egui::Visuals::light());
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+
+        let mut render_positions = |fc: &mut Flashcards, books: &[Book], settings: &SrsSettings, time: f64| -> Vec<(String, f32)> {
+            fc.sync_events(&[], 1, settings);
+            let input = RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 700.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    fc.ui(ui, books, 1, Some(&mut tok), Some(&lookup), settings, now_ms, 20.0, reader::DEFAULT_PITCH_GAP, &FlashcardFontConfig::default(), palette, false);
+                });
+            });
+            output.textures_delta.clear();
+            let mut items = Vec::new();
+            for clipped in &output.shapes {
+                collect_text_positions(&clipped.shape, &mut items);
+            }
+            items
+        };
+
+        // Kana 3x, 可哀い 2x, 可愛い 1x -> usual spelling is かわいい, kanji spellings are ["可哀い", "可愛い"].
+        let books_kana_top = [make_custom_book(10, &["かわいい", "かわいい", "かわいい", "可愛い", "可哀い", "可哀い"])];
+        let mut fc_kana_top = Flashcards::new(10);
+
+        // 1. Default (prefer_kanji_front: true, show_all_kanji_front: true): shows 可哀い above 可愛い.
+        let pos_all = render_positions(&mut fc_kana_top, &books_kana_top, &SrsSettings::default(), 1.0);
+        let y_kaai = pos_all.iter().find(|(t, _)| t == "可哀い").expect("missing 可哀い").1;
+        let y_kawaii = pos_all.iter().find(|(t, _)| t == "可愛い").expect("missing 可愛い").1;
+        assert!(y_kaai < y_kawaii, "expected most frequent kanji 可哀い above 可愛い ({y_kaai} < {y_kawaii})");
+
+        // 2. show_all_kanji_front: false -> shows only most frequent kanji (可哀い).
+        let single_kanji = SrsSettings { show_all_kanji_front: false, ..SrsSettings::default() };
+        let pos_single = render_positions(&mut fc_kana_top, &books_kana_top, &single_kanji, 2.0);
+        assert!(pos_single.iter().any(|(t, _)| t == "可哀い"));
+        assert!(!pos_single.iter().any(|(t, _)| t == "可愛い"));
+
+        // 3. prefer_kanji_front: false, show_all_kanji_front: true when kana is most frequent -> shows only kana.
+        let no_prefer = SrsSettings { prefer_kanji_front: false, show_all_kanji_front: true, ..SrsSettings::default() };
+        let pos_kana = render_positions(&mut fc_kana_top, &books_kana_top, &no_prefer, 3.0);
+        assert!(pos_kana.iter().any(|(t, _)| t == "かわいい"));
+        assert!(!pos_kana.iter().any(|(t, _)| t == "可哀い" || t == "可愛い"));
+
+        // 4. prefer_kanji_front: false, show_all_kanji_front: true when kanji is most frequent -> shows all kanji spellings.
+        let books_kanji_top = [make_custom_book(11, &["かわいい", "可愛い", "可哀い", "可哀い", "可哀い"])];
+        let mut fc_kanji_top = Flashcards::new(11);
+        let pos_kanji_top = render_positions(&mut fc_kanji_top, &books_kanji_top, &no_prefer, 4.0);
+        let y1 = pos_kanji_top.iter().find(|(t, _)| t == "可哀い").expect("missing 可哀い").1;
+        let y2 = pos_kanji_top.iter().find(|(t, _)| t == "可愛い").expect("missing 可愛い").1;
+        assert!(y1 < y2);
+
+        // 5. Tie between two kanji spellings -> first appearance on top.
+        let books_tie = [make_custom_book(12, &["可愛い", "可哀い", "可哀い", "可愛い"])];
+        let mut fc_tie = Flashcards::new(12);
+        let pos_tie = render_positions(&mut fc_tie, &books_tie, &SrsSettings::default(), 5.0);
+        let yt1 = pos_tie.iter().find(|(t, _)| t == "可愛い").expect("missing 可愛い").1;
+        let yt2 = pos_tie.iter().find(|(t, _)| t == "可哀い").expect("missing 可哀い").1;
+        assert!(yt1 < yt2, "expected first-appearing 可愛い above tied 可哀い ({yt1} < {yt2})");
+
+        // 6. Back of card shows book kanji spellings separated by ・, followed by remaining JMdict spellings with ", ".
+        let tsutome_tokens: Vec<ParsedWord> = ["務め", "務め", "努め"]
+            .iter()
+            .map(|sp| ParsedWord {
+                base_word: "務め".into(),
+                spelling: (*sp).into(),
+                pronunciation: "つとめ".into(),
+                pos: "名詞".into(),
+                span: 0.."務め".len(),
+                kind: WordKind::Word,
+                affixes: Vec::new(),
+                forms: Vec::new(),
+                homograph: None,
+                written_reading: None,
+                proper_noun: false,
+            })
+            .collect();
+        let books_back = [PendingBook::from_tokens_for_test(
+            SavedBook { id: 13, name: "Back".into(), file_name: "back.epub".into(), learned: None, hash: Some("h13".into()), modified: 1 },
+            vec![Chapter { index: 0, title: "第1話".into(), text: "務め。".into() }],
+            vec![tsutome_tokens],
+        )
+        .finish(&Settings { target_percentage: 100.0, min_book_count: 1, min_chapters: 1, ..Settings::default() }, None)];
+        let mut fc_back = Flashcards::new(13);
+        let _ = render_positions(&mut fc_back, &books_back, &SrsSettings::default(), 6.0);
+        fc_back.current_revealed = true;
+        let pos_back = render_positions(&mut fc_back, &books_back, &SrsSettings::default(), 7.0);
+        let dot_idx = pos_back.iter().position(|(t, _)| t == "・").expect("missing ・ on back headword");
+        let comma_idx = pos_back.iter().position(|(t, _)| t == ", ").expect("missing ', ' for remaining JMdict spellings");
+        assert!(dot_idx < comma_idx, "book spellings with ・ should appear before remaining JMdict spellings: {pos_back:?}");
+        assert!(pos_back[comma_idx..].iter().any(|(t, _)| t == "勤"), "expected remaining JMdict spelling 勤め after ', ': {pos_back:?}");
     }
 }

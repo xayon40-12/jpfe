@@ -55,6 +55,9 @@ pub struct SrsSettings {
     /// Show the kanji spelling on the front of flashcards whenever the book uses one, instead of whichever
     /// spelling is most frequent in the book (default `true`).
     pub prefer_kanji_front: bool,
+    /// When showing kanji on the front of a flashcard and the book uses multiple kanji spellings for that word,
+    /// show all of them on separate lines (most frequent at the top, ties by first appearance; default `true`).
+    pub show_all_kanji_front: bool,
 }
 
 impl Default for SrsSettings {
@@ -66,6 +69,7 @@ impl Default for SrsSettings {
             alpha: 6.5,
             alpha_day: 0,
             prefer_kanji_front: true,
+            show_all_kanji_front: true,
         }
     }
 }
@@ -79,6 +83,7 @@ impl SrsSettings {
             alpha: self.alpha.clamp(3.0, 12.0),
             alpha_day: self.alpha_day,
             prefer_kanji_front: self.prefer_kanji_front,
+            show_all_kanji_front: self.show_all_kanji_front,
         }
     }
 }

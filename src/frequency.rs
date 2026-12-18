@@ -45,6 +45,18 @@ impl BookWord {
             .max_by_key(|s| s.count)
             .or_else(|| self.usual_spelling())
     }
+
+    /// All kanji spellings the book uses, sorted by descending frequency (ties broken by first appearance).
+    pub fn kanji_spellings(&self) -> Vec<&Spelling> {
+        let mut kanji: Vec<&Spelling> = self
+            .spellings
+            .iter()
+            .filter(|s| s.spelling.chars().any(is_cjk_kanji))
+            .collect();
+        // `self.spellings` is in order of first appearance, and `sort_by_key` is stable.
+        kanji.sort_by_key(|a| std::cmp::Reverse(a.count));
+        kanji
+    }
 }
 
 /// Occurrences of each base word word lists count in one chapter (see [`ParsedWord::is_listed`]), conjugation
@@ -261,6 +273,33 @@ mod tests {
         ];
         let analyzer_tie = FrequencyAnalyzer::from_tokens(&chapters, &tie_kanji, false);
         assert_eq!(analyzer_tie.words["可愛い"].kanji_spelling().unwrap().spelling, "可愛い");
+    }
+
+    #[test]
+    fn kanji_spellings_sort_by_frequency_then_first_appearance() {
+        let chapters: Vec<Chapter> = (0..2).map(|i| Chapter { index: i, title: format!("{i}"), text: String::new() }).collect();
+        let tokens = [
+            vec![
+                spelled("可愛い", "かわいい"),
+                spelled("可愛い", "かわいい"),
+                spelled("可愛い", "可愛い"),
+                spelled("可愛い", "可哀い"),
+                spelled("猫", "ねこ"),
+            ],
+            vec![spelled("可愛い", "かわいい"), spelled("可愛い", "可哀い")],
+        ];
+        let analyzer = FrequencyAnalyzer::from_tokens(&chapters, &tokens, false);
+        let list: Vec<&str> = analyzer.words["可愛い"].kanji_spellings().iter().map(|s| s.spelling.as_str()).collect();
+        assert_eq!(list, ["可哀い", "可愛い"]);
+        assert!(analyzer.words["猫"].kanji_spellings().is_empty());
+
+        let tied = [
+            vec![spelled("可愛い", "可愛い"), spelled("可愛い", "可哀い")],
+            vec![spelled("可愛い", "可哀い"), spelled("可愛い", "可愛い"), spelled("可愛い", "可愛")],
+        ];
+        let analyzer_tied = FrequencyAnalyzer::from_tokens(&chapters, &tied, false);
+        let tied_list: Vec<&str> = analyzer_tied.words["可愛い"].kanji_spellings().iter().map(|s| s.spelling.as_str()).collect();
+        assert_eq!(tied_list, ["可愛い", "可哀い", "可愛"]);
     }
 
     #[test]

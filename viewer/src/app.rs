@@ -1677,6 +1677,11 @@ impl ViewerApp {
             ui,
             "Show the kanji spelling on the front whenever the book uses it, even if kana is more frequent. Off, uses whichever spelling appears most often in the book.",
         );
+        ui.checkbox(&mut self.edited_srs_settings.show_all_kanji_front, "Show all kanji spellings on flashcard front");
+        note(
+            ui,
+            "When a word has multiple kanji spellings in the book, list all of them on the front (most frequent at the top, ties by first appearance).",
+        );
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -2143,6 +2148,7 @@ impl ViewerApp {
         let response = reader.ui(
             ui,
             self.lookup.as_ref(),
+            book,
             &mut self.reader_font_size,
             self.reader_vertical,
             self.reader_paginate,

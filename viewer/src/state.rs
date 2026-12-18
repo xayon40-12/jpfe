@@ -236,14 +236,21 @@ mod tests {
     fn prefer_kanji_front_defaults_true_and_tracks_modified() {
         let legacy = SavedState::load(Some(br#"{"srs":{"target_retention":0.85}}"#));
         assert!(legacy.srs.prefer_kanji_front);
+        assert!(legacy.srs.show_all_kanji_front);
         assert_eq!(legacy.settings_modified, 0);
 
         let changed = SavedState::load(Some(br#"{"srs":{"prefer_kanji_front":false}}"#));
         assert!(!changed.srs.prefer_kanji_front);
+        assert!(changed.srs.show_all_kanji_front);
         assert_eq!(changed.settings_modified, 1);
 
-        let roundtrip = SavedState::load(Some(&serde_json::to_vec(&changed).unwrap()));
-        assert!(!roundtrip.srs.prefer_kanji_front);
+        let changed_all = SavedState::load(Some(br#"{"srs":{"show_all_kanji_front":false}}"#));
+        assert!(changed_all.srs.prefer_kanji_front);
+        assert!(!changed_all.srs.show_all_kanji_front);
+        assert_eq!(changed_all.settings_modified, 1);
+
+        let roundtrip = SavedState::load(Some(&serde_json::to_vec(&changed_all).unwrap()));
+        assert!(!roundtrip.srs.show_all_kanji_front);
     }
 
     #[test]

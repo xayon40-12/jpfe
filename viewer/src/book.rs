@@ -301,6 +301,16 @@ impl Book {
         self.analyzer.words.get(word).and_then(|w| w.kanji_spelling()).map_or(word, |s| s.spelling.as_str())
     }
 
+    /// All kanji spellings this book uses for `word`, sorted by descending frequency (ties broken by first
+    /// appearance). Empty when the book only writes the word in kana or lacks `word`.
+    pub fn kanji_spellings(&self, word: &str) -> Vec<&str> {
+        self.analyzer
+            .words
+            .get(word)
+            .map(|w| w.kanji_spellings().into_iter().map(|s| s.spelling.as_str()).collect())
+            .unwrap_or_default()
+    }
+
     /// Position of the first chapter containing `key` (`None` if the book lacks the word).
     pub fn first_chapter_of(&self, key: &str) -> Option<usize> {
         self.analyzer.words.get(key).map(|w| w.first_chapter)
@@ -413,6 +423,15 @@ impl PendingBook {
     #[cfg(test)]
     pub fn parse_chapters_for_test(saved: SavedBook, chapters: Vec<Chapter>) -> Self {
         Self::new(saved, chapters)
+    }
+
+    #[cfg(test)]
+    pub fn from_tokens_for_test(saved: SavedBook, chapters: Vec<Chapter>, tokens: Vec<Vec<ParsedWord>>) -> Self {
+        let mut book = Self::new(saved, chapters);
+        for t in &tokens {
+            book.add_chapter(t, false);
+        }
+        book
     }
 
     /// Tokenize again from the first chapter (after a tokenizer setting changed).
@@ -791,6 +810,30 @@ mod tests {
         )
         .finish(&Settings { min_book_count: 1, min_chapters: 1, ..Settings::default() }, None);
         assert_eq!(kana_only.kanji_spelling("出来る"), "できる");
+        assert!(kana_only.kanji_spellings("出来る").is_empty());
+
+        let multi_kanji = pending(
+            SavedBook { id: 3, name: "C".into(), file_name: "C.epub".into(), learned: None, ..SavedBook::default() },
+            vec![Chapter { index: 1, title: "第1話".into(), text: String::new() }],
+            vec![vec![
+                spelled("抑える", "おさえる"),
+                spelled("抑える", "おさえる"),
+                spelled("抑える", "おさえる"),
+                spelled("抑える", "抑える"),
+                spelled("抑える", "抑さえる"),
+                spelled("抑える", "抑さえる"),
+            ]],
+        )
+        .finish(&Settings { min_book_count: 1, min_chapters: 1, ..Settings::default() }, None);
+        assert_eq!(multi_kanji.kanji_spellings("抑える"), ["抑さえる", "抑える"]);
+
+        let tied_kanji = pending(
+            SavedBook { id: 4, name: "D".into(), file_name: "D.epub".into(), learned: None, ..SavedBook::default() },
+            vec![Chapter { index: 1, title: "第1話".into(), text: String::new() }],
+            vec![vec![spelled("抑える", "抑える"), spelled("抑える", "抑さえる")]],
+        )
+        .finish(&Settings { min_book_count: 1, min_chapters: 1, ..Settings::default() }, None);
+        assert_eq!(tied_kanji.kanji_spellings("抑える"), ["抑える", "抑さえる"]);
     }
 
     #[test]

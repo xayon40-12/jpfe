@@ -906,6 +906,7 @@ impl Reader {
         &mut self,
         ui: &mut Ui,
         lookup: Option<&Lookup>,
+        book: Option<&Book>,
         font_size: &mut f32,
         vertical: bool,
         paginate: bool,
@@ -963,7 +964,7 @@ impl Reader {
             }
             None => {}
         }
-        self.popups_ui(ui.ctx(), lookup, size, pitch_gap, palette);
+        self.popups_ui(ui.ctx(), lookup, book, size, pitch_gap, palette);
         response
     }
 
@@ -1305,7 +1306,8 @@ impl Reader {
         })
     }
 
-    fn popups_ui(&mut self, ctx: &egui::Context, lookup: Option<&Lookup>, size: f32, pitch_gap: f32, palette: Palette) {
+    #[allow(clippy::too_many_arguments)]
+    fn popups_ui(&mut self, ctx: &egui::Context, lookup: Option<&Lookup>, book: Option<&Book>, size: f32, pitch_gap: f32, palette: Palette) {
         let body = popup_body(size);
         let max_width = (ctx.content_rect().width() - 24.0).max(200.0);
         let max_height = ctx.content_rect().height() * 0.7;
@@ -1330,7 +1332,9 @@ impl Reader {
                     // scrolling always takes the maximum height)
                     egui::ScrollArea::vertical().max_height(max_height).auto_shrink([false, true]).show(ui, |ui| {
                         let used = lookup.map(|l| self.usage_of(popup.word, l));
-                        kanji = word_ui(ui, &word.parsed, surface, lookup, used.as_ref(), WordDisplay::InContext, body, pitch_gap, palette);
+                        let key = word.parsed.key();
+                        let book_spellings = book.map(|b| b.kanji_spellings(&key)).unwrap_or_default();
+                        kanji = word_ui(ui, &word.parsed, surface, &book_spellings, lookup, used.as_ref(), WordDisplay::InContext, body, pitch_gap, palette);
                     });
                 });
             self.word_popup_rect = shown.map(|s| s.response.rect);
@@ -1748,6 +1752,7 @@ pub(crate) fn word_ui(
     ui: &mut Ui,
     word: &ParsedWord,
     surface: &str,
+    book_spellings: &[&str],
     lookup: Option<&Lookup>,
     used: Option<&Usage>,
     display: WordDisplay,
@@ -1759,6 +1764,9 @@ pub(crate) fn word_ui(
     let text_color = ui.visuals().text_color();
     let note = |ui: &mut Ui, text: &str| ui.label(RichText::new(text).size(body * 0.8).color(palette.secondary_text));
     ui.spacing_mut().item_spacing.y = body * 0.35;
+
+    let fallback = [word.base_word.as_str()];
+    let primary: &[&str] = if book_spellings.is_empty() { &fallback } else { book_spellings };
 
     let no_entries = Vec::new();
     let entries = used.map_or(&no_entries, |u| &u.entries);
@@ -1778,13 +1786,20 @@ pub(crate) fn word_ui(
             }
         }
     }
-    readings.retain(|r| *r != word.base_word);
+    readings.retain(|r| !primary.contains(r));
 
-    let others: Vec<&str> = entries.first().map_or(Vec::new(), |e| e.spellings.iter().copied().filter(|s| *s != word.base_word).collect());
+    let others: Vec<&str> = entries
+        .first()
+        .map_or(Vec::new(), |e| e.spellings.iter().copied().filter(|s| !primary.contains(s)).collect());
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        clicked = kanji_links(ui, &word.base_word, body * 1.5, lookup, palette);
-        // The word's other spellings, smaller
+        for (i, spelling) in primary.iter().enumerate() {
+            if i > 0 {
+                ui.label(RichText::new("・").size(body * 1.5).color(palette.secondary_text));
+            }
+            clicked = kanji_links(ui, spelling, body * 1.5, lookup, palette).or(clicked);
+        }
+        // Other JMdict spellings not appearing in the book, smaller
         for other in &others {
             ui.label(RichText::new(", ").size(body * 1.1).color(palette.secondary_text));
             clicked = kanji_links(ui, other, body * 1.1, lookup, palette).or(clicked);
@@ -2415,7 +2430,7 @@ mod tests {
         let mut response = ReaderResponse::default();
         let mut output = ctx.run_ui(input, |ui| {
             let mut size = 20.0;
-            response = reader.ui(ui, None, &mut size, vertical, true, false, DEFAULT_PITCH_GAP, egui::FontFamily::Proportional, Palette::of(ui.visuals()));
+            response = reader.ui(ui, None, None, &mut size, vertical, true, false, DEFAULT_PITCH_GAP, egui::FontFamily::Proportional, Palette::of(ui.visuals()));
         });
         output.textures_delta.clear();
         response
@@ -2605,7 +2620,7 @@ mod tests {
         let mut size = 20.0;
         let input = RawInput { time: Some(1.6), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))), ..Default::default() };
         let mut output = ctx.run_ui(input, |ui| {
-            reader.ui(ui, None, &mut size, true, false, false, DEFAULT_PITCH_GAP, egui::FontFamily::Proportional, Palette::of(ui.visuals()));
+            reader.ui(ui, None, None, &mut size, true, false, false, DEFAULT_PITCH_GAP, egui::FontFamily::Proportional, Palette::of(ui.visuals()));
         });
         output.textures_delta.clear();
         assert_eq!(reader.anchor, anchor);
@@ -2675,7 +2690,7 @@ mod tests {
             };
             let mut output = ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    word_ui(ui, word, surface, Some(&lookup), Some(&used), display, 17.0, DEFAULT_PITCH_GAP, palette);
+                    word_ui(ui, word, surface, &[], Some(&lookup), Some(&used), display, 17.0, DEFAULT_PITCH_GAP, palette);
                 });
             });
             output.textures_delta.clear();
@@ -2776,7 +2791,7 @@ mod tests {
             };
             let mut output = ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    word_ui(ui, word, surface, Some(&lookup), Some(&used), WordDisplay::InContext, 17.0, pitch_gap, palette);
+                    word_ui(ui, word, surface, &[], Some(&lookup), Some(&used), WordDisplay::InContext, 17.0, pitch_gap, palette);
                 });
             });
             output.textures_delta.clear();
@@ -2902,7 +2917,7 @@ mod tests {
             };
             let mut output = ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    word_ui(ui, &parsed, w, Some(&lookup), Some(&used), WordDisplay::InContext, 17.0, DEFAULT_PITCH_GAP, palette);
+                    word_ui(ui, &parsed, w, &[], Some(&lookup), Some(&used), WordDisplay::InContext, 17.0, DEFAULT_PITCH_GAP, palette);
                 });
             });
             output.textures_delta.clear();
@@ -2955,7 +2970,7 @@ mod tests {
             let mut size = 20.0;
             let mut output = ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                    reader.ui(ui, Some(&lookup), &mut size, false, true, false, DEFAULT_PITCH_GAP, text_family.clone(), Palette::of(ui.visuals()));
+                    reader.ui(ui, Some(&lookup), None, &mut size, false, true, false, DEFAULT_PITCH_GAP, text_family.clone(), Palette::of(ui.visuals()));
                 });
             });
             output.textures_delta.clear();
@@ -3010,5 +3025,74 @@ mod tests {
         }
         let any_proportional_popup = popup_shapes.iter().any(|s| has_proportional_containing(&s.shape, "cat"));
         assert!(any_proportional_popup, "dictionary popup should render with UI Proportional font");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn word_ui_shows_book_spellings_in_headword_font_and_other_jmdict_spellings_smaller() {
+        let mut tokenizer = JapaneseTokenizer::new(None, true).unwrap();
+        let lookup = Lookup::embedded();
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let palette = Palette::of(&egui::Visuals::light());
+        let body = 17.0;
+
+        let render_runs = |word: &ParsedWord, surface: &str, book_spellings: &[&str]| -> Vec<(String, f32, f32)> {
+            let used = usage(&lookup.words, word, Next::Nothing);
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 600.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    word_ui(ui, word, surface, book_spellings, Some(&lookup), Some(&used), WordDisplay::Dictionary, body, DEFAULT_PITCH_GAP, palette);
+                });
+            });
+            output.textures_delta.clear();
+            fn collect_runs(shape: &egui::epaint::Shape, out: &mut Vec<(String, f32, f32)>) {
+                match shape {
+                    egui::epaint::Shape::Text(t) => {
+                        let size = t.galley.job.sections.first().map_or(0.0, |s| s.format.font_id.size);
+                        out.push((t.galley.text().to_string(), size, t.pos.x));
+                    }
+                    egui::epaint::Shape::Vec(v) => {
+                        for s in v {
+                            collect_runs(s, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut runs = Vec::new();
+            for clipped in &output.shapes {
+                collect_runs(&clipped.shape, &mut runs);
+            }
+            runs
+        };
+
+        let tsutome = tokenizer.tokenize("務め").unwrap().into_iter().next().unwrap();
+        let entry_spellings = &lookup.words.lookup("務め")[0].spellings;
+        // JMdict has 務め and 勤め for this entry; test both a non-JMdict book spelling (努め) and a JMdict one (勤め).
+        assert!(entry_spellings.contains(&"勤め"), "expected 勤め in JMdict entry: {entry_spellings:?}");
+
+        let runs = render_runs(&tsutome, "務め", &["務め", "努め"]);
+        let large_size = body * 1.5;
+        let small_size = body * 1.1;
+        assert!(runs.iter().any(|(t, s, _)| t == "務" && (*s - large_size).abs() < 0.01), "missing large 務: {runs:?}");
+        assert!(runs.iter().any(|(t, s, _)| t == "・" && (*s - large_size).abs() < 0.01), "missing large ・: {runs:?}");
+        assert!(runs.iter().any(|(t, s, _)| t == "努" && (*s - large_size).abs() < 0.01), "missing large 努: {runs:?}");
+        assert!(runs.iter().any(|(t, s, _)| t == ", " && (*s - small_size).abs() < 0.01), "missing small ', ': {runs:?}");
+        assert!(runs.iter().any(|(t, s, _)| t == "勤" && (*s - small_size).abs() < 0.01), "missing small 勤: {runs:?}");
+
+        // A JMdict spelling already in book_spellings (勤め) is not duplicated in the smaller ", " list.
+        let both_jmdict = render_runs(&tsutome, "務め", &["務め", "勤め"]);
+        assert!(both_jmdict.iter().any(|(t, s, _)| t == "勤" && (*s - large_size).abs() < 0.01));
+        assert!(!both_jmdict.iter().any(|(t, s, _)| t == "勤" && (*s - small_size).abs() < 0.01));
+
+        // Empty book_spellings falls back to [word.base_word] large and remaining JMdict spellings small.
+        let fallback_runs = render_runs(&tsutome, "務め", &[]);
+        assert!(fallback_runs.iter().any(|(t, s, _)| t == "務" && (*s - large_size).abs() < 0.01));
+        assert!(fallback_runs.iter().any(|(t, s, _)| t == "勤" && (*s - small_size).abs() < 0.01));
+        assert!(!fallback_runs.iter().any(|(t, _s, _)| t == "・"));
     }
 }

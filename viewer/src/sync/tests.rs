@@ -694,13 +694,16 @@ fn prefer_kanji_front_roundtrips_and_syncs_through_settings_record() {
     let legacy_json = r#"{"modified":42,"srs":{"target_retention":0.85}}"#;
     let legacy: SettingsRecord = serde_json::from_str(legacy_json).unwrap();
     assert!(legacy.srs.prefer_kanji_front);
+    assert!(legacy.srs.show_all_kanji_front);
 
     let mut pair = Pair::new();
     pair.sync_both();
     pair.phone.0.state.settings_modified = 5_000;
     pair.phone.0.state.srs.prefer_kanji_front = false;
+    pair.phone.0.state.srs.show_all_kanji_front = false;
     pair.sync(true);
     pair.time += engine::CHECK_EVERY + 1.0;
     Pair::settle(&mut pair.computer, pair.time);
     assert!(!pair.computer.0.state.srs.prefer_kanji_front);
+    assert!(!pair.computer.0.state.srs.show_all_kanji_front);
 }
