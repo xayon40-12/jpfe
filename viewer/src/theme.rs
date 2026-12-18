@@ -199,6 +199,17 @@ impl ColorSettings {
         };
         color_to_color32(hue, c.saturation, c.effective_graphics_lightness(dark), c.space)
     }
+
+    /// Filled button color at `okhsl_hue` on the 30-degree OKHSL grid, following `effective_lightness`
+    /// (`Mid - d` in light mode, `Mid + d` in dark mode) so buttons match the theme's light/dark inversion.
+    pub fn button_color(self, okhsl_hue: u16, dark: bool) -> Color32 {
+        let c = self.clamped();
+        let hue = match c.space {
+            ColorSpace::Okhsl => okhsl_hue % 360,
+            ColorSpace::Hsl => (okhsl_hue + 330) % 360,
+        };
+        color_to_color32(hue, c.saturation, c.effective_lightness(dark), c.space)
+    }
 }
 
 pub fn color_to_color32(h: u16, s: u8, l: u8, space: ColorSpace) -> Color32 {
@@ -438,7 +449,7 @@ pub fn relative_luminance(c: Color32) -> f32 {
 }
 
 pub fn contrast_text(bg: Color32) -> Color32 {
-    if relative_luminance(bg) > 0.34 { Color32::from_rgb(0x1D, 0x1D, 0x1F) } else { Color32::WHITE }
+    if relative_luminance(bg) > 0.25 { Color32::from_rgb(0x1D, 0x1D, 0x1F) } else { Color32::WHITE }
 }
 
 pub fn hex_string(c: Color32) -> String {
@@ -454,6 +465,9 @@ pub struct Palette {
     pub separator: Color32,
     pub secondary_text: Color32,
     pub accent: Color32,
+    pub button_blue: Color32,
+    pub button_green: Color32,
+    pub button_red: Color32,
     pub red: Color32,
     pub orange: Color32,
     pub blue: Color32,
@@ -506,6 +520,9 @@ const LIGHT: Palette = Palette {
     separator: Color32::from_rgb(0xDC, 0xDC, 0xE0),
     secondary_text: Color32::from_rgb(0x6E, 0x6E, 0x73),
     accent: Color32::from_rgb(0x00, 0x7A, 0xFF),
+    button_blue: Color32::from_rgb(0x4C, 0x67, 0xE0),
+    button_green: Color32::from_rgb(0x36, 0x88, 0x4D),
+    button_red: Color32::from_rgb(0xCA, 0x27, 0x70),
     red: Color32::from_rgb(0xE9, 0x40, 0x86),
     orange: Color32::from_rgb(0xC7, 0x74, 0x20),
     blue: Color32::from_rgb(0x65, 0x82, 0xF0),
@@ -542,6 +559,9 @@ const DARK: Palette = Palette {
     separator: Color32::from_rgb(0x35, 0x35, 0x35),
     secondary_text: Color32::from_rgb(0x98, 0x98, 0x9D),
     accent: Color32::from_rgb(0x0A, 0x84, 0xFF),
+    button_blue: Color32::from_rgb(0x83, 0x9E, 0xF6),
+    button_green: Color32::from_rgb(0x4D, 0xBE, 0x6D),
+    button_red: Color32::from_rgb(0xF6, 0x6E, 0x9F),
     red: Color32::from_rgb(0xE9, 0x40, 0x86),
     orange: Color32::from_rgb(0xC7, 0x74, 0x20),
     blue: Color32::from_rgb(0x65, 0x82, 0xF0),
@@ -594,6 +614,9 @@ impl Palette {
             palette.sidebar = c.neutral(bg - 5);
             palette.separator = c.neutral(bg - 12);
         }
+        palette.button_blue = c.button_color(270, dark);
+        palette.button_green = c.button_color(150, dark);
+        palette.button_red = c.button_color(0, dark);
         palette.red = c.semantic_color(0, dark);
         palette.orange = c.semantic_color(60, dark);
         palette.green = c.semantic_color(150, dark);
@@ -709,8 +732,9 @@ fn visuals(dark: bool, colors: ColorSettings) -> Visuals {
 
 /// A filled accent-colored push button, like a default button on macOS.
 pub fn primary_button(text: &str, palette: Palette) -> egui::Button<'static> {
-    egui::Button::new(egui::RichText::new(text.to_string()).color(Color32::WHITE))
-        .fill(palette.accent)
+    let fill = palette.button_blue;
+    egui::Button::new(egui::RichText::new(text.to_string()).color(contrast_text(fill)))
+        .fill(fill)
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(6))
 }
@@ -866,5 +890,55 @@ mod tests {
         assert_eq!(light_bright.reading, light.reading);
         assert_eq!(light_bright.grammar, light.grammar);
         assert_eq!(dark_dim.reading, dark.reading);
+    }
+
+    #[test]
+    fn button_colors_follow_text_lightness_and_contrast_text() {
+        let def = ColorSettings::default();
+        assert_eq!((def.effective_lightness(false), def.effective_lightness(true)), (49, 67));
+
+        let light = Palette::for_theme(&Visuals::light(), def);
+        assert_eq!(hex_string(light.button_blue), "#4C67E0");
+        assert_eq!(hex_string(light.button_green), "#36884D");
+        assert_eq!(hex_string(light.button_red), "#CA2770");
+        assert_eq!(contrast_text(light.button_blue), Color32::WHITE);
+        assert_eq!(contrast_text(light.button_green), Color32::WHITE);
+        assert_eq!(contrast_text(light.button_red), Color32::WHITE);
+
+        let dark = Palette::for_theme(&Visuals::dark(), def);
+        assert_eq!(hex_string(dark.button_blue), "#839EF6");
+        assert_eq!(hex_string(dark.button_green), "#4DBE6D");
+        assert_eq!(hex_string(dark.button_red), "#F66E9F");
+        let dark_fg = Color32::from_rgb(0x1D, 0x1D, 0x1F);
+        assert_eq!(contrast_text(dark.button_blue), dark_fg);
+        assert_eq!(contrast_text(dark.button_green), dark_fg);
+        assert_eq!(contrast_text(dark.button_red), dark_fg);
+
+        let lum = |c: Color32| u16::from(c.r()) + u16::from(c.g()) + u16::from(c.b());
+        assert!(lum(dark.button_blue) > lum(light.button_blue));
+        assert!(lum(dark.button_green) > lum(light.button_green));
+        assert!(lum(dark.button_red) > lum(light.button_red));
+
+        // Darker bg_dark lowers Mid (and therefore dark button lightness); higher contrast_split widens Light/Dark split.
+        let darker_bg = Palette::for_theme(&Visuals::dark(), ColorSettings { bg_dark: 8, ..def });
+        assert!(lum(darker_bg.button_blue) < lum(dark.button_blue));
+
+        let higher_split = Palette::for_theme(&Visuals::dark(), ColorSettings { contrast_split: 15, ..def });
+        assert!(lum(higher_split.button_blue) > lum(dark.button_blue));
+
+        let sep = ColorSettings {
+            light_mode: LightnessMode::Separate,
+            light_lightness: 42,
+            dark_lightness: 74,
+            ..def
+        };
+        assert_eq!(sep.button_color(270, false), color_to_color32(270, sep.saturation, 42, sep.space));
+        assert_eq!(sep.button_color(270, true), color_to_color32(270, sep.saturation, 74, sep.space));
+
+        // HSL mode rotates hue by -30 degrees consistently with semantic_color.
+        let hsl = ColorSettings { space: ColorSpace::Hsl, ..def };
+        let hsl_dark = Palette::for_theme(&Visuals::dark(), hsl);
+        assert_eq!(hsl_dark.button_blue, hsl.button_color(270, true));
+        assert_ne!(hsl_dark.button_blue, dark.button_blue);
     }
 }

@@ -335,6 +335,8 @@ pub struct Flashcards {
     current: Option<ActiveCard>,
     current_revealed: bool,
     history_revealed: bool,
+    sentence_expanded: bool,
+    last_dict_scroll: Option<((Option<usize>, String, u64), f32)>,
     extra_new_today: usize,
     relearn_cooldown: HashMap<String, u32>,
     drag: Option<SwipeDrag>,
@@ -345,6 +347,8 @@ pub struct Flashcards {
     last_delete_btn_rect: Rect,
     #[cfg(test)]
     last_font_btn_rect: Rect,
+    #[cfg(test)]
+    last_sentence_rect: Rect,
     popups: u64,
     hint_dismissed: bool,
     card_serial: u64,
@@ -386,6 +390,8 @@ impl Flashcards {
             current: None,
             current_revealed: false,
             history_revealed: true,
+            sentence_expanded: false,
+            last_dict_scroll: None,
             extra_new_today: 0,
             relearn_cooldown: HashMap::new(),
             drag: None,
@@ -396,6 +402,8 @@ impl Flashcards {
             last_delete_btn_rect: Rect::NOTHING,
             #[cfg(test)]
             last_font_btn_rect: Rect::NOTHING,
+            #[cfg(test)]
+            last_sentence_rect: Rect::NOTHING,
             popups: 0,
             hint_dismissed: false,
             card_serial: 0,
@@ -462,6 +470,8 @@ impl Flashcards {
     pub fn reset_current(&mut self) {
         self.current = None;
         self.current_revealed = false;
+        self.sentence_expanded = false;
+        self.last_dict_scroll = None;
         self.card_serial = self.card_serial.wrapping_add(1);
         self.kanji_popup = None;
         self.pending_delete = None;
@@ -545,6 +555,8 @@ impl Flashcards {
         }
         self.current = None;
         self.current_revealed = false;
+        self.sentence_expanded = false;
+        self.last_dict_scroll = None;
         self.card_serial = self.card_serial.wrapping_add(1);
         self.kanji_popup = None;
         self.font_popup_open = false;
@@ -564,6 +576,8 @@ impl Flashcards {
             self.history_cursor = None;
             self.current_revealed = false;
         }
+        self.sentence_expanded = false;
+        self.last_dict_scroll = None;
         self.kanji_popup = None;
         self.font_popup_open = false;
         self.drag = None;
@@ -597,6 +611,8 @@ impl Flashcards {
         if self.current.as_ref().is_some_and(|c| c.word == word) {
             self.current = None;
             self.current_revealed = false;
+            self.sentence_expanded = false;
+            self.last_dict_scroll = None;
             self.card_serial = self.card_serial.wrapping_add(1);
         }
         self.kanji_popup = None;
@@ -632,6 +648,8 @@ impl Flashcards {
             } else {
                 self.current = None;
                 self.current_revealed = false;
+                self.sentence_expanded = false;
+                self.last_dict_scroll = None;
                 self.card_serial = self.card_serial.wrapping_add(1);
             }
         }
@@ -640,6 +658,8 @@ impl Flashcards {
         }
         self.current = self.pick_next_card(books, generation, tokenizer, lookup, srs_settings, now_ms);
         self.current_revealed = false;
+        self.sentence_expanded = false;
+        self.last_dict_scroll = None;
         self.card_serial = self.card_serial.wrapping_add(1);
     }
 
@@ -929,6 +949,8 @@ impl Flashcards {
                     Some(i) => i.saturating_sub(1),
                 });
                 self.history_revealed = true;
+                self.sentence_expanded = false;
+                self.last_dict_scroll = None;
                 self.kanji_popup = None;
                 self.pending_delete = None;
                 self.font_popup_open = false;
@@ -940,6 +962,8 @@ impl Flashcards {
                     _ => None,
                 };
                 self.history_revealed = true;
+                self.sentence_expanded = false;
+                self.last_dict_scroll = None;
                 self.kanji_popup = None;
                 self.pending_delete = None;
                 self.font_popup_open = false;
@@ -947,6 +971,8 @@ impl Flashcards {
             }
             if ui.add_enabled(can_next, egui::Button::new("Current")).on_hover_text("Return to current card").clicked() {
                 self.history_cursor = None;
+                self.sentence_expanded = false;
+                self.last_dict_scroll = None;
                 self.kanji_popup = None;
                 self.pending_delete = None;
                 self.font_popup_open = false;
@@ -1043,7 +1069,7 @@ impl Flashcards {
         let body = reader::popup_body(font_size);
         let modal_open = show_settings || self.pending_delete.is_some();
         let card_key = (self.history_cursor, word_key.clone(), if history_info.is_some() { 0 } else { self.card_serial });
-        let active_front_font = self.resolve_front_font(card_key, fonts, revealed, now_ms);
+        let active_front_font = self.resolve_front_font(card_key.clone(), fonts, revealed, now_ms);
         let random_active = active_front_font.is_some();
         if revealed || modal_open || !random_active {
             self.font_popup_open = false;
@@ -1070,8 +1096,10 @@ impl Flashcards {
                     self.pending_delete = None;
                 } else if self.font_popup_open {
                     self.font_popup_open = false;
-                } else {
+                } else if self.kanji_popup.is_some() {
                     self.kanji_popup = None;
+                } else {
+                    self.sentence_expanded = false;
                 }
             }
             if !modal_open {
@@ -1081,6 +1109,8 @@ impl Flashcards {
                     } else {
                         self.current_revealed = !self.current_revealed;
                     }
+                    self.sentence_expanded = false;
+                    self.last_dict_scroll = None;
                     self.font_popup_open = false;
                 }
                 if self.kanji_popup.is_none() && !self.font_popup_open {
@@ -1103,6 +1133,10 @@ impl Flashcards {
         let card_outer_h = (area.height() - buttons_h - gap - bottom_pad).max(180.0);
 
         let mut card_rect = Rect::NOTHING;
+        let mut sentence_rect = Rect::NOTHING;
+        let mut dict_scroll_y: Option<f32> = None;
+        let was_expanded = self.sentence_expanded;
+        let has_sentence = !word_ctx.sentence.is_empty();
         let mut delete_btn_rect = Rect::NOTHING;
         let mut delete_clicked = false;
         let mut font_btn_rect = Rect::NOTHING;
@@ -1128,9 +1162,9 @@ impl Flashcards {
             let mut frame = theme::card(palette);
             if let Some(d) = self.drag.filter(|d| d.locked == Some(true)) {
                 let color = if d.delta.x < 0.0 {
-                    Color32::from_rgb(0xE0, 0x4F, 0x5F)
+                    palette.button_red
                 } else {
-                    palette.green
+                    palette.button_green
                 };
                 frame = frame.stroke(Stroke::new(2.0, color));
             }
@@ -1244,126 +1278,207 @@ impl Flashcards {
                     } else {
                         word_ctx.surface.as_str()
                     };
-                    let has_sentence = !word_ctx.sentence.is_empty();
                     let sent_inner_w = (inner_w - 20.0).max(100.0);
                     let item_gap = body * 0.35;
                     let text_color = ui.visuals().text_color();
-
-                    let (wr_job, wr_h) = if has_sentence {
-                        if let Some(reading) = &word_ctx.parsed.written_reading {
-                            let mut parts = vec![(surface, text_color)];
-                            parts.extend(reader::readings_parts(&[reading.as_str()], palette));
-                            let mut job = reader::colored(ui, &parts, body * 0.95, false);
-                            job.wrap.max_width = sent_inner_w;
-                            let h = ui.painter().layout_job(job.clone()).size().y + item_gap;
-                            (Some(job), h)
-                        } else {
-                            (None, 0.0)
-                        }
-                    } else {
-                        (None, 0.0)
-                    };
-                    let (forms_job, forms_h) = if has_sentence && !word_ctx.parsed.forms.is_empty() {
-                        let forms_text = word_ctx.parsed.forms.join(", ");
-                        let mut job = reader::colored(ui, &[(&forms_text, palette.grammar)], body * 0.9, false);
-                        job.wrap.max_width = sent_inner_w;
-                        let h = ui.painter().layout_job(job.clone()).size().y + item_gap;
-                        (Some(job), h)
-                    } else {
-                        (None, 0.0)
-                    };
-                    let usage_badge = if has_sentence {
-                        used.as_ref().filter(|u| u.part != Part::Faint)
-                    } else {
-                        None
-                    };
-                    let badge_h = if usage_badge.is_some() {
-                        (body * 0.75 * 1.35 + 8.0).max(ui.spacing().interact_size.y) + item_gap
-                    } else {
-                        0.0
-                    };
-                    let has_meta = wr_job.is_some() || forms_job.is_some() || usage_badge.is_some();
-
-                    let (sent_job, sent_text_h, chrome_h, box_h, reserve) = if has_sentence {
-                        let job = sentence_job(ui, &word_ctx.sentence, &word_ctx.highlight, body * 1.05, sent_inner_w, fonts.text_family.clone(), palette);
-                        let text_h = ui.painter().layout_job(job.clone()).size().y;
-                        let ch_h = if word_ctx.chapter_label.is_empty() { 0.0 } else { 15.0 + item_gap };
-                        let meta_h = (if has_meta { 2.0 } else { 0.0 }) + wr_h + forms_h + badge_h;
-                        let chrome_h = 20.0 + ch_h + meta_h + 4.0;
-                        let natural_h = text_h + chrome_h;
-                        let avail_h = (card_inner_bottom - ui.cursor().top()).max(140.0);
-                        let max_box_h = (inner_h * 0.48)
-                            .max(chrome_h + 44.0)
-                            .min((avail_h - 100.0 - 24.0).max(chrome_h + 36.0));
-                        let box_h = natural_h.min(max_box_h);
-                        (Some(job), text_h, chrome_h, box_h, box_h + 24.0)
-                    } else {
-                        (None, 0.0, 0.0, 0.0, 0.0)
-                    };
-
                     let scroll_source = if self.drag.is_some_and(|d| d.locked == Some(true)) {
                         egui::scroll_area::ScrollSource { drag: egui::scroll_area::DragScroll::Never, ..Default::default() }
                     } else {
                         egui::scroll_area::ScrollSource::default()
                     };
-                    let dict_h = (card_inner_bottom - ui.cursor().top() - reserve).max(100.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt(("flashcard-dict", &word_key, self.history_cursor))
-                        .max_height(dict_h)
-                        .auto_shrink([false, false])
-                        .scroll_source(scroll_source)
-                        .show(ui, |ui| {
-                            clicked_kanji = reader::word_ui(
-                                ui,
-                                &word_ctx.parsed,
-                                surface,
-                                lookup,
-                                used.as_ref(),
-                                WordDisplay::Dictionary,
-                                body,
-                                pitch_gap,
-                                palette,
-                            );
-                        });
 
-                    if let Some(job) = sent_job {
+                    if has_sentence && !self.sentence_expanded {
+                        let chevron_w = 16.0;
+                        let line_w = (sent_inner_w - chevron_w).max(60.0);
+                        let collapsed_galley = collapsed_sentence_galley(
+                            ui,
+                            &word_ctx.sentence,
+                            &word_ctx.highlight,
+                            body * 1.05,
+                            line_w,
+                            fonts.text_family.clone(),
+                            palette,
+                        );
+                        let row_h = collapsed_galley.size().y.max(16.0);
+                        let box_h = row_h + 12.0;
+                        let reserve = box_h + 24.0;
+                        let dict_h = (card_inner_bottom - ui.cursor().top() - reserve).max(100.0);
+                        let dict_out = egui::ScrollArea::vertical()
+                            .id_salt(("flashcard-dict", &word_key, self.history_cursor))
+                            .max_height(dict_h)
+                            .auto_shrink([false, false])
+                            .scroll_source(scroll_source)
+                            .show(ui, |ui| {
+                                clicked_kanji = reader::word_ui(
+                                    ui,
+                                    &word_ctx.parsed,
+                                    surface,
+                                    lookup,
+                                    used.as_ref(),
+                                    WordDisplay::Dictionary,
+                                    body,
+                                    pitch_gap,
+                                    palette,
+                                );
+                            });
+                        dict_scroll_y = Some(dict_out.state.clamped_offset().y);
+
                         ui.separator();
-                        let needs_scroll = sent_text_h + chrome_h > box_h;
-                        egui::Frame::new()
+                        let frame_resp = egui::Frame::new()
                             .fill(palette.sidebar)
                             .corner_radius(CornerRadius::same(8))
-                            .inner_margin(egui::Margin::same(10))
+                            .inner_margin(egui::Margin::symmetric(10, 6))
                             .show(ui, |ui| {
-                                ui.set_width(sent_inner_w);
-                                ui.spacing_mut().item_spacing.y = item_gap;
-                                if !word_ctx.chapter_label.is_empty() {
-                                    ui.label(RichText::new(&word_ctx.chapter_label).small().color(palette.secondary_text));
-                                }
-                                if needs_scroll {
-                                    let max_text_h = (box_h - chrome_h).max(36.0);
-                                    egui::ScrollArea::vertical()
-                                        .id_salt(("flashcard-sent", &word_key, self.history_cursor))
-                                        .max_height(max_text_h)
-                                        .auto_shrink([false, true])
-                                        .show(ui, |ui| {
-                                            ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Wrap));
-                                        });
-                                } else {
-                                    ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Wrap));
-                                }
-                                if has_meta {
-                                    ui.add_space(2.0);
-                                }
-                                if let Some(job) = wr_job {
-                                    ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Wrap));
-                                }
-                                if let Some(job) = forms_job {
-                                    ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Wrap));
-                                }
-                                if let Some(u) = usage_badge {
-                                    reader::usage_marker_ui(ui, u, body, palette);
+                                let (rect, _) = ui.allocate_exact_size(vec2(sent_inner_w, row_h), Sense::hover());
+                                if ui.is_rect_visible(rect) {
+                                    let galley_y = rect.center().y - collapsed_galley.size().y * 0.5;
+                                    ui.painter().galley(pos2(rect.left(), galley_y), collapsed_galley, text_color);
+                                    ui.painter().text(
+                                        pos2(rect.right() - 6.0, rect.center().y),
+                                        Align2::CENTER_CENTER,
+                                        "▾",
+                                        FontId::proportional(11.0),
+                                        palette.secondary_text,
+                                    );
                                 }
                             });
+                        sentence_rect = frame_resp.response.rect;
+                        if !modal_open {
+                            frame_resp.response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        }
+                    } else {
+                        let (wr_job, wr_h) = if has_sentence {
+                            if let Some(reading) = &word_ctx.parsed.written_reading {
+                                let mut parts = vec![(surface, text_color)];
+                                parts.extend(reader::readings_parts(&[reading.as_str()], palette));
+                                let mut job = reader::colored(ui, &parts, body * 0.95, false);
+                                job.wrap.max_width = sent_inner_w;
+                                let h = ui.painter().layout_job(job.clone()).size().y + item_gap;
+                                (Some(job), h)
+                            } else {
+                                (None, 0.0)
+                            }
+                        } else {
+                            (None, 0.0)
+                        };
+                        let (forms_job, forms_h) = if has_sentence && !word_ctx.parsed.forms.is_empty() {
+                            let forms_text = word_ctx.parsed.forms.join(", ");
+                            let mut job = reader::colored(ui, &[(&forms_text, palette.grammar)], body * 0.9, false);
+                            job.wrap.max_width = sent_inner_w;
+                            let h = ui.painter().layout_job(job.clone()).size().y + item_gap;
+                            (Some(job), h)
+                        } else {
+                            (None, 0.0)
+                        };
+                        let usage_badge = if has_sentence {
+                            used.as_ref().filter(|u| u.part != Part::Faint)
+                        } else {
+                            None
+                        };
+                        let badge_h = if usage_badge.is_some() {
+                            (body * 0.75 * 1.35 + 8.0).max(ui.spacing().interact_size.y) + item_gap
+                        } else {
+                            0.0
+                        };
+                        let has_meta = wr_job.is_some() || forms_job.is_some() || usage_badge.is_some();
+
+                        let (sent_job, sent_text_h, chrome_h, box_h, reserve) = if has_sentence {
+                            let job = sentence_job(ui, &word_ctx.sentence, &word_ctx.highlight, body * 1.05, sent_inner_w, fonts.text_family.clone(), palette);
+                            let text_h = ui.painter().layout_job(job.clone()).size().y;
+                            let ch_h = if word_ctx.chapter_label.is_empty() { 0.0 } else { 15.0 + item_gap };
+                            let meta_h = (if has_meta { 2.0 } else { 0.0 }) + wr_h + forms_h + badge_h;
+                            let chrome_h = 20.0 + ch_h + meta_h + 4.0;
+                            let natural_h = text_h + chrome_h;
+                            let avail_h = (card_inner_bottom - ui.cursor().top()).max(140.0);
+                            let max_box_h = (inner_h * 0.48)
+                                .max(chrome_h + 44.0)
+                                .min((avail_h - 100.0 - 24.0).max(chrome_h + 36.0));
+                            let box_h = natural_h.min(max_box_h);
+                            (Some(job), text_h, chrome_h, box_h, box_h + 24.0)
+                        } else {
+                            (None, 0.0, 0.0, 0.0, 0.0)
+                        };
+
+                        let dict_h = (card_inner_bottom - ui.cursor().top() - reserve).max(100.0);
+                        let dict_out = egui::ScrollArea::vertical()
+                            .id_salt(("flashcard-dict", &word_key, self.history_cursor))
+                            .max_height(dict_h)
+                            .auto_shrink([false, false])
+                            .scroll_source(scroll_source)
+                            .show(ui, |ui| {
+                                clicked_kanji = reader::word_ui(
+                                    ui,
+                                    &word_ctx.parsed,
+                                    surface,
+                                    lookup,
+                                    used.as_ref(),
+                                    WordDisplay::Dictionary,
+                                    body,
+                                    pitch_gap,
+                                    palette,
+                                );
+                            });
+                        dict_scroll_y = Some(dict_out.state.clamped_offset().y);
+
+                        if let Some(job) = sent_job {
+                            ui.separator();
+                            let needs_scroll = sent_text_h + chrome_h > box_h;
+                            let frame_resp = egui::Frame::new()
+                                .fill(palette.sidebar)
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(egui::Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.set_width(sent_inner_w);
+                                    ui.spacing_mut().item_spacing.y = item_gap;
+                                    if !word_ctx.chapter_label.is_empty() {
+                                        ui.horizontal(|ui| {
+                                            ui.set_width(sent_inner_w);
+                                            ui.label(RichText::new(&word_ctx.chapter_label).small().color(palette.secondary_text));
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                ui.label(RichText::new("▴").small().color(palette.secondary_text));
+                                            });
+                                        });
+                                    }
+                                    if needs_scroll {
+                                        let max_text_h = (box_h - chrome_h).max(36.0);
+                                        egui::ScrollArea::vertical()
+                                            .id_salt(("flashcard-sent", &word_key, self.history_cursor))
+                                            .max_height(max_text_h)
+                                            .auto_shrink([false, true])
+                                            .scroll_source(scroll_source)
+                                            .show(ui, |ui| {
+                                                ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Wrap));
+                                            });
+                                    } else {
+                                        ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Wrap));
+                                    }
+                                    if has_meta {
+                                        ui.add_space(2.0);
+                                    }
+                                    if let Some(job) = wr_job {
+                                        ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Wrap));
+                                    }
+                                    if let Some(job) = forms_job {
+                                        ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Wrap));
+                                    }
+                                    if let Some(u) = usage_badge {
+                                        reader::usage_marker_ui(ui, u, body, palette);
+                                    }
+                                });
+                            sentence_rect = frame_resp.response.rect;
+                            if word_ctx.chapter_label.is_empty() && ui.is_rect_visible(sentence_rect) {
+                                ui.painter().text(
+                                    pos2(sentence_rect.right() - 10.0, sentence_rect.top() + 10.0),
+                                    Align2::RIGHT_TOP,
+                                    "▴",
+                                    FontId::proportional(11.0),
+                                    palette.secondary_text,
+                                );
+                            }
+                            if !modal_open {
+                                frame_resp.response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            }
+                        }
                     }
                 }
             });
@@ -1374,15 +1489,21 @@ impl Flashcards {
                 let threshold = (card_rect.width() * 0.18).clamp(48.0, 110.0);
                 let ready = d.delta.x.abs() >= threshold;
                 let (label, color) = if d.delta.x < 0.0 {
-                    (if ready { "← Release for Wrong" } else { "← Wrong" }, Color32::from_rgb(0xE0, 0x4F, 0x5F))
+                    (if ready { "← Release for Wrong" } else { "← Wrong" }, palette.button_red)
                 } else {
-                    (if ready { "Release for Correct →" } else { "Correct →" }, palette.green)
+                    (if ready { "Release for Correct →" } else { "Correct →" }, palette.button_green)
                 };
                 let banner = Rect::from_center_size(pos2(card_rect.center().x, card_rect.top() + 20.0), vec2(180.0, 26.0));
                 ui.painter().rect_filled(banner, CornerRadius::same(6), color);
-                ui.painter().text(banner.center(), Align2::CENTER_CENTER, label, FontId::proportional(13.0), Color32::WHITE);
+                ui.painter().text(banner.center(), Align2::CENTER_CENTER, label, FontId::proportional(13.0), theme::contrast_text(color));
             }
         });
+
+        let dict_offset_changed = match (dict_scroll_y, &self.last_dict_scroll) {
+            (Some(y), Some((prev_key, prev_y))) if *prev_key == card_key => (y - prev_y).abs() > 1.0,
+            _ => false,
+        };
+        self.last_dict_scroll = dict_scroll_y.map(|y| (card_key.clone(), y));
 
         // Action buttons pinned cleanly above the bottom edge of the viewport
         ui.scope_builder(egui::UiBuilder::new().max_rect(buttons_rect), |ui| {
@@ -1398,14 +1519,14 @@ impl Flashcards {
                         let again_hint = srs::preview_next_interval(card_state, &word_key, GRADE_AGAIN, card_t, srs_settings);
                         let half = ((card_width - 8.0) / 2.0).max(100.0);
                         let wrong_btn = egui::Button::new(format!("← Wrong ({again_hint})"))
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(0xE0, 0x4F, 0x5F)));
+                            .stroke(Stroke::new(1.0, palette.button_red));
                         if ui.add_sized([half, buttons_h], wrong_btn).clicked() {
                             button_grade = Some(GRADE_AGAIN);
                         }
                         let right_btn = egui::Button::new(
-                            RichText::new(format!("Correct ({good_hint}) →")).color(Color32::WHITE),
+                            RichText::new(format!("Correct ({good_hint}) →")).color(theme::contrast_text(palette.button_green)),
                         )
-                        .fill(palette.green)
+                        .fill(palette.button_green)
                         .stroke(Stroke::NONE)
                         .corner_radius(CornerRadius::same(6));
                         if ui.add_sized([half, buttons_h], right_btn).clicked() {
@@ -1432,10 +1553,13 @@ impl Flashcards {
         {
             self.last_delete_btn_rect = delete_btn_rect;
             self.last_font_btn_rect = font_btn_rect;
+            self.last_sentence_rect = sentence_rect;
         }
 
         if flip_requested {
             self.font_popup_open = false;
+            self.sentence_expanded = false;
+            self.last_dict_scroll = None;
             if history_info.is_some() {
                 self.history_revealed = true;
             } else {
@@ -1510,12 +1634,32 @@ impl Flashcards {
                             card_rect.contains(p) && !delete_btn_rect.contains(p) && ctx.layer_id_at(p) == Some(ui.layer_id())
                         })
                     {
-                        if history_info.is_some() {
-                            self.history_revealed = false;
+                        let tapped_sentence = has_sentence
+                            && sentence_rect.contains(drag.origin)
+                            && release_pos.is_some_and(|p| sentence_rect.contains(p));
+                        if tapped_sentence {
+                            self.sentence_expanded = !self.sentence_expanded;
+                            ctx.request_repaint();
                         } else {
-                            self.current_revealed = false;
+                            if history_info.is_some() {
+                                self.history_revealed = false;
+                            } else {
+                                self.current_revealed = false;
+                            }
+                            self.sentence_expanded = false;
                         }
                     }
+                }
+            }
+            if was_expanded && revealed && !modal_open && self.kanji_popup.is_none() {
+                let wheel_scrolled_card = ctx.input(|i| {
+                    i.smooth_scroll_delta.y.abs() > 0.5
+                        && i.pointer.latest_pos().is_some_and(|p| card_rect.contains(p) && !sentence_rect.contains(p))
+                });
+                let drag_scrolled_card = self.drag.is_some_and(|d| d.locked == Some(false) && !sentence_rect.contains(d.origin));
+                if dict_offset_changed || wheel_scrolled_card || drag_scrolled_card {
+                    self.sentence_expanded = false;
+                    ctx.request_repaint();
                 }
             }
         } else {
@@ -1632,8 +1776,8 @@ impl Flashcards {
                             cancel = true;
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let del_btn = egui::Button::new(RichText::new("Delete permanently").color(Color32::WHITE))
-                                .fill(Color32::from_rgb(0xE0, 0x4F, 0x5F))
+                            let del_btn = egui::Button::new(RichText::new("Delete permanently").color(theme::contrast_text(palette.button_red)))
+                                .fill(palette.button_red)
                                 .stroke(Stroke::NONE)
                                 .corner_radius(CornerRadius::same(6));
                             if ui.add(del_btn).clicked() {
@@ -1741,7 +1885,7 @@ fn delete_card_button(ui: &mut Ui, palette: Palette) -> egui::Response {
     if ui.is_rect_visible(rect) {
         let hovered = resp.hovered() || resp.is_pointer_button_down_on();
         let color = if hovered {
-            Color32::from_rgb(0xE0, 0x4F, 0x5F)
+            palette.button_red
         } else {
             palette.secondary_text.gamma_multiply(0.50)
         };
@@ -1804,18 +1948,22 @@ fn make_action(t: u64, word: &str, grade: u8, ctx: &WordContext, history_info: &
     }
 }
 
-fn sentence_job(ui: &Ui, sentence: &str, highlight: &Range<usize>, size: f32, max_width: f32, text_family: egui::FontFamily, palette: Palette) -> egui::text::LayoutJob {
-    let text_color = ui.visuals().text_color();
-    let mut job = egui::text::LayoutJob::default();
-    let font = FontId::new(size, text_family);
-    let hl_start = highlight.start.min(sentence.len());
-    let hl_end = highlight.end.clamp(hl_start, sentence.len());
-    if hl_start < hl_end && sentence.is_char_boundary(hl_start) && sentence.is_char_boundary(hl_end) {
+fn append_highlighted_sentence(
+    job: &mut egui::text::LayoutJob,
+    text: &str,
+    highlight: &Range<usize>,
+    font: &FontId,
+    text_color: Color32,
+    palette: Palette,
+) {
+    let hl_start = highlight.start.min(text.len());
+    let hl_end = highlight.end.clamp(hl_start, text.len());
+    if hl_start < hl_end && text.is_char_boundary(hl_start) && text.is_char_boundary(hl_end) {
         if hl_start > 0 {
-            job.append(&sentence[..hl_start], 0.0, egui::TextFormat { font_id: font.clone(), color: text_color, ..Default::default() });
+            job.append(&text[..hl_start], 0.0, egui::TextFormat { font_id: font.clone(), color: text_color, ..Default::default() });
         }
         job.append(
-            &sentence[hl_start..hl_end],
+            &text[hl_start..hl_end],
             0.0,
             egui::TextFormat {
                 font_id: font.clone(),
@@ -1824,14 +1972,94 @@ fn sentence_job(ui: &Ui, sentence: &str, highlight: &Range<usize>, size: f32, ma
                 ..Default::default()
             },
         );
-        if hl_end < sentence.len() {
-            job.append(&sentence[hl_end..], 0.0, egui::TextFormat { font_id: font, color: text_color, ..Default::default() });
+        if hl_end < text.len() {
+            job.append(&text[hl_end..], 0.0, egui::TextFormat { font_id: font.clone(), color: text_color, ..Default::default() });
         }
     } else {
-        job.append(sentence, 0.0, egui::TextFormat { font_id: font, color: text_color, ..Default::default() });
+        job.append(text, 0.0, egui::TextFormat { font_id: font.clone(), color: text_color, ..Default::default() });
     }
+}
+
+fn sentence_job(ui: &Ui, sentence: &str, highlight: &Range<usize>, size: f32, max_width: f32, text_family: egui::FontFamily, palette: Palette) -> egui::text::LayoutJob {
+    let text_color = ui.visuals().text_color();
+    let mut job = egui::text::LayoutJob::default();
+    let font = FontId::new(size, text_family);
+    append_highlighted_sentence(&mut job, sentence, highlight, &font, text_color, palette);
     job.wrap.max_width = max_width;
     job
+}
+
+fn collapsed_sentence_galley(
+    ui: &Ui,
+    sentence: &str,
+    highlight: &Range<usize>,
+    size: f32,
+    max_width: f32,
+    text_family: egui::FontFamily,
+    palette: Palette,
+) -> std::sync::Arc<egui::Galley> {
+    let hl_start = sentence.floor_char_boundary(highlight.start.min(sentence.len()));
+    let hl_end = sentence.ceil_char_boundary(highlight.end.clamp(hl_start, sentence.len())).max(hl_start);
+    let full_job = sentence_job(ui, sentence, &(hl_start..hl_end), size, max_width, text_family.clone(), palette);
+    let full_galley = ui.painter().layout_job(full_job);
+    if full_galley.rows.len() <= 1 {
+        return full_galley;
+    }
+
+    let mut row_ranges: Vec<Range<usize>> = Vec::with_capacity(full_galley.rows.len());
+    let mut byte_idx = 0usize;
+    for placed in &full_galley.rows {
+        let mut row_start = None;
+        for glyph in &placed.row.glyphs {
+            while let Some(c) = sentence[byte_idx..].chars().next() {
+                if c != glyph.chr && matches!(c, ' ' | '\n' | '\r') {
+                    byte_idx += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if row_start.is_none() {
+                row_start = Some(byte_idx);
+            }
+            if let Some(c) = sentence[byte_idx..].chars().next() {
+                byte_idx += c.len_utf8();
+            }
+        }
+        let start = row_start.unwrap_or(byte_idx);
+        row_ranges.push(start..byte_idx);
+    }
+
+    let row_idx = row_ranges
+        .iter()
+        .position(|r| r.start <= hl_start && hl_start < r.end)
+        .or_else(|| row_ranges.iter().rposition(|r| r.start <= hl_start))
+        .unwrap_or(0);
+    let mut slice_start = row_ranges.get(row_idx).map_or(0, |r| r.start).min(hl_start);
+
+    let text_color = ui.visuals().text_color();
+    let font = FontId::new(size, text_family);
+    let ellipsis_w = ui.painter().layout_no_wrap("…".to_string(), font.clone(), palette.secondary_text).size().x;
+    let trailing_w = if hl_end < sentence.len() { ellipsis_w } else { 0.0 };
+    while slice_start < hl_start {
+        let lead_w = if slice_start > 0 { ellipsis_w } else { 0.0 };
+        let prefix_w = ui.painter().layout_no_wrap(sentence[slice_start..hl_end].to_string(), font.clone(), text_color).size().x;
+        if lead_w + prefix_w + trailing_w <= max_width {
+            break;
+        }
+        let Some(c) = sentence[slice_start..].chars().next() else {
+            break;
+        };
+        slice_start += c.len_utf8();
+    }
+
+    let mut job = egui::text::LayoutJob::default();
+    if slice_start > 0 {
+        job.append("…", 0.0, egui::TextFormat { font_id: font.clone(), color: palette.secondary_text, ..Default::default() });
+    }
+    let rel_hl = (hl_start - slice_start)..(hl_end - slice_start);
+    append_highlighted_sentence(&mut job, &sentence[slice_start..], &rel_hl, &font, text_color, palette);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_width);
+    ui.painter().layout_job(job)
 }
 
 #[cfg(test)]
@@ -1988,6 +2216,8 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn card_back_keeps_dictionary_order_and_puts_conjugation_and_usage_below_sentence() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+
         let mut tok = tokenizer();
         let lookup = Lookup::embedded();
         let book = make_book(&[("第1話", "犬が走った。大丈夫負けない。")], None);
@@ -1998,7 +2228,8 @@ mod tests {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
 
-        let mut render_back = |target_key: &str| -> Vec<(String, f32)> {
+        let mut t = 1.0_f64;
+        let mut render_back = |target_key: &str| -> (Vec<(String, f32)>, Vec<(String, f32)>) {
             let mut fc = Flashcards::new(books[0].id);
             let word_ctx = fc.cache.find_word(&books[0], 0, target_key, &mut tok, 1).unwrap();
             fc.current = Some(ActiveCard {
@@ -2008,26 +2239,42 @@ mod tests {
                 shown_ms: now_ms,
             });
             fc.current_revealed = true;
-            let input = egui::RawInput {
-                time: Some(1.0),
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 760.0))),
-                ..Default::default()
-            };
-            let mut output = ctx.run_ui(input, |ui| {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    fc.ui(ui, &books, 1, Some(&mut tok), Some(&lookup), &settings, now_ms, 20.0, reader::DEFAULT_PITCH_GAP, &FlashcardFontConfig::default(), palette, false);
+            let mut run_frame = |fc: &mut Flashcards, events: Vec<Event>| -> Vec<(String, f32)> {
+                t += 0.05;
+                let input = RawInput {
+                    time: Some(t),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 760.0))),
+                    events,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        fc.ui(ui, &books, 1, Some(&mut tok), Some(&lookup), &settings, now_ms, 20.0, reader::DEFAULT_PITCH_GAP, &FlashcardFontConfig::default(), palette, false);
+                    });
                 });
-            });
-            output.textures_delta.clear();
-            let mut items = Vec::new();
-            for clipped in &output.shapes {
-                collect_text_positions(&clipped.shape, &mut items);
-            }
-            items
+                output.textures_delta.clear();
+                let mut items = Vec::new();
+                for clipped in &output.shapes {
+                    collect_text_positions(&clipped.shape, &mut items);
+                }
+                items
+            };
+
+            let collapsed_items = run_frame(&mut fc, vec![]);
+            let sent_pos = fc.last_sentence_rect.center();
+            run_frame(&mut fc, vec![Event::PointerMoved(sent_pos)]);
+            run_frame(&mut fc, vec![Event::PointerButton { pos: sent_pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+            run_frame(&mut fc, vec![Event::PointerButton { pos: sent_pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+            let expanded_items = run_frame(&mut fc, vec![]);
+            assert!(fc.sentence_expanded);
+            (collapsed_items, expanded_items)
         };
 
-        // 1. Conjugated verb "走る" in "犬が走った。" -> conjugation & "as used here" appear below sentence
-        let run_items = render_back("走る");
+        // 1. Conjugated verb "走る" in "犬が走った。" -> collapsed hides metadata; expanded puts conjugation & "as used here" below sentence
+        let (run_collapsed, run_items) = render_back("走る");
+        assert!(run_collapsed.iter().any(|(t, _)| t.contains("走った")));
+        assert!(!run_collapsed.iter().any(|(t, _)| t.contains("past (た)")));
+        assert!(!run_collapsed.iter().any(|(t, _)| t.contains("as used here:")));
         let sent_y = run_items.iter().find(|(t, _)| t.contains("走った")).map(|(_, y)| *y).unwrap();
         let form_y = run_items.iter().find(|(t, _)| t.contains("past (た)")).map(|(_, y)| *y).unwrap();
         let used_y = run_items.iter().find(|(t, _)| t.contains("as used here:")).map(|(_, y)| *y).unwrap();
@@ -2037,7 +2284,8 @@ mod tests {
         assert_eq!(run_items.iter().filter(|(t, _)| t.contains("past (た)")).count(), 1);
 
         // 2. "大丈夫" in "大丈夫負けない。" -> dictionary senses stay 1. then 2., and "as used here: adverb (sense 2)" sits below sentence
-        let dj_items = render_back("大丈夫");
+        let (dj_collapsed, dj_items) = render_back("大丈夫");
+        assert!(!dj_collapsed.iter().any(|(t, _)| t.contains("as used here:")));
         let head_y = dj_items.iter().find(|(t, _)| t == "大").map(|(_, y)| *y).unwrap();
         let read_y = dj_items.iter().find(|(t, _)| t.contains("だいじょうぶ")).map(|(_, y)| *y).unwrap();
         assert!(read_y > head_y, "pronunciation must start on a new line: {dj_items:?}");
@@ -2051,6 +2299,163 @@ mod tests {
             .map(|(_, y)| *y)
             .unwrap();
         assert!(dj_used_y > dj_sent_y, "'as used here' must appear below example sentence: {dj_items:?}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn example_sentence_collapses_to_target_line_and_toggles_on_click_or_card_scroll() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+
+        let mut tok = tokenizer();
+        let lookup = Lookup::embedded();
+        let long_sentence = "朝早く起きて冷たい水で顔を洗い、静かな道をしばらく歩いたあとで、公園のベンチに座った猫が静かに昼寝を始めたのを見つめていた。";
+        let book = make_book(&[("第1話：長い朝", long_sentence)], None);
+        let books = [book];
+        let settings = SrsSettings::default();
+        let now_ms = 1_800_000_000_000;
+        let palette = Palette::of(&egui::Visuals::light());
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+
+        let mut fc = Flashcards::new(books[0].id);
+        let word_ctx = fc.cache.find_word(&books[0], 0, "猫", &mut tok, 1).unwrap();
+        fc.current = Some(ActiveCard {
+            word: "猫".into(),
+            kind: CardOrigin::New { chapter: 0 },
+            context: Some(word_ctx),
+            shown_ms: now_ms,
+        });
+        fc.current_revealed = true;
+
+        fn collect_rendered_lines(shape: &egui::epaint::Shape, out: &mut Vec<(String, usize)>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => {
+                    let rendered: String = text
+                        .galley
+                        .rows
+                        .iter()
+                        .map(|r| r.row.glyphs.iter().map(|g| g.chr).collect::<String>())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    out.push((rendered, text.galley.rows.len()));
+                }
+                egui::epaint::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        collect_rendered_lines(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut t = 1.0_f64;
+        let mut run = |fc: &mut Flashcards, events: Vec<Event>| -> Vec<(String, usize)> {
+            t += 0.05;
+            let input = RawInput {
+                time: Some(t),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360.0, 680.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    fc.ui(ui, &books, 1, Some(&mut tok), Some(&lookup), &settings, now_ms, 20.0, reader::DEFAULT_PITCH_GAP, &FlashcardFontConfig::default(), palette, false);
+                });
+            });
+            output.textures_delta.clear();
+            let mut items = Vec::new();
+            for clipped in &output.shapes {
+                collect_rendered_lines(&clipped.shape, &mut items);
+            }
+            items
+        };
+
+        let click = |fc: &mut Flashcards, run: &mut dyn FnMut(&mut Flashcards, Vec<Event>) -> Vec<(String, usize)>, pos: Pos2| {
+            run(fc, vec![Event::PointerMoved(pos)]);
+            run(fc, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+            run(fc, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        };
+
+        // 1. Collapsed by default: strictly 1 visual line containing the target word ("猫"), omitting start/end lines & metadata
+        let collapsed_texts = run(&mut fc, vec![]);
+        assert!(!fc.sentence_expanded);
+        assert!(fc.last_sentence_rect.height() < 60.0, "collapsed box too tall: {}", fc.last_sentence_rect.height());
+        let (line_text, row_count) = collapsed_texts
+            .iter()
+            .find(|(s, _)| s.contains('猫') && s.contains('…'))
+            .expect("expected truncated single line containing 猫");
+        assert_eq!(*row_count, 1, "collapsed sentence must render on a single row: {line_text}");
+        assert!(!line_text.contains("朝早く"), "collapsed line should start at the line containing 猫, got: {line_text}");
+        assert!(!line_text.contains("見つめて"), "collapsed line should omit trailing lines, got: {line_text}");
+        assert_eq!(collapsed_texts.iter().filter(|(s, _)| s.contains("第1話：長い朝")).count(), 1);
+        assert!(!collapsed_texts.iter().any(|(s, _)| s.contains("as used here:")));
+
+        let collapsed_h = fc.last_sentence_rect.height();
+
+        // 2. Clicking sentence area expands it without flipping the card
+        let pos = fc.last_sentence_rect.center();
+        click(&mut fc, &mut run, pos);
+        let expanded_texts = run(&mut fc, vec![]);
+        assert!(fc.current_revealed);
+        assert!(fc.sentence_expanded);
+        assert!(fc.last_sentence_rect.height() > collapsed_h + 20.0);
+        assert!(expanded_texts.iter().any(|(s, _)| s.contains("朝早く")));
+        assert_eq!(expanded_texts.iter().filter(|(s, _)| s.contains("第1話：長い朝")).count(), 2);
+        assert!(expanded_texts.iter().any(|(s, _)| s.contains("as used here:")));
+
+        // 3. Clicking sentence area again collapses it without flipping the card
+        let pos = fc.last_sentence_rect.center();
+        click(&mut fc, &mut run, pos);
+        run(&mut fc, vec![]);
+        assert!(fc.current_revealed);
+        assert!(!fc.sentence_expanded);
+
+        // 4. Expand again, then mouse-wheel scroll in card dictionary area (outside sentence_rect) -> collapses
+        let pos = fc.last_sentence_rect.center();
+        click(&mut fc, &mut run, pos);
+        run(&mut fc, vec![]);
+        assert!(fc.sentence_expanded);
+        let dict_pos = pos2(180.0, 250.0);
+        assert!(!fc.last_sentence_rect.contains(dict_pos));
+        run(&mut fc, vec![
+            Event::PointerMoved(dict_pos),
+            Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -40.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Modifiers::NONE },
+        ]);
+        run(&mut fc, vec![]);
+        assert!(fc.current_revealed);
+        assert!(!fc.sentence_expanded);
+
+        // 5. Expand again, then vertical touch/pointer drag in dictionary area (> 12px) -> collapses and stays revealed after release
+        let pos = fc.last_sentence_rect.center();
+        click(&mut fc, &mut run, pos);
+        run(&mut fc, vec![]);
+        assert!(fc.sentence_expanded);
+        run(&mut fc, vec![Event::PointerMoved(dict_pos)]);
+        run(&mut fc, vec![Event::PointerButton { pos: dict_pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        run(&mut fc, vec![Event::PointerMoved(dict_pos - vec2(0.0, 30.0))]);
+        run(&mut fc, vec![]);
+        assert!(!fc.sentence_expanded);
+        run(&mut fc, vec![Event::PointerButton { pos: dict_pos - vec2(0.0, 30.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        assert!(fc.current_revealed);
+        assert!(!fc.sentence_expanded);
+
+        // 6. Expand again, then scroll inside sentence_rect -> remains expanded
+        let pos = fc.last_sentence_rect.center();
+        click(&mut fc, &mut run, pos);
+        run(&mut fc, vec![]);
+        assert!(fc.sentence_expanded);
+        let sent_pos = fc.last_sentence_rect.center();
+        run(&mut fc, vec![
+            Event::PointerMoved(sent_pos),
+            Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -24.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Modifiers::NONE },
+        ]);
+        run(&mut fc, vec![]);
+        assert!(fc.sentence_expanded);
+
+        // 7. Tap outside sentence_rect on the back -> flips to front and resets sentence_expanded
+        click(&mut fc, &mut run, dict_pos);
+        assert!(!fc.current_revealed);
+        assert!(!fc.sentence_expanded);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
