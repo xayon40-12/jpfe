@@ -233,6 +233,20 @@ mod tests {
     }
 
     #[test]
+    fn prefer_kanji_front_defaults_true_and_tracks_modified() {
+        let legacy = SavedState::load(Some(br#"{"srs":{"target_retention":0.85}}"#));
+        assert!(legacy.srs.prefer_kanji_front);
+        assert_eq!(legacy.settings_modified, 0);
+
+        let changed = SavedState::load(Some(br#"{"srs":{"prefer_kanji_front":false}}"#));
+        assert!(!changed.srs.prefer_kanji_front);
+        assert_eq!(changed.settings_modified, 1);
+
+        let roundtrip = SavedState::load(Some(&serde_json::to_vec(&changed).unwrap()));
+        assert!(!roundtrip.srs.prefer_kanji_front);
+    }
+
+    #[test]
     fn a_change_always_replaces_the_record_it_changes() {
         assert_eq!(stamp_at(1000, 10), 1000);
         // Another device's clock was ahead: just after its time

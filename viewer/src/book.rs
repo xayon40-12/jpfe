@@ -295,6 +295,12 @@ impl Book {
         self.analyzer.words.get(word).and_then(|w| w.usual_spelling()).map_or(word, |s| s.spelling.as_str())
     }
 
+    /// How this book writes a word when preferring kanji: the kanji spelling used most often if the book ever
+    /// writes the word with kanji, otherwise [`Self::spelling`].
+    pub fn kanji_spelling<'a>(&'a self, word: &'a str) -> &'a str {
+        self.analyzer.words.get(word).and_then(|w| w.kanji_spelling()).map_or(word, |s| s.spelling.as_str())
+    }
+
     /// Position of the first chapter containing `key` (`None` if the book lacks the word).
     pub fn first_chapter_of(&self, key: &str) -> Option<usize> {
         self.analyzer.words.get(key).map(|w| w.first_chapter)
@@ -762,20 +768,29 @@ mod tests {
     #[test]
     fn keeps_words_by_dictionary_form_and_shows_the_books_spelling() {
         let spelled = |word: &str, spelling: &str| ParsedWord { spelling: spelling.into(), ..tokens(&[word]).remove(0) };
-        let pending = pending(
+        let book_pending = pending(
             SavedBook { id: 1, name: "A".into(), file_name: "A.epub".into(), learned: Some(0), ..SavedBook::default() },
             vec![Chapter { index: 1, title: "第1話".into(), text: String::new() }],
             vec![vec![spelled("出来る", "できる"), spelled("出来る", "できる"), spelled("出来る", "出来る")]],
         );
-        let book = pending.finish(&Settings { min_book_count: 1, min_chapters: 1, ..Settings::default() }, None);
+        let book = book_pending.finish(&Settings { min_book_count: 1, min_chapters: 1, ..Settings::default() }, None);
         // Matched across books by its dictionary form, however this book spells it
         assert_eq!(book.words, [vec!["出来る"]]);
         assert_eq!(book.spelling("出来る"), "できる");
+        assert_eq!(book.kanji_spelling("出来る"), "出来る");
         let stats = Book::stats(std::slice::from_ref(&book), 0);
         let mut zip = zip::ZipArchive::new(Cursor::new(stats.words_zip(&book).unwrap())).unwrap();
         let mut text = String::new();
         zip.by_index(0).unwrap().read_to_string(&mut text).unwrap();
         assert_eq!(text, "できる\n");
+
+        let kana_only = pending(
+            SavedBook { id: 2, name: "B".into(), file_name: "B.epub".into(), learned: None, ..SavedBook::default() },
+            vec![Chapter { index: 1, title: "第1話".into(), text: String::new() }],
+            vec![vec![spelled("出来る", "できる"), spelled("出来る", "できる")]],
+        )
+        .finish(&Settings { min_book_count: 1, min_chapters: 1, ..Settings::default() }, None);
+        assert_eq!(kana_only.kanji_spelling("出来る"), "できる");
     }
 
     #[test]

@@ -1672,6 +1672,11 @@ impl ViewerApp {
             ui,
             &format!("Live damping α: {:.2} · Today's new-word limit: {}", self.edited_srs_settings.alpha, quota),
         );
+        ui.checkbox(&mut self.edited_srs_settings.prefer_kanji_front, "Prefer kanji on flashcard front");
+        note(
+            ui,
+            "Show the kanji spelling on the front whenever the book uses it, even if kana is more frequent. Off, uses whichever spelling appears most often in the book.",
+        );
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             if ui

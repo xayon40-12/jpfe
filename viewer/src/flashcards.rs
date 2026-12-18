@@ -33,6 +33,7 @@ const HOLD_PEEK_SECS: f64 = 0.18;
 pub struct WordContext {
     pub key: String,
     pub display_word: String,
+    pub kanji_display_word: String,
     pub parsed: ParsedWord,
     pub next: Next,
     pub surface: String,
@@ -43,6 +44,17 @@ pub struct WordContext {
     pub chapter_label: String,
     /// 0-based index of this word's first occurrence among the chapter's listed words.
     pub word_index: usize,
+}
+
+impl WordContext {
+    /// Spelling shown on the front of the card according to the `prefer_kanji_front` setting.
+    pub fn front_word(&self, prefer_kanji: bool) -> &str {
+        if prefer_kanji {
+            &self.kanji_display_word
+        } else {
+            &self.display_word
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -206,9 +218,11 @@ fn build_context(
     let surface = text.get(word.span.clone()).unwrap_or(&word.spelling).to_string();
     let (sentence, highlight) = reader::extract_sentence(text, word.span.clone());
     let display_word = book.spelling(&key).to_string();
+    let kanji_display_word = book.kanji_spelling(&key).to_string();
     WordContext {
         key,
         display_word,
+        kanji_display_word,
         parsed: word.clone(),
         next,
         surface,
@@ -228,6 +242,7 @@ fn synthetic_context(key: &str, active_book: Option<&Book>) -> WordContext {
         None => (key.to_string(), String::new(), None),
     };
     let display_word = active_book.map_or_else(|| base.clone(), |b| b.spelling(key).to_string());
+    let kanji_display_word = active_book.map_or_else(|| base.clone(), |b| b.kanji_spelling(key).to_string());
     let parsed = ParsedWord {
         base_word: base,
         spelling: display_word.clone(),
@@ -244,6 +259,7 @@ fn synthetic_context(key: &str, active_book: Option<&Book>) -> WordContext {
     WordContext {
         key: key.to_string(),
         display_word,
+        kanji_display_word,
         parsed,
         next: Next::Nothing,
         surface: String::new(),
@@ -1066,6 +1082,7 @@ impl Flashcards {
         };
 
         let revealed = if history_info.is_some() { self.history_revealed } else { self.current_revealed };
+        let front_word = word_ctx.front_word(srs_settings.prefer_kanji_front);
         let body = reader::popup_body(font_size);
         let modal_open = show_settings || self.pending_delete.is_some();
         let card_key = (self.history_cursor, word_key.clone(), if history_info.is_some() { 0 } else { self.card_serial });
@@ -1222,7 +1239,7 @@ impl Flashcards {
                             } else {
                                 egui::FontFamily::Proportional
                             };
-                            ui.label(RichText::new(&word_ctx.display_word).font(FontId::new(word_size, word_family)));
+                            ui.label(RichText::new(front_word).font(FontId::new(word_size, word_family)));
                             if !peeking_default && !self.hint_dismissed {
                                 ui.add_space(18.0);
                                 let hint = if random_active {
@@ -1274,7 +1291,7 @@ impl Flashcards {
 
                     let used = lookup.map(|l| usage(&l.words, &word_ctx.parsed, word_ctx.next));
                     let surface = if word_ctx.surface.is_empty() {
-                        word_ctx.display_word.as_str()
+                        front_word
                     } else {
                         word_ctx.surface.as_str()
                     };
@@ -1539,7 +1556,7 @@ impl Flashcards {
         ui.advance_cursor_after_rect(area);
 
         if delete_clicked {
-            self.pending_delete = Some((word_key.clone(), word_ctx.display_word.clone()));
+            self.pending_delete = Some((word_key.clone(), front_word.to_string()));
             self.font_popup_open = false;
             self.drag = None;
             self.kanji_popup = None;
@@ -3098,5 +3115,61 @@ mod tests {
             format!("{:.1} yr", days as f64 / 365.0)
         };
         assert_eq!(first_label, format!("Correct ({expected_hint}) →"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn front_prefers_kanji_when_present_in_book_and_respects_setting() {
+        use egui::RawInput;
+
+        let mut tok = tokenizer();
+        let lookup = Lookup::embedded();
+        // "できる" appears twice in kana and once in kanji "出来る" -> usual spelling is "できる", kanji spelling is "出来る".
+        // "ねこ" appears only in kana -> stays "ねこ" even when prefer_kanji_front is true.
+        let book = make_book(&[("第1話", "できる。できる。出来る。")], None);
+        let kana_only_book = make_book(&[("第1話", "ねこ。")], None);
+        let books_kanji = [book];
+        let books_kana = [kana_only_book];
+
+        let now_ms = 1_800_000_000_000;
+        let palette = Palette::of(&egui::Visuals::light());
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+
+        let mut render_front = |fc: &mut Flashcards, books: &[Book], settings: &SrsSettings, time: f64| -> Vec<String> {
+            fc.sync_events(&[], 1, settings);
+            let input = RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 700.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    fc.ui(ui, books, 1, Some(&mut tok), Some(&lookup), settings, now_ms, 20.0, reader::DEFAULT_PITCH_GAP, &FlashcardFontConfig::default(), palette, false);
+                });
+            });
+            output.textures_delta.clear();
+            let mut items = Vec::new();
+            for clipped in &output.shapes {
+                collect_text_positions(&clipped.shape, &mut items);
+            }
+            items.into_iter().map(|(t, _)| t).collect()
+        };
+
+        let mut fc = Flashcards::new(books_kanji[0].id);
+        let prefer_kanji = SrsSettings::default();
+        assert!(prefer_kanji.prefer_kanji_front);
+        let texts_kanji = render_front(&mut fc, &books_kanji, &prefer_kanji, 1.0);
+        assert!(texts_kanji.iter().any(|t| t == "出来る"), "expected kanji front 出来る: {texts_kanji:?}");
+
+        // Toggling prefer_kanji_front off immediately switches the same active card to most-frequent kana ("できる").
+        let prefer_freq = SrsSettings { prefer_kanji_front: false, ..SrsSettings::default() };
+        let texts_freq = render_front(&mut fc, &books_kanji, &prefer_freq, 2.0);
+        assert!(texts_freq.iter().any(|t| t == "できる"), "expected most-frequent front できる: {texts_freq:?}");
+
+        // When the book never uses kanji for a word, prefer_kanji_front still displays kana.
+        let mut fc_kana = Flashcards::new(books_kana[0].id);
+        let texts_kana_only = render_front(&mut fc_kana, &books_kana, &prefer_kanji, 3.0);
+        assert!(texts_kana_only.iter().any(|t| t == "ねこ"), "expected kana front ねこ: {texts_kana_only:?}");
     }
 }

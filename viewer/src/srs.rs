@@ -52,6 +52,9 @@ pub struct SrsSettings {
     pub alpha: f64,
     /// Last study day when live `alpha` adaptation ran (0 before the first adaptation).
     pub alpha_day: u64,
+    /// Show the kanji spelling on the front of flashcards whenever the book uses one, instead of whichever
+    /// spelling is most frequent in the book (default `true`).
+    pub prefer_kanji_front: bool,
 }
 
 impl Default for SrsSettings {
@@ -62,6 +65,7 @@ impl Default for SrsSettings {
             max_new_per_day: 40,
             alpha: 6.5,
             alpha_day: 0,
+            prefer_kanji_front: true,
         }
     }
 }
@@ -74,6 +78,7 @@ impl SrsSettings {
             max_new_per_day: self.max_new_per_day.clamp(5, 100),
             alpha: self.alpha.clamp(3.0, 12.0),
             alpha_day: self.alpha_day,
+            prefer_kanji_front: self.prefer_kanji_front,
         }
     }
 }

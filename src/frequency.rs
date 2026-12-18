@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::Result;
 
 use crate::models::{Chapter, WordEntry};
-use crate::tokenizer::{JapaneseTokenizer, ParsedWord};
+use crate::tokenizer::{is_cjk_kanji, JapaneseTokenizer, ParsedWord};
 #[cfg(test)]
 use crate::tokenizer::WordKind;
 
@@ -33,6 +33,17 @@ impl BookWord {
     /// The spelling the book uses most (the first one used, on a tie), and its reading.
     pub fn usual_spelling(&self) -> Option<&Spelling> {
         self.spellings.iter().rev().max_by_key(|s| s.count)
+    }
+
+    /// The kanji spelling the book uses most (the first one used, on a tie), or [`Self::usual_spelling`]
+    /// when the book only writes the word in kana.
+    pub fn kanji_spelling(&self) -> Option<&Spelling> {
+        self.spellings
+            .iter()
+            .rev()
+            .filter(|s| s.spelling.chars().any(is_cjk_kanji))
+            .max_by_key(|s| s.count)
+            .or_else(|| self.usual_spelling())
     }
 }
 
@@ -222,6 +233,34 @@ mod tests {
         assert_eq!(entries.iter().map(|e| (e.key.as_str(), e.word.as_str())).collect::<Vec<_>>(), [("出来る", "できる"), ("猫", "猫")]);
         assert_eq!((entries[0].occurrences, entries[0].book_occurrences), (2, 3));
         assert_eq!(entries[0].pronunciation, "できる");
+    }
+
+    #[test]
+    fn kanji_spelling_prefers_kanji_over_more_frequent_kana() {
+        let chapters: Vec<Chapter> = (0..2).map(|i| Chapter { index: i, title: format!("{i}"), text: String::new() }).collect();
+        let tokens = [
+            vec![spelled("出来る", "できる"), spelled("出来る", "出来る"), spelled("猫", "ねこ")],
+            vec![spelled("出来る", "できる"), spelled("猫", "ねこ")],
+        ];
+        let analyzer = FrequencyAnalyzer::from_tokens(&chapters, &tokens, false);
+        assert_eq!(analyzer.words["出来る"].usual_spelling().unwrap().spelling, "できる");
+        assert_eq!(analyzer.words["出来る"].kanji_spelling().unwrap().spelling, "出来る");
+        assert_eq!(analyzer.words["猫"].kanji_spelling().unwrap().spelling, "ねこ");
+
+        let multi_kanji = [
+            vec![spelled("可愛い", "かわいい"), spelled("可愛い", "かわいい"), spelled("可愛い", "可愛い"), spelled("可愛い", "可哀い")],
+            vec![spelled("可愛い", "可哀い")],
+        ];
+        let analyzer_multi = FrequencyAnalyzer::from_tokens(&chapters, &multi_kanji, false);
+        assert_eq!(analyzer_multi.words["可愛い"].usual_spelling().unwrap().spelling, "かわいい");
+        assert_eq!(analyzer_multi.words["可愛い"].kanji_spelling().unwrap().spelling, "可哀い");
+
+        let tie_kanji = [
+            vec![spelled("可愛い", "かわいい"), spelled("可愛い", "かわいい"), spelled("可愛い", "可愛い"), spelled("可愛い", "可哀い")],
+            vec![spelled("可愛い", "かわいい")],
+        ];
+        let analyzer_tie = FrequencyAnalyzer::from_tokens(&chapters, &tie_kanji, false);
+        assert_eq!(analyzer_tie.words["可愛い"].kanji_spelling().unwrap().spelling, "可愛い");
     }
 
     #[test]
