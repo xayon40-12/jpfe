@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 
 use crate::book::Settings;
 use crate::fonts::FontSettings;
-use crate::reader::BookReaderState;
+use crate::reader::{self, BookReaderState};
 use crate::srs::SrsSettings;
 use crate::state::{SavedState, ViewState, DEFAULT_LOG_SCALES};
 use crate::theme::{ColorSettings, ThemeMode};
@@ -65,6 +65,7 @@ pub struct SettingsRecord {
     pub reader_paginate: bool,
     pub reader_highlight: bool,
     pub reader_pitch_gap: f32,
+    pub reader_bar_hide_secs: f32,
     pub theme_mode: ThemeMode,
     pub colors: ColorSettings,
     pub srs: SrsSettings,
@@ -90,6 +91,7 @@ impl SettingsRecord {
             reader_paginate: state.reader_paginate,
             reader_highlight: state.reader_highlight,
             reader_pitch_gap: state.reader_pitch_gap,
+            reader_bar_hide_secs: state.reader_bar_hide_secs,
             theme_mode: state.theme_mode,
             colors: state.colors,
             srs: state.srs,
@@ -109,6 +111,11 @@ impl SettingsRecord {
         state.reader_paginate = self.reader_paginate;
         state.reader_highlight = self.reader_highlight;
         state.reader_pitch_gap = self.reader_pitch_gap;
+        state.reader_bar_hide_secs = if self.reader_bar_hide_secs.is_finite() {
+            self.reader_bar_hide_secs.clamp(*reader::BAR_HIDE_SECS.start(), *reader::BAR_HIDE_SECS.end())
+        } else {
+            reader::DEFAULT_BAR_HIDE_SECS
+        };
         state.theme_mode = self.theme_mode;
         state.colors = self.colors.clamped();
         state.srs = self.srs;

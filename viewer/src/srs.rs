@@ -58,6 +58,8 @@ pub struct SrsSettings {
     /// When showing kanji on the front of a flashcard and the book uses multiple kanji spellings for that word,
     /// show all of them on separate lines (most frequent at the top, ties by first appearance; default `true`).
     pub show_all_kanji_front: bool,
+    /// Swipe down to go back in flashcard review history (and up toward current); false reverses it (default `true`).
+    pub history_swipe_down: bool,
 }
 
 impl Default for SrsSettings {
@@ -70,6 +72,7 @@ impl Default for SrsSettings {
             alpha_day: 0,
             prefer_kanji_front: true,
             show_all_kanji_front: true,
+            history_swipe_down: true,
         }
     }
 }
@@ -84,6 +87,7 @@ impl SrsSettings {
             alpha_day: self.alpha_day,
             prefer_kanji_front: self.prefer_kanji_front,
             show_all_kanji_front: self.show_all_kanji_front,
+            history_swipe_down: self.history_swipe_down,
         }
     }
 }

@@ -170,9 +170,18 @@ mod imp {
         FileSystemRemoveOptions, FileSystemWritableFileStream,
     };
 
+    fn storage_manager() -> Result<web_sys::StorageManager, JsValue> {
+        let navigator = web_sys::window().ok_or("no window")?.navigator();
+        let val = js_sys::Reflect::get(&navigator, &"storage".into())?;
+        if val.is_undefined() || val.is_null() || !js_sys::Reflect::has(&val, &"getDirectory".into()).unwrap_or(false) {
+            return Err(JsValue::from_str("OPFS storage is unavailable (requires HTTPS or localhost)"));
+        }
+        Ok(val.unchecked_into())
+    }
+
     /// The directory holding `path`'s last component, and that component.
     async fn parent(path: &str, create: bool) -> Result<(FileSystemDirectoryHandle, String), JsValue> {
-        let storage = web_sys::window().ok_or("no window")?.navigator().storage();
+        let storage = storage_manager()?;
         let mut dir: FileSystemDirectoryHandle = JsFuture::from(storage.get_directory()).await?.unchecked_into();
         let mut parts: Vec<&str> = path.split('/').collect();
         let name = parts.pop().unwrap_or_default().to_string();
@@ -448,7 +457,10 @@ mod imp {
 
     pub fn persist(inbox: Inbox, ctx: egui::Context) {
         spawn_local(async move {
-            let Some(storage) = web_sys::window().map(|w| w.navigator().storage()) else { return };
+            let Ok(storage) = storage_manager() else {
+                done(&inbox, &ctx, Incoming::Persistent(false));
+                return;
+            };
             let ask = |promise: Result<js_sys::Promise, JsValue>| async move {
                 JsFuture::from(promise?).await.map(|granted| granted.as_bool().unwrap_or(false))
             };

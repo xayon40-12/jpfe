@@ -12,16 +12,159 @@ use crate::fonts::{self, FontLoadState, FontManager, FontSettings, BUILTIN_FONT_
 use crate::platform::{self, FileKind, Inbox, Incoming, WEB_DICTIONARY_FILES};
 use crate::reader::{self, BookReaderState, Lookup, Reader};
 use crate::srs::{self, ReviewEvent, SrsSettings};
-use crate::state::{stamp, SavedState, ViewState, DEFAULT_LOG_SCALES};
+use crate::state::{stamp, SavedState, StatsTab, ViewState, DEFAULT_LOG_SCALES, DEFAULT_STATS_COLUMNS};
 use crate::storage::{self, Key};
 use crate::sync::{self, account::Account, BookRecord, SettingsRecord, SyncDoc};
 use crate::theme::{self, ColorSettings, ColorSpace, LightnessMode, Palette, ThemeMode};
 use crate::timeline;
 
-/// Below this window width the books and the charts are stacked in one column (phones).
-const STACK_BELOW_WIDTH: f32 = 760.0;
+/// Minimum width (in points) required for side-by-side horizontal columns in Statistics.
+const HORIZONTAL_MIN_WIDTH: f32 = 600.0;
+/// Height of the fixed top navigation band and the Statistics sub-tab band.
+const TOP_BAR_HEIGHT: f32 = 36.0;
+const SUB_BAR_HEIGHT: f32 = 34.0;
 /// Below this the charts stop shrinking and the page scrolls.
 const MIN_PLOT_HEIGHT: f32 = 170.0;
+
+fn is_horizontal_layout(size: egui::Vec2) -> bool {
+    size.x >= size.y && size.x >= HORIZONTAL_MIN_WIDTH
+}
+
+/// Auto-hide state for the Reader's floating top and bottom bars.
+struct ReaderOverlayBars {
+    visible: bool,
+    last_activity: Option<f64>,
+    last_pointer_pos: Option<egui::Pos2>,
+    revealed_this_frame: bool,
+}
+
+impl ReaderOverlayBars {
+    fn new() -> Self {
+        Self {
+            visible: true,
+            last_activity: None,
+            last_pointer_pos: None,
+            revealed_this_frame: false,
+        }
+    }
+
+    fn show_now(&mut self) {
+        self.visible = true;
+        self.last_activity = None;
+        self.revealed_this_frame = false;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update(
+        &mut self,
+        ctx: &egui::Context,
+        top_rect: egui::Rect,
+        bottom_rect: egui::Rect,
+        delay: f64,
+        keep_open: bool,
+        dragging_reader: bool,
+        reader_layer_id: egui::LayerId,
+    ) {
+        self.revealed_this_frame = false;
+        let (
+            now,
+            pointer_pos,
+            hover_pos,
+            primary_clicked,
+            primary_pressed,
+            primary_down,
+            any_touches,
+            click_pos,
+            press_origin,
+        ) = ctx.input(|i| {
+            (
+                i.time,
+                i.pointer.latest_pos(),
+                i.pointer.hover_pos(),
+                i.pointer.primary_clicked(),
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.any_touches(),
+                i.pointer.interact_pos().or(i.pointer.latest_pos()),
+                i.pointer.press_origin(),
+            )
+        });
+        let in_zone = |p: egui::Pos2| top_rect.contains(p) || bottom_rect.contains(p);
+        let on_reader_layer = |p: egui::Pos2| ctx.layer_id_at(p).is_none_or(|id| id == reader_layer_id);
+        let pointer_moved = pointer_pos.is_some() && pointer_pos != self.last_pointer_pos;
+
+        if !self.visible {
+            let hover_moved_in_zone = !primary_down
+                && !primary_pressed
+                && !any_touches
+                && !dragging_reader
+                && pointer_moved
+                && hover_pos.is_some_and(|p| in_zone(p) && on_reader_layer(p));
+            let clicked_in_zone = primary_clicked && click_pos.is_some_and(|p| in_zone(p) && on_reader_layer(p));
+            if keep_open || hover_moved_in_zone || clicked_in_zone {
+                self.visible = true;
+                self.last_activity = Some(now);
+                self.revealed_this_frame = clicked_in_zone && !keep_open && !hover_moved_in_zone;
+            }
+        } else {
+            let interacting_in_zone = !dragging_reader
+                && ((pointer_moved && pointer_pos.is_some_and(in_zone))
+                    || (primary_clicked && click_pos.is_some_and(in_zone))
+                    || (primary_pressed && press_origin.is_some_and(in_zone))
+                    || (primary_down && pointer_pos.is_some_and(in_zone)));
+            if keep_open || interacting_in_zone {
+                self.last_activity = Some(now);
+            } else {
+                let since = *self.last_activity.get_or_insert(now);
+                if now - since >= delay {
+                    self.visible = false;
+                }
+            }
+        }
+
+        self.last_pointer_pos = pointer_pos;
+        if self.visible && !keep_open {
+            let remaining = (delay - (now - self.last_activity.unwrap_or(now))).max(0.0);
+            ctx.request_repaint_after(Duration::from_secs_f64(remaining));
+        }
+    }
+}
+
+/// Render a fixed-rect floating reader overlay bar visible at full opacity from its very first frame
+/// (avoiding `egui::Area`'s default first-frame invisible sizing pass and opacity fade-in).
+fn show_reader_overlay_bar(
+    ctx: &egui::Context,
+    id: egui::Id,
+    rect: egui::Rect,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let layer_id = egui::LayerId::new(egui::Order::Middle, id);
+    if egui::AreaState::load(ctx, id).is_none_or(|s| s.size != Some(rect.size())) {
+        ctx.memory_mut(|m| {
+            m.areas_mut().set_state(
+                layer_id,
+                egui::AreaState {
+                    pivot_pos: Some(rect.min),
+                    pivot: egui::Align2::LEFT_TOP,
+                    size: Some(rect.size()),
+                    interactable: true,
+                    last_became_visible_at: None,
+                },
+            );
+        });
+    }
+    egui::Area::new(id)
+        .order(egui::Order::Middle)
+        .fixed_pos(rect.min)
+        .default_size(rect.size())
+        .constrain(false)
+        .interactable(true)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            ui.set_min_size(rect.size());
+            add_contents(ui);
+        });
+}
 
 /// Tokenizing time per frame, so the window keeps redrawing while books load.
 const WORK_PER_FRAME: Duration = Duration::from_millis(25);
@@ -199,6 +342,11 @@ pub struct ViewerApp {
     reader_paginate: bool,
     reader_highlight: bool,
     reader_pitch_gap: f32,
+    reader_bar_hide_secs: f32,
+    stats_tab: StatsTab,
+    stats_columns: [bool; 3],
+    reader_bars: ReaderOverlayBars,
+    reader_chapter_popup_open: bool,
     theme_mode: ThemeMode,
     applied_theme: Option<ThemeMode>,
     applied_surface: Option<(ColorSpace, u8, u8)>,
@@ -384,6 +532,11 @@ impl ViewerApp {
             reader_paginate: reader::DEFAULT_PAGINATE,
             reader_highlight: reader::DEFAULT_HIGHLIGHT,
             reader_pitch_gap: reader::DEFAULT_PITCH_GAP,
+            reader_bar_hide_secs: reader::DEFAULT_BAR_HIDE_SECS,
+            stats_tab: StatsTab::default(),
+            stats_columns: DEFAULT_STATS_COLUMNS,
+            reader_bars: ReaderOverlayBars::new(),
+            reader_chapter_popup_open: false,
             theme_mode: ThemeMode::default(),
             applied_theme: Some(ThemeMode::Auto),
             applied_surface: Some((ColorSpace::Okhsl, ColorSettings::default().bg_light, ColorSettings::default().bg_dark)),
@@ -624,6 +777,9 @@ impl ViewerApp {
                 self.reader_paginate = state.reader_paginate;
                 self.reader_highlight = state.reader_highlight;
                 self.reader_pitch_gap = state.reader_pitch_gap.clamp(*reader::PITCH_GAPS.start(), *reader::PITCH_GAPS.end());
+                self.reader_bar_hide_secs = state.reader_bar_hide_secs.clamp(*reader::BAR_HIDE_SECS.start(), *reader::BAR_HIDE_SECS.end());
+                self.stats_tab = state.stats_tab;
+                self.stats_columns = state.stats_columns;
                 self.theme_mode = state.theme_mode;
                 self.color_settings = state.colors.clamped();
                 self.font_settings = state.fonts.sanitized();
@@ -1071,6 +1227,9 @@ impl ViewerApp {
             reader_paginate: self.reader_paginate,
             reader_highlight: self.reader_highlight,
             reader_pitch_gap: self.reader_pitch_gap,
+            reader_bar_hide_secs: self.reader_bar_hide_secs,
+            stats_tab: self.stats_tab,
+            stats_columns: self.stats_columns,
             theme_mode: self.theme_mode,
             colors: self.color_settings,
             srs: self.srs_settings,
@@ -1223,6 +1382,7 @@ impl ViewerApp {
             reader_paginate: self.reader_paginate,
             reader_highlight: self.reader_highlight,
             reader_pitch_gap: self.reader_pitch_gap,
+            reader_bar_hide_secs: self.reader_bar_hide_secs,
             theme_mode: self.theme_mode,
             colors: self.color_settings,
             srs: self.edited_srs_settings,
@@ -1352,6 +1512,7 @@ impl ViewerApp {
             self.reader_paginate = state.reader_paginate;
             self.reader_highlight = state.reader_highlight;
             self.reader_pitch_gap = state.reader_pitch_gap.clamp(*reader::PITCH_GAPS.start(), *reader::PITCH_GAPS.end());
+            self.reader_bar_hide_secs = state.reader_bar_hide_secs.clamp(*reader::BAR_HIDE_SECS.start(), *reader::BAR_HIDE_SECS.end());
             self.theme_mode = state.theme_mode;
             self.color_settings = state.colors.clamped();
             self.font_settings = state.fonts.sanitized();
@@ -1530,6 +1691,7 @@ impl ViewerApp {
                         self.reader_paginate = reader::DEFAULT_PAGINATE;
                         self.reader_highlight = reader::DEFAULT_HIGHLIGHT;
                         self.reader_pitch_gap = reader::DEFAULT_PITCH_GAP;
+                        self.reader_bar_hide_secs = reader::DEFAULT_BAR_HIDE_SECS;
                         self.theme_mode = ThemeMode::default();
                         self.color_settings = ColorSettings::default();
                         self.font_settings = FontSettings::default();
@@ -1615,6 +1777,23 @@ impl ViewerApp {
         note(ui, "One page at a time: drag the page sideways, or press the arrow keys, to turn it. Off, the text scrolls.");
         ui.checkbox(&mut self.reader_highlight, "Highlight words");
         note(ui, "Every word on a color for its part of speech, with its prefix, endings and suffixes in their own colors.");
+
+        ui.label("Reader bar auto-hide");
+        let mut hide_secs = round_decimals(f64::from(self.reader_bar_hide_secs), 1);
+        if numeric_slider(
+            ui,
+            "reader-bar-hide",
+            &mut hide_secs,
+            f64::from(*reader::BAR_HIDE_SECS.start())..=f64::from(*reader::BAR_HIDE_SECS.end()),
+            0.1,
+            1,
+            "s",
+            palette,
+            numeric_rects,
+        ) {
+            self.reader_bar_hide_secs = hide_secs as f32;
+        }
+        note(ui, "Seconds without interacting with the reader's top and bottom bars before they hide.");
         ui.separator();
 
         ui.label("Coverage target");
@@ -1682,6 +1861,15 @@ impl ViewerApp {
             ui,
             "When a word has multiple kanji spellings in the book, list all of them on the front (most frequent at the top, ties by first appearance).",
         );
+        ui.label("Flashcard history swipe");
+        ui.horizontal_wrapped(|ui| {
+            ui.radio_value(&mut self.edited_srs_settings.history_swipe_down, true, "Swipe down for history");
+            ui.radio_value(&mut self.edited_srs_settings.history_swipe_down, false, "Swipe up for history");
+        });
+        note(
+            ui,
+            "Direction to swipe to revisit earlier cards; the opposite swipe moves back toward the current card.",
+        );
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -1724,36 +1912,11 @@ impl ViewerApp {
         ui.separator();
         reader_help(ui, self.reader_vertical, self.reader_paginate, palette);
         ui.separator();
-        flashcards_help(ui, palette);
-    }
-
-    /// The small button at the top left that switches between the statistics and the reader.
-    fn view_toggle(&mut self, ui: &mut Ui) {
-        let (icon, hint) = match self.view {
-            View::Statistics | View::Flashcards => ("📖", "Read the selected book, where you left it"),
-            View::Reader => ("📊", "Back to the statistics"),
-        };
-        let button = egui::Button::new(RichText::new(icon).size(15.0)).min_size(egui::vec2(28.0, 24.0));
-        if ui.add_enabled(!self.books.is_empty(), button).on_hover_text(hint).clicked() {
-            self.toggle_view();
-        }
-    }
-
-    /// Switch between the statistics and the reader on the selected book.
-    fn toggle_view(&mut self) {
-        if self.view == View::Reader {
-            self.leave_reader();
-            self.view = View::Statistics;
-            // What waited while the book was read (a removal)
-            self.adopt_again();
-            return;
-        }
-        self.wanted_reader = None;
-        self.wanted_flashcards = None;
-        self.open_reader(self.shown);
+        flashcards_help(ui, self.edited_srs_settings.history_swipe_down, palette);
     }
 
     fn leave_reader(&mut self) {
+        self.reader_chapter_popup_open = false;
         match self.place_offer.take() {
             // A newer place from another device, not taken while the book was read: it opens there next time
             Some((id, place)) if self.reader.as_ref().is_some_and(|r| r.book == id) => {
@@ -1782,6 +1945,7 @@ impl ViewerApp {
             };
             self.reader = Some(reader);
         }
+        self.reader_bars.show_now();
         self.view = View::Reader;
     }
 
@@ -1864,27 +2028,116 @@ impl ViewerApp {
         saved.or_else(|| self.pending.iter().map(|b| &b.saved).find(|b| b.id == id)).map(|b| b.name.as_str())
     }
 
-    /// The flashcards view, while the book it showed when the app was closed is not ready yet.
-    fn opening_flashcards_view(&mut self, ui: &mut Ui, palette: Palette) {
-        let name = self.wanted_flashcards.and_then(|id| self.saved_book_name(id)).unwrap_or_default().to_string();
+    fn main_top_bar_contents(&mut self, ui: &mut Ui, palette: Palette) {
+        let active_tab = if (self.view == View::Reader && self.reader.is_some()) || self.wanted_reader.is_some() {
+            View::Reader
+        } else if (self.view == View::Flashcards && self.flashcards.is_some()) || self.wanted_flashcards.is_some() {
+            View::Flashcards
+        } else {
+            View::Statistics
+        };
+        let mut target = None;
         ui.horizontal(|ui| {
-            let button = egui::Button::new(RichText::new("📊").size(15.0)).min_size(egui::vec2(28.0, 24.0));
-            if ui.add(button).on_hover_text("Back to the statistics").clicked() {
-                self.wanted_flashcards = None;
-                self.view = View::Statistics;
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if ui.add(main_tab_button("Statistics", active_tab == View::Statistics, true, palette)).clicked() {
+                target = Some(View::Statistics);
             }
-            ui.add(egui::Label::new(RichText::new(name).strong()).truncate());
+            let can_read = !self.books.is_empty() || active_tab == View::Reader;
+            if ui
+                .add(main_tab_button("Reader", active_tab == View::Reader, can_read, palette))
+                .on_hover_text("Read the selected book, where you left it")
+                .clicked()
+            {
+                target = Some(View::Reader);
+            }
+            let can_fc = !self.books.is_empty() || active_tab == View::Flashcards;
+            if ui
+                .add(main_tab_button("Flashcards", active_tab == View::Flashcards, can_fc, palette))
+                .on_hover_text("Study SRS flashcards for the selected book")
+                .clicked()
+            {
+                target = Some(View::Flashcards);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(egui::Button::new("⚙").min_size(egui::vec2(0.0, BAR_HEIGHT)).selected(self.show_settings)).clicked() {
+                if ui
+                    .add(egui::Button::new("⚙").min_size(egui::vec2(28.0, BAR_HEIGHT)).selected(self.show_settings))
+                    .on_hover_text("Settings")
+                    .clicked()
+                {
                     self.show_settings = !self.show_settings;
                 }
             });
         });
-        ui.add_space(8.0);
+
+        match target {
+            Some(View::Statistics) => {
+                if self.view == View::Reader {
+                    self.leave_reader();
+                    self.adopt_again();
+                }
+                self.wanted_reader = None;
+                self.wanted_flashcards = None;
+                self.view = View::Statistics;
+            }
+            Some(View::Reader) => {
+                if !self.books.is_empty() {
+                    self.wanted_reader = None;
+                    self.wanted_flashcards = None;
+                    self.open_reader(self.shown);
+                }
+            }
+            Some(View::Flashcards) => {
+                if !self.books.is_empty() {
+                    self.open_flashcards(self.shown);
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn statistics_sub_bar_contents(&mut self, ui: &mut Ui, palette: Palette, horizontal: bool) {
+        let items = [
+            (StatsTab::Books, "Books", 0usize),
+            (StatsTab::Srs, "SRS", 1usize),
+            (StatsTab::Words, "Words", 2usize),
+        ];
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (tab, label, idx) in items {
+                let active = if horizontal { self.stats_columns[idx] } else { self.stats_tab == tab };
+                let hint = if horizontal {
+                    format!("Show or hide the {label} column")
+                } else {
+                    format!("Show {label}")
+                };
+                if ui.add(stats_tab_button(label, active, horizontal, palette)).on_hover_text(hint).clicked() {
+                    if horizontal {
+                        let visible_count = self.stats_columns.iter().filter(|&&v| v).count();
+                        if !self.stats_columns[idx] || visible_count > 1 {
+                            self.stats_columns[idx] = !self.stats_columns[idx];
+                            if self.stats_columns[idx] {
+                                self.stats_tab = tab;
+                            }
+                        }
+                    } else {
+                        self.stats_tab = tab;
+                    }
+                }
+            }
+        });
+    }
+
+    /// The flashcards view, while the book it showed when the app was closed is not ready yet.
+    fn opening_flashcards_view(&mut self, ui: &mut Ui, palette: Palette) {
+        let name = self.wanted_flashcards.and_then(|id| self.saved_book_name(id)).unwrap_or_default().to_string();
+        if !name.is_empty() {
+            ui.add(egui::Label::new(RichText::new(name).strong()).truncate());
+            ui.add_space(6.0);
+        }
         ui.label(RichText::new("Opening the book…").color(palette.secondary_text));
     }
 
-    /// The SRS flashcards view, full screen, under a top bar to switch views and books.
+    /// The SRS flashcards view, full screen under the fixed top tab bar.
     fn flashcards_view(&mut self, ui: &mut Ui, palette: Palette) {
         if self.books.is_empty() {
             self.view = View::Statistics;
@@ -1896,50 +2149,6 @@ impl ViewerApp {
         };
         if !self.books.iter().any(|b| b.id == fc.book) {
             fc.set_book(self.books[0].id);
-        }
-        let mut active_id = fc.book;
-        let mut go_stats = false;
-        let mut go_reader = false;
-
-        ui.horizontal(|ui| {
-            let stats_btn = egui::Button::new(RichText::new("📊").size(15.0)).min_size(egui::vec2(28.0, BAR_HEIGHT));
-            if ui.add(stats_btn).on_hover_text("Back to the statistics").clicked() {
-                go_stats = true;
-            }
-            let reader_btn = egui::Button::new(RichText::new("📖").size(15.0)).min_size(egui::vec2(28.0, BAR_HEIGHT));
-            if ui.add(reader_btn).on_hover_text("Read the selected book").clicked() {
-                go_reader = true;
-            }
-            let selected_name = self.books.iter().find(|b| b.id == active_id).map_or("", |b| b.name.as_str());
-            let list_width = (ui.available_width() - 44.0).clamp(80.0, 280.0);
-            egui::ComboBox::from_id_salt("flashcards-book")
-                .width(list_width)
-                .truncate()
-                .selected_text(selected_name)
-                .show_ui(ui, |ui| {
-                    list_rows(ui, |ui| {
-                        for b in &self.books {
-                            ui.selectable_value(&mut active_id, b.id, &b.name);
-                        }
-                    });
-                });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(egui::Button::new("⚙").min_size(egui::vec2(0.0, BAR_HEIGHT)).selected(self.show_settings))
-                    .on_hover_text("Settings")
-                    .clicked()
-                {
-                    self.show_settings = !self.show_settings;
-                }
-            });
-        });
-
-        if active_id != fc.book {
-            fc.set_book(active_id);
-            if let Some(pos) = self.books.iter().position(|b| b.id == active_id) {
-                self.shown = pos;
-                self.wanted_shown = None;
-            }
         }
         show_update_banner(ui, palette, self.update_available, &mut self.update_dismissed);
         ui.add_space(4.0);
@@ -1994,174 +2203,217 @@ impl ViewerApp {
                 }
             }
         }
-
-        if go_stats {
-            self.view = View::Statistics;
-            self.adopt_again();
-        } else if go_reader {
-            if let Some(pos) = self.books.iter().position(|b| b.id == active_id) {
-                self.shown = pos;
-                self.wanted_shown = None;
-                self.open_reader(pos);
-            }
-        }
     }
 
-    /// The reader, while the book it showed when the app was closed is not ready yet: its bar, and a note in
-    /// place of the text (rather than the statistics for a moment).
+    /// The reader, while the book it showed when the app was closed is not ready yet.
     fn opening_reader_view(&mut self, ui: &mut Ui, palette: Palette) {
         let name = self.wanted_reader.and_then(|id| self.saved_book_name(id)).unwrap_or_default().to_string();
-        ui.horizontal(|ui| {
-            let button = egui::Button::new(RichText::new("📊").size(15.0)).min_size(egui::vec2(28.0, 24.0));
-            if ui.add(button).on_hover_text("Back to the statistics").clicked() {
-                self.wanted_reader = None;
-            }
+        if !name.is_empty() {
             ui.add(egui::Label::new(RichText::new(name).strong()).truncate());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| bar_buttons(ui, &mut self.show_settings, &mut self.reader_highlight));
-        });
-        ui.add_space(8.0);
+            ui.add_space(6.0);
+        }
         ui.label(RichText::new("Opening the book…").color(palette.secondary_text));
     }
 
-    /// The reader, full screen, under a bar to switch views and chapters.
+    /// The reader, full screen with auto-hiding floating top and bottom overlay bars (no UI reflow).
     fn reader_view(&mut self, ui: &mut Ui, palette: Palette) {
-        let Some(reader) = self.reader.as_mut() else { return };
-        // The book is missing while it is analyzed again: the chapter stays readable, without navigation
-        let book = self.books.iter().find(|b| b.id == reader.book);
-        let mut chapter = reader.chapter;
-        let mut toggle = false;
-        // The bar: statistics and the book name on the left, the highlight toggle and settings on the right, the
-        // chapter buttons and list between them, centered when there is room, filling the middle otherwise
-        let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), BAR_HEIGHT), egui::Sense::hover());
-        // Phones: tighter, so the chapter list keeps its room beside the highlight toggle
-        let compact = bar.width() < 520.0;
-        let (gap, arrow_width) = if compact { (2.0, 16.0) } else { (4.0, ARROW_WIDTH) };
-        let padding = ui.spacing().button_padding;
-        if compact {
-            ui.spacing_mut().button_padding.x = (padding.x - 2.0).max(2.0);
-        }
-        let row = |ui: &mut Ui, rect: egui::Rect, layout: egui::Layout, add: &mut dyn FnMut(&mut Ui)| {
-            ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(layout), |ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                add(ui);
-            })
-            .response
-            .rect
-        };
-        let right = row(ui, bar, egui::Layout::right_to_left(egui::Align::Center), &mut |ui| bar_buttons(ui, &mut self.show_settings, &mut self.reader_highlight));
-        let name = reader.book_name().to_string();
-        let name_width = ui.painter().layout_no_wrap(name.clone(), egui::TextStyle::Body.resolve(ui.style()), Color32::WHITE).size().x;
-        // Widths of the buttons as they will be drawn, and of the chapter group around a list of a given width (the
-        // list's width is its outer width)
-        let arrow_width = button_width(ui, "‹", None, arrow_width).max(button_width(ui, "›", None, arrow_width));
-        let group_width = |list: f32| 2.0 * arrow_width + list + 2.0 * gap;
-        let left_start = bar.left() + button_width(ui, "📊", Some(15.0), 28.0) + gap;
-        // Centered, the list is as wide as fits beside the name and the right buttons (up to its full width); too
-        // narrow, and the controls fill the middle instead
-        let left_end = left_start + name_width.min(MAX_NAME_WIDTH) + 3.0 * gap;
-        let widest = 2.0 * (bar.center().x - left_end).min(right.left() - 3.0 * gap - bar.center().x);
-        let wide_list = (widest - group_width(0.0)).min(MAX_CHAPTER_LIST);
-        let wide = book.is_some() && wide_list >= MIN_WIDE_CHAPTER_LIST;
-        let wide_group = group_width(wide_list);
-        let centered = bar.center().x - wide_group / 2.0;
-        let (group, name_room) = if wide {
-            (egui::Rect::from_min_size(egui::pos2(centered, bar.top()), egui::vec2(wide_group, BAR_HEIGHT)), centered - left_start - 3.0 * gap)
-        } else {
-            // Phones only have room for the chapter, unless the book is missing (analyzed again)
-            let name_room = if book.is_none() { right.left() - left_start - gap } else if bar.width() > 520.0 { name_width.min(MAX_NAME_WIDTH).min(bar.width() * 0.3) } else { 0.0 };
-            let start = left_start + if name_room > 0.0 { name_room + gap } else { 0.0 };
-            (egui::Rect::from_min_max(egui::pos2(start, bar.top()), egui::pos2(right.left() - gap, bar.bottom())), name_room)
-        };
-        row(ui, bar, egui::Layout::left_to_right(egui::Align::Center), &mut |ui| {
-            let statistics = egui::Button::new(RichText::new("📊").size(15.0)).min_size(egui::vec2(28.0, BAR_HEIGHT));
-            toggle = ui.add(statistics).on_hover_text("Back to the statistics").clicked();
-            if name_room > 20.0 {
-                ui.allocate_ui_with_layout(egui::vec2(name_room, BAR_HEIGHT), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.add(egui::Label::new(RichText::new(&name).strong()).truncate());
+        let ctx = ui.ctx().clone();
+        let screen = ctx.content_rect();
+        let top_rect = egui::Rect::from_min_size(screen.min, egui::vec2(screen.width(), TOP_BAR_HEIGHT));
+        let bottom_rect = egui::Rect::from_min_size(
+            egui::pos2(screen.left(), (screen.bottom() - TOP_BAR_HEIGHT).max(screen.top())),
+            egui::vec2(screen.width(), TOP_BAR_HEIGHT),
+        );
+
+        let (reader_book, mut chapter, offer_taken, response, settled) = {
+            let Some(reader) = self.reader.as_mut() else { return };
+            let keep_open = self.show_settings || self.reader_chapter_popup_open;
+            self.reader_bars.update(
+                &ctx,
+                top_rect,
+                bottom_rect,
+                f64::from(self.reader_bar_hide_secs),
+                keep_open,
+                reader.is_dragging(),
+                ui.layer_id(),
+            );
+            if self.reader_bars.revealed_this_frame {
+                reader.suppress_next_click();
+            }
+
+            let book = self.books.iter().find(|b| b.id == reader.book);
+            // A newer place from another device: the page stays until the reader chooses
+            let mut offer_taken = None;
+            if let Some((_, place)) = self.place_offer.as_ref().filter(|(id, _)| *id == reader.book) {
+                ui.horizontal_wrapped(|ui| {
+                    let at = book.filter(|b| place.chapter < b.chapters.len()).map_or_else(String::new, |b| format!(": {}", b.chapter_label(place.chapter)));
+                    ui.label(RichText::new(format!("Newer place from another device{at}")).small().color(palette.secondary_text));
+                    if ui.small_button("Go there").clicked() {
+                        offer_taken = Some(true);
+                    }
+                    if ui.small_button("Stay here").clicked() {
+                        offer_taken = Some(false);
+                    }
                 });
             }
-        });
-        if let Some(book) = book {
-            // Vertical text reads to the left, so the next chapter is on the left, as for turning pages
-            let next = (chapter + 1 < book.chapters.len()).then_some(chapter + 1);
-            let previous = chapter.checked_sub(1);
-            let ((left, left_hint), (right, right_hint)) =
-                if self.reader_vertical { ((next, "Next chapter"), (previous, "Previous chapter")) } else { ((previous, "Previous chapter"), (next, "Next chapter")) };
-            // Too narrow for the buttons beside a usable list: the list alone (pages still turn into the next chapter)
-            let arrows = wide || group.width() - group_width(0.0) >= MIN_CHAPTER_LIST;
-            let list = if wide {
-                wide_list
-            } else if arrows {
-                (group.width() - group_width(0.0)).min(MAX_CHAPTER_LIST)
-            } else {
-                group.width().max(MIN_CHAPTER_LIST)
-            };
-            row(ui, group, egui::Layout::left_to_right(egui::Align::Center), &mut |ui| {
-                let arrow = |glyph: &str| egui::Button::new(glyph).min_size(egui::vec2(arrow_width, BAR_HEIGHT));
-                if arrows && ui.add_enabled(left.is_some(), arrow("‹")).on_hover_text(left_hint).clicked() {
-                    chapter = left.unwrap_or(chapter);
+            show_update_banner(ui, palette, self.update_available, &mut self.update_dismissed);
+            if reader.needs_words() {
+                if let DictionaryState::Ready { tokenizer, .. } = &mut self.dictionary {
+                    // Every word the tokenizer finds can be looked up, whether word lists count it or not
+                    let started = Instant::now();
+                    timeline::step("tokenizing the chapter", || reader.tokenize(tokenizer));
+                    timeline::note(format!("reader: chapter tokenized in {:.0} ms", timeline::since(started)));
                 }
-                // Exactly its width: a list given more room grows into it (its width is only a minimum)
-                ui.allocate_ui_with_layout(egui::vec2(list, BAR_HEIGHT), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    egui::ComboBox::from_id_salt("reader-chapter")
-                        .width(list)
-                        .height(400.0)
-                        .truncate()
-                        .selected_text(book.chapter_label(chapter))
-                        .show_ui(ui, |ui| {
-                            list_rows(ui, |ui| {
-                                for pos in 0..book.chapters.len() {
-                                    ui.selectable_value(&mut chapter, pos, book.chapter_label(pos));
+            }
+            let response = reader.ui(
+                ui,
+                self.lookup.as_ref(),
+                book,
+                &mut self.reader_font_size,
+                self.reader_vertical,
+                self.reader_paginate,
+                self.reader_highlight,
+                self.reader_pitch_gap,
+                self.font_manager.text_family(),
+                palette,
+            );
+            let settled = reader.settled_place(&ctx).map(|place| (reader.book, place));
+            (reader.book, reader.chapter, offer_taken, response, settled)
+        };
+
+        let mut next_chapter = response.chapter.unwrap_or(chapter);
+        let chapter_from_reader = response.chapter.is_some();
+
+        if self.reader_bars.visible {
+            let block_reveal_click = self.reader_bars.revealed_this_frame;
+            show_reader_overlay_bar(&ctx, egui::Id::unique("reader-top-overlay"), top_rect, |ui| {
+                    ui.painter().rect_filled(top_rect, 0.0, palette.sidebar);
+                    ui.painter().hline(top_rect.x_range(), top_rect.bottom(), egui::Stroke::new(1.0, palette.separator));
+                    let inner = top_rect.shrink2(egui::vec2(12.0, 6.0));
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                        ui.add_enabled_ui(!block_reveal_click, |ui| {
+                            self.main_top_bar_contents(ui, palette);
+                        });
+                    });
+                });
+
+            if self.view != View::Reader {
+                ctx.request_discard("left reader");
+                if ctx.will_discard() {
+                    return;
+                }
+            }
+
+            let mut popup_open = false;
+            let book = self.books.iter().find(|b| b.id == reader_book);
+            show_reader_overlay_bar(&ctx, egui::Id::unique("reader-bottom-overlay"), bottom_rect, |ui| {
+                    ui.painter().rect_filled(bottom_rect, 0.0, palette.sidebar);
+                    ui.painter().hline(bottom_rect.x_range(), bottom_rect.top(), egui::Stroke::new(1.0, palette.separator));
+                    let bar = bottom_rect.shrink2(egui::vec2(12.0, 6.0));
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(bar), |ui| {
+                        ui.add_enabled_ui(!block_reveal_click, |ui| {
+                            let compact = bar.width() < 520.0;
+                            let (gap, arrow_width) = if compact { (2.0, 16.0) } else { (4.0, ARROW_WIDTH) };
+                            let padding = ui.spacing().button_padding;
+                            if compact {
+                                ui.spacing_mut().button_padding.x = (padding.x - 2.0).max(2.0);
+                            }
+                            let row = |ui: &mut Ui, rect: egui::Rect, layout: egui::Layout, add: &mut dyn FnMut(&mut Ui)| {
+                                ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(layout), |ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    add(ui);
+                                })
+                                .response
+                                .rect
+                            };
+
+                            let right = row(ui, bar, egui::Layout::right_to_left(egui::Align::Center), &mut |ui| {
+                                let hint = if self.reader_highlight {
+                                    "Highlighting words: click to stop"
+                                } else {
+                                    "Highlight words, colored by their parts"
+                                };
+                                if ui
+                                    .add(egui::Button::new(HIGHLIGHT_ICON).min_size(egui::vec2(28.0, BAR_HEIGHT)).selected(self.reader_highlight))
+                                    .on_hover_text(hint)
+                                    .clicked()
+                                {
+                                    self.reader_highlight = !self.reader_highlight;
                                 }
                             });
+
+                            if let Some(book) = book {
+                                let arrow_width = button_width(ui, "‹", None, arrow_width).max(button_width(ui, "›", None, arrow_width));
+                                let group_width = |list: f32| 2.0 * arrow_width + list + 2.0 * gap;
+                                let side_margin = (bar.right() - right.left()) + 2.0 * gap;
+                                let widest = 2.0 * (bar.width() / 2.0 - side_margin).max(0.0);
+                                let wide_list = (widest - group_width(0.0)).min(MAX_CHAPTER_LIST);
+                                let wide = wide_list >= MIN_WIDE_CHAPTER_LIST;
+                                let wide_group = group_width(wide_list);
+                                let group = if wide {
+                                    egui::Rect::from_min_size(egui::pos2(bar.center().x - wide_group / 2.0, bar.top()), egui::vec2(wide_group, BAR_HEIGHT))
+                                } else {
+                                    egui::Rect::from_min_max(bar.min, egui::pos2((right.left() - gap).max(bar.left()), bar.bottom()))
+                                };
+
+                                let next = (chapter + 1 < book.chapters.len()).then_some(chapter + 1);
+                                let previous = chapter.checked_sub(1);
+                                let ((left, left_hint), (right_ch, right_hint)) = if self.reader_vertical {
+                                    ((next, "Next chapter"), (previous, "Previous chapter"))
+                                } else {
+                                    ((previous, "Previous chapter"), (next, "Next chapter"))
+                                };
+                                let arrows = wide || group.width() - group_width(0.0) >= MIN_CHAPTER_LIST;
+                                let list = if wide {
+                                    wide_list
+                                } else if arrows {
+                                    (group.width() - group_width(0.0)).min(MAX_CHAPTER_LIST)
+                                } else {
+                                    group.width().max(MIN_CHAPTER_LIST)
+                                };
+                                row(ui, group, egui::Layout::left_to_right(egui::Align::Center), &mut |ui| {
+                                    let arrow = |glyph: &str| egui::Button::new(glyph).min_size(egui::vec2(arrow_width, BAR_HEIGHT));
+                                    if arrows && ui.add_enabled(left.is_some(), arrow("‹")).on_hover_text(left_hint).clicked() {
+                                        chapter = left.unwrap_or(chapter);
+                                    }
+                                    ui.allocate_ui_with_layout(egui::vec2(list, BAR_HEIGHT), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                        egui::ComboBox::from_id_salt("reader-chapter")
+                                            .width(list)
+                                            .height(400.0)
+                                            .truncate()
+                                            .selected_text(book.chapter_label(chapter))
+                                            .show_ui(ui, |ui| {
+                                                popup_open = true;
+                                                list_rows(ui, |ui| {
+                                                    for pos in 0..book.chapters.len() {
+                                                        ui.selectable_value(&mut chapter, pos, book.chapter_label(pos));
+                                                    }
+                                                });
+                                            });
+                                    });
+                                    if arrows && ui.add_enabled(right_ch.is_some(), arrow("›")).on_hover_text(right_hint).clicked() {
+                                        chapter = right_ch.unwrap_or(chapter);
+                                    }
+                                });
+                            }
+                            ui.spacing_mut().button_padding = padding;
                         });
+                    });
                 });
-                if arrows && ui.add_enabled(right.is_some(), arrow("›")).on_hover_text(right_hint).clicked() {
-                    chapter = right.unwrap_or(chapter);
-                }
-            });
-        }
-        ui.spacing_mut().button_padding = padding;
-        // A newer place from another device: the page stays until the reader chooses
-        let mut offer_taken = None;
-        if let Some((_, place)) = self.place_offer.as_ref().filter(|(id, _)| *id == reader.book) {
-            ui.horizontal_wrapped(|ui| {
-                let at = book.filter(|b| place.chapter < b.chapters.len()).map_or_else(String::new, |b| format!(": {}", b.chapter_label(place.chapter)));
-                ui.label(RichText::new(format!("Newer place from another device{at}")).small().color(palette.secondary_text));
-                if ui.small_button("Go there").clicked() {
-                    offer_taken = Some(true);
-                }
-                if ui.small_button("Stay here").clicked() {
-                    offer_taken = Some(false);
-                }
-            });
-        }
-        show_update_banner(ui, palette, self.update_available, &mut self.update_dismissed);
-        if reader.needs_words() {
-            if let DictionaryState::Ready { tokenizer, .. } = &mut self.dictionary {
-                // Every word the tokenizer finds can be looked up, whether word lists count it or not
-                let started = Instant::now();
-                timeline::step("tokenizing the chapter", || reader.tokenize(tokenizer));
-                timeline::note(format!("reader: chapter tokenized in {:.0} ms", timeline::since(started)));
+            self.reader_chapter_popup_open = popup_open;
+            if !chapter_from_reader && chapter != next_chapter {
+                next_chapter = chapter;
+                ctx.request_repaint();
             }
+        } else {
+            self.reader_chapter_popup_open = false;
         }
-        let response = reader.ui(
-            ui,
-            self.lookup.as_ref(),
-            book,
-            &mut self.reader_font_size,
-            self.reader_vertical,
-            self.reader_paginate,
-            self.reader_highlight,
-            self.reader_pitch_gap,
-            self.font_manager.text_family(),
-            palette,
-        );
-        let chapter = response.chapter.unwrap_or(chapter);
-        let settled = reader.settled_place(ui.ctx()).map(|place| (reader.book, place));
-        if let Some(book) = book.filter(|_| chapter != reader.chapter) {
-            let mut next = Reader::new(book, chapter);
-            if response.chapter == Some(chapter) {
+
+        let book = self.books.iter().find(|b| b.id == reader_book);
+        let cur_chapter = self.reader.as_ref().map_or(next_chapter, |r| r.chapter);
+        if let Some(book) = book.filter(|_| next_chapter != cur_chapter) {
+            let mut next = Reader::new(book, next_chapter);
+            if response.chapter == Some(next_chapter) {
                 if response.at_end {
                     next.go_to_end();
                 }
@@ -2193,9 +2445,6 @@ impl ViewerApp {
             }
             (_, offer) => self.place_offer = offer,
         }
-        if toggle {
-            self.toggle_view();
-        }
     }
 
     fn update_banner(&mut self, ui: &mut Ui, palette: Palette) {
@@ -2215,23 +2464,7 @@ impl ViewerApp {
         }
     }
 
-    fn sidebar(&mut self, ui: &mut Ui, palette: Palette) {
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            self.view_toggle(ui);
-            let fc_btn = egui::Button::new(RichText::new("🃏").size(15.0)).min_size(egui::vec2(28.0, 24.0));
-            if ui.add_enabled(!self.books.is_empty(), fc_btn).on_hover_text("Study SRS flashcards for the selected book").clicked() {
-                self.open_flashcards(self.shown);
-            }
-            ui.label(RichText::new("Books").heading());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let button = ui.add(egui::Button::new("⚙ Settings").selected(self.show_settings));
-                if button.on_hover_text("Word list settings and the reader's font size").clicked() {
-                    self.show_settings = !self.show_settings;
-                }
-            });
-        });
-        ui.add_space(2.0);
+    fn books_column(&mut self, ui: &mut Ui, palette: Palette) {
         if ui.add(theme::primary_button("Open EPUB or PDF…", palette)).clicked() {
             platform::pick_files(&self.inbox, ui.ctx());
         }
@@ -2475,97 +2708,123 @@ impl ViewerApp {
         storage::remove_book(&self.inbox, &self.ctx, id);
     }
 
-    /// `viewport_height` is the visible height (the content scrolls when it does not fit).
-    /// When `stacked`, the plots get a fixed height instead of filling the window.
-    fn central(&mut self, ui: &mut Ui, palette: Palette, viewport_height: f32, stacked: bool) {
-        let top = ui.cursor().top();
-        // While inspecting (touch screens), the finger is not a hover for egui, so the charts draw
-        // the inspected bar/chapter themselves, and a tooltip follows the finger
-        let finger = if self.inspecting.active { ui.ctx().input(|i| i.pointer.latest_pos()) } else { None };
-        let mut plot_rects = Vec::with_capacity(6);
+    #[allow(clippy::too_many_arguments)]
+    fn srs_column(
+        &mut self,
+        ui: &mut Ui,
+        palette: Palette,
+        viewport_height: f32,
+        stacked: bool,
+        finger: Option<egui::Pos2>,
+        plot_rects: &mut Vec<egui::Rect>,
+    ) -> (Option<usize>, Option<String>, Option<usize>, Option<String>) {
         let mut inspected_srs_day = None;
         let mut srs_tooltip = None;
         let mut inspected_accuracy_day = None;
         let mut accuracy_tooltip = None;
 
-        if !self.books.is_empty() || !self.reviews.is_empty() {
-            let today = srs::study_day(crate::state::now_millis());
-            let mut forecast_days = self.srs_forecast_days;
-            let mut accuracy_days = self.srs_accuracy_days;
-            let accuracy = self.srs_daily_accuracy(today, accuracy_days).to_vec();
-            let (total_cards, active_relearning) = {
-                let states = self.srs_states();
-                (
-                    states.len(),
-                    states.values().filter(|c| c.relearning && c.last_day == today).count(),
-                )
-            };
-            let today_acc = accuracy.last().filter(|d| d.day == today).copied().unwrap_or_default();
-            let done_today = DoneToday {
-                cards: today_acc.unique_cards,
-                relearn_swipes: today_acc.total_reviews.saturating_sub(today_acc.unique_cards),
-                active_relearning,
-            };
-            let daily_budget = self.srs_settings.clamped().daily_budget;
-            let forecast = self.srs_forecast(today, forecast_days).to_vec();
-            let prev_inspected_srs = finger.and(self.inspected_srs_day);
-            theme::card(palette).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let drawn = srs_forecast_plot(
-                    ui,
-                    &forecast,
-                    done_today,
-                    today,
-                    total_cards,
-                    daily_budget,
-                    &mut forecast_days,
-                    MIN_PLOT_HEIGHT,
-                    palette,
-                    finger,
-                    prev_inspected_srs,
-                );
-                plot_rects.push(drawn.rect);
-                inspected_srs_day = drawn.inspected;
+        if self.books.is_empty() && self.reviews.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(if stacked { 16.0 } else { viewport_height / 4.0 });
+                ui.label(RichText::new("No SRS cards yet").heading());
+                ui.label(RichText::new("Open a book or import reviews.jsonl in Settings to see SRS forecasts and accuracy.").color(palette.secondary_text));
+                ui.add_space(8.0);
+                if ui.add(theme::primary_button("Open EPUB or PDF…", palette)).clicked() {
+                    platform::pick_files(&self.inbox, ui.ctx());
+                }
             });
-            self.srs_forecast_days = forecast_days;
-            if let Some(day) = inspected_srs_day {
-                srs_tooltip = Some(srs_day_tooltip(&forecast, done_today, today, day));
-            }
-            ui.add_space(6.0);
-
-            let target_retention = self.srs_settings.clamped().target_retention;
-            let prev_inspected_accuracy = finger.and(self.inspected_accuracy_day);
-            theme::card(palette).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let drawn = srs_accuracy_plot(
-                    ui,
-                    &accuracy,
-                    today,
-                    target_retention,
-                    &mut accuracy_days,
-                    MIN_PLOT_HEIGHT,
-                    palette,
-                    finger,
-                    prev_inspected_accuracy,
-                );
-                plot_rects.push(drawn.rect);
-                inspected_accuracy_day = drawn.inspected;
-            });
-            self.srs_accuracy_days = accuracy_days;
-            if let Some(idx) = inspected_accuracy_day {
-                accuracy_tooltip = Some(srs_accuracy_tooltip(&accuracy, today, idx));
-            }
-            ui.add_space(6.0);
+            return (None, None, None, None);
         }
 
+        let card_overhead = 2.0 * 12.0 + 2.0 + 22.0 + 2.0 * ui.spacing().item_spacing.y;
+        let plot_height = if stacked {
+            MIN_PLOT_HEIGHT
+        } else {
+            ((viewport_height - 2.0 * card_overhead) / 2.0).clamp(MIN_PLOT_HEIGHT, 340.0)
+        };
+
+        let today = srs::study_day(crate::state::now_millis());
+        let mut forecast_days = self.srs_forecast_days;
+        let mut accuracy_days = self.srs_accuracy_days;
+        let accuracy = self.srs_daily_accuracy(today, accuracy_days).to_vec();
+        let (total_cards, active_relearning) = {
+            let states = self.srs_states();
+            (
+                states.len(),
+                states.values().filter(|c| c.relearning && c.last_day == today).count(),
+            )
+        };
+        let today_acc = accuracy.last().filter(|d| d.day == today).copied().unwrap_or_default();
+        let done_today = DoneToday {
+            cards: today_acc.unique_cards,
+            relearn_swipes: today_acc.total_reviews.saturating_sub(today_acc.unique_cards),
+            active_relearning,
+        };
+        let daily_budget = self.srs_settings.clamped().daily_budget;
+        let forecast = self.srs_forecast(today, forecast_days).to_vec();
+        let prev_inspected_srs = finger.and(self.inspected_srs_day);
+        theme::card(palette).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let drawn = srs_forecast_plot(
+                ui,
+                &forecast,
+                done_today,
+                today,
+                total_cards,
+                daily_budget,
+                &mut forecast_days,
+                plot_height,
+                palette,
+                finger,
+                prev_inspected_srs,
+            );
+            plot_rects.push(drawn.rect);
+            inspected_srs_day = drawn.inspected;
+        });
+        self.srs_forecast_days = forecast_days;
+        if let Some(day) = inspected_srs_day {
+            srs_tooltip = Some(srs_day_tooltip(&forecast, done_today, today, day));
+        }
+        ui.add_space(6.0);
+
+        let target_retention = self.srs_settings.clamped().target_retention;
+        let prev_inspected_accuracy = finger.and(self.inspected_accuracy_day);
+        theme::card(palette).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let drawn = srs_accuracy_plot(
+                ui,
+                &accuracy,
+                today,
+                target_retention,
+                &mut accuracy_days,
+                plot_height,
+                palette,
+                finger,
+                prev_inspected_accuracy,
+            );
+            plot_rects.push(drawn.rect);
+            inspected_accuracy_day = drawn.inspected;
+        });
+        self.srs_accuracy_days = accuracy_days;
+        if let Some(idx) = inspected_accuracy_day {
+            accuracy_tooltip = Some(srs_accuracy_tooltip(&accuracy, today, idx));
+        }
+
+        (inspected_srs_day, srs_tooltip, inspected_accuracy_day, accuracy_tooltip)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn words_column(
+        &mut self,
+        ui: &mut Ui,
+        palette: Palette,
+        viewport_height: f32,
+        stacked: bool,
+        finger: Option<egui::Pos2>,
+        plot_rects: &mut Vec<egui::Rect>,
+    ) -> (Option<f64>, Option<String>) {
+        let top = ui.cursor().top();
         if self.books.is_empty() {
-            self.plot_rects = plot_rects;
-            self.inspected_srs_day = inspected_srs_day;
-            self.inspected_accuracy_day = inspected_accuracy_day;
-            self.inspected_chapter = None;
-            if let (Some(finger), Some(text)) = (finger, srs_tooltip.or(accuracy_tooltip)) {
-                show_inspect_tooltip(ui.ctx(), finger, text);
-            }
             ui.vertical_centered(|ui| {
                 ui.add_space(if stacked { 16.0 } else { viewport_height / 4.0 });
                 ui.label(RichText::new("No books yet").heading());
@@ -2575,12 +2834,11 @@ impl ViewerApp {
                     platform::pick_files(&self.inbox, ui.ctx());
                 }
             });
-            return;
+            return (None, None);
         }
 
-        // Header: book selector and download
-        let names: Vec<String> = self.books.iter().map(|b| b.name.clone()).collect();
-        let mut shown = self.shown.min(names.len() - 1);
+        let shown = self.shown.min(self.books.len() - 1);
+        self.shown = shown;
         let mut download = false;
         let mut export_unknown = false;
         let scanning_pct = self
@@ -2601,39 +2859,36 @@ impl ViewerApp {
                     .clicked()
             }
         };
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Statistics for").color(palette.secondary_text));
-            egui::ComboBox::from_id_salt("shown")
-                .width(ui.available_width().min(320.0))
-                .truncate()
-                .selected_text(&names[shown])
-                .show_ui(ui, |ui| {
-                    list_rows(ui, |ui| {
-                        for (i, name) in names.iter().enumerate() {
-                            ui.selectable_value(&mut shown, i, name);
-                        }
-                    });
-                });
-            let button = theme::primary_button("Download word lists (.zip)", palette);
-            if stacked {
-                download = ui.add(button).clicked();
-                export_unknown = unknown_button(ui);
-            } else {
+        let book_name = self.books[shown].name.clone();
+        let export_label = scanning_pct
+            .map(|pct| format!("Scanning unknown words ({pct}%)…"))
+            .unwrap_or_else(|| "Export unknown words (.tsv)".to_string());
+        let title_font = egui::TextStyle::Body.resolve(ui.style());
+        let title_w = ui.painter().layout_no_wrap(book_name.clone(), title_font, Color32::WHITE).size().x;
+        let download_w = button_width(ui, "Download word lists (.zip)", None, 0.0);
+        let export_w = button_width(ui, &export_label, None, 0.0);
+        let single_line = !stacked && (title_w + download_w + export_w + 3.0 * ui.spacing().item_spacing.x + 12.0 <= ui.available_width());
+        if single_line {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&book_name).strong());
+                let button = theme::primary_button("Download word lists (.zip)", palette);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     download = ui.add(button).clicked();
                     export_unknown = unknown_button(ui);
                 });
-            }
-        });
-        if shown != self.shown {
-            self.wanted_shown = None;
+            });
+        } else {
+            ui.add(egui::Label::new(RichText::new(&book_name).strong()).wrap());
+            ui.horizontal_wrapped(|ui| {
+                download = ui.add(theme::primary_button("Download word lists (.zip)", palette)).clicked();
+                export_unknown = unknown_button(ui);
+            });
         }
-        self.shown = shown;
         let learned_x = self.books[shown].learned.map(|pos| self.books[shown].chapters[pos].index as f64);
         let others_learning = self.books.iter().enumerate().any(|(i, b)| i != shown && b.learned.is_some());
 
         self.refresh_stats();
-        let Some((_, stats)) = &self.stats else { return };
+        let Some((_, stats)) = &self.stats else { return (None, None) };
         let excluded = stats.excluded;
         let note = if others_learning {
             format!("{} of this book's words are already learned in your other books and are left out.", format_count(&(excluded as f64)))
@@ -2738,15 +2993,127 @@ impl ViewerApp {
                 }
             });
         }
+        let chapter_tooltip = inspected.and_then(|x| chapter_text(stats, x));
+        if let Some(i) = toggled {
+            self.log_scales[i] = !self.log_scales[i];
+        }
+        (inspected, chapter_tooltip)
+    }
+
+    fn statistics_view(&mut self, ui: &mut Ui, palette: Palette, horizontal: bool, scrolling: egui::scroll_area::ScrollSource) {
+        let finger = if self.inspecting.active { ui.ctx().input(|i| i.pointer.latest_pos()) } else { None };
+        let mut plot_rects = Vec::with_capacity(6);
+        let mut inspected_srs_day = None;
+        let mut srs_tooltip = None;
+        let mut inspected_accuracy_day = None;
+        let mut accuracy_tooltip = None;
+        let mut inspected_chapter = None;
+        let mut chapter_tooltip = None;
+
+        if !horizontal {
+            let content = egui::Frame::new().fill(palette.content).inner_margin(egui::Margin::same(14));
+            content.show(ui, |ui| {
+                let viewport_height = ui.available_height();
+                egui::ScrollArea::vertical()
+                    .id_salt(("stats-vert", self.stats_tab as u8))
+                    .auto_shrink(false)
+                    .scroll_source(if self.stats_tab == StatsTab::Books {
+                        egui::scroll_area::ScrollSource::default()
+                    } else {
+                        scrolling
+                    })
+                    .show(ui, |ui| match self.stats_tab {
+                        StatsTab::Books => {
+                            egui::Frame::new()
+                                .fill(palette.sidebar)
+                                .corner_radius(egui::CornerRadius::same(10))
+                                .inner_margin(egui::Margin::same(12))
+                                .show(ui, |ui| self.books_column(ui, palette));
+                        }
+                        StatsTab::Srs => {
+                            (inspected_srs_day, srs_tooltip, inspected_accuracy_day, accuracy_tooltip) =
+                                self.srs_column(ui, palette, viewport_height, true, finger, &mut plot_rects);
+                        }
+                        StatsTab::Words => {
+                            (inspected_chapter, chapter_tooltip) =
+                                self.words_column(ui, palette, viewport_height, true, finger, &mut plot_rects);
+                        }
+                    });
+            });
+        } else {
+            let mut active_cols: Vec<StatsTab> = [StatsTab::Books, StatsTab::Srs, StatsTab::Words]
+                .into_iter()
+                .enumerate()
+                .filter(|&(i, _)| self.stats_columns[i])
+                .map(|(_, t)| t)
+                .collect();
+            if active_cols.is_empty() {
+                self.stats_columns = DEFAULT_STATS_COLUMNS;
+                active_cols = vec![StatsTab::Books, StatsTab::Srs, StatsTab::Words];
+            }
+
+            let avail = ui.available_rect_before_wrap();
+            let total_w = avail.width().max(1.0);
+            let has_books = active_cols.contains(&StatsTab::Books);
+            let widths: Vec<f32> = if active_cols.len() == 1 {
+                vec![total_w]
+            } else if has_books {
+                let books_w = (total_w * 0.27).clamp(240.0, 310.0).min(total_w * 0.45);
+                let rest_w = ((total_w - books_w) / (active_cols.len() - 1) as f32).max(120.0);
+                active_cols
+                    .iter()
+                    .map(|&t| if t == StatsTab::Books { books_w } else { rest_w })
+                    .collect()
+            } else {
+                vec![total_w / active_cols.len() as f32; active_cols.len()]
+            };
+
+            let mut x = avail.left();
+            let multi = active_cols.len() > 1;
+            for (idx, (&tab, &col_w)) in active_cols.iter().zip(&widths).enumerate() {
+                let col_rect = egui::Rect::from_min_size(egui::pos2(x, avail.top()), egui::vec2(col_w, avail.height()));
+                x += col_w;
+                if tab == StatsTab::Books && multi {
+                    ui.painter().rect_filled(col_rect, 0.0, palette.sidebar);
+                }
+                if idx > 0 {
+                    ui.painter().vline(col_rect.left(), col_rect.y_range(), egui::Stroke::new(1.0, palette.separator));
+                }
+                let margin = if tab == StatsTab::Books { 14 } else { 18 };
+                ui.scope_builder(egui::UiBuilder::new().max_rect(col_rect), |ui| {
+                    egui::Frame::new().inner_margin(egui::Margin::same(margin)).show(ui, |ui| {
+                        let viewport_height = ui.available_height();
+                        egui::ScrollArea::vertical()
+                            .id_salt(("stats-col", tab as u8))
+                            .auto_shrink(false)
+                            .scroll_source(if tab == StatsTab::Books {
+                                egui::scroll_area::ScrollSource::default()
+                            } else {
+                                scrolling
+                            })
+                            .show(ui, |ui| match tab {
+                                StatsTab::Books => self.books_column(ui, palette),
+                                StatsTab::Srs => {
+                                    (inspected_srs_day, srs_tooltip, inspected_accuracy_day, accuracy_tooltip) =
+                                        self.srs_column(ui, palette, viewport_height, false, finger, &mut plot_rects);
+                                }
+                                StatsTab::Words => {
+                                    (inspected_chapter, chapter_tooltip) =
+                                        self.words_column(ui, palette, viewport_height, false, finger, &mut plot_rects);
+                                }
+                            });
+                    });
+                });
+            }
+            ui.allocate_rect(avail, egui::Sense::hover());
+        }
+
         self.plot_rects = plot_rects;
         self.inspected_srs_day = inspected_srs_day;
         self.inspected_accuracy_day = inspected_accuracy_day;
-        self.inspected_chapter = inspected;
-        if let (Some(finger), Some(text)) = (finger, srs_tooltip.or(accuracy_tooltip).or_else(|| inspected.and_then(|x| chapter_text(stats, x)))) {
+        self.inspected_chapter = inspected_chapter;
+        if let (Some(finger), Some(text)) = (finger, srs_tooltip.or(accuracy_tooltip).or(chapter_tooltip)) {
             show_inspect_tooltip(ui.ctx(), finger, text);
-        }
-        if let Some(i) = toggled {
-            self.log_scales[i] = !self.log_scales[i];
         }
     }
 }
@@ -2767,9 +3134,10 @@ fn reader_help(ui: &mut Ui, vertical: bool, paginate: bool, palette: Palette) {
         items.push(if vertical { "The mouse wheel scrolls through the columns.".to_string() } else { "The mouse wheel scrolls through the text.".to_string() });
     }
     items.push("Shift or Cmd/Ctrl + the mouse wheel, or a pinch, changes the font size.".to_string());
+    items.push("The top bar switches tabs and opens Settings, and the bottom bar switches chapters and toggles highlighting; both auto-hide when idle and reappear when you tap or move the cursor in their area.".to_string());
     let (next_button, previous_button) = if vertical { ("‹", "›") } else { ("›", "‹") };
-    items.push(format!("Beside the chapter list, {next_button} opens the next chapter and {previous_button} the previous one."));
-    items.push(format!("{HIGHLIGHT_ICON} in the bar turns word highlighting on and off."));
+    items.push(format!("Beside the chapter list in the bottom bar, {next_button} opens the next chapter and {previous_button} the previous one."));
+    items.push(format!("{HIGHLIGHT_ICON} in the bottom bar turns word highlighting on and off."));
     for item in items {
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -2779,14 +3147,19 @@ fn reader_help(ui: &mut Ui, vertical: bool, paginate: bool, palette: Palette) {
     }
 }
 
-fn flashcards_help(ui: &mut Ui, palette: Palette) {
+fn flashcards_help(ui: &mut Ui, history_swipe_down: bool, palette: Palette) {
     ui.label(RichText::new("How to use flashcards").strong());
+    let history_line = if history_swipe_down {
+        "Swipe down (or press ↓) to revisit earlier cards, swipe up (or press ↑) to move forward, or use the return-to-current button at the bottom right. On the back of a card, swipe along the borders or margins to navigate history and drag in the center to scroll."
+    } else {
+        "Swipe up (or press ↑) to revisit earlier cards, swipe down (or press ↓) to move forward, or use the return-to-current button at the bottom right. On the back of a card, swipe along the borders or margins to navigate history and drag in the center to scroll."
+    };
     let items = [
         "Tap the card or press Space/Enter to reveal the first sentence and dictionary.",
         "Click any kanji in the dictionary to look it up; press Escape to close it.",
         "Swipe left (or press ←) for Wrong; swipe right (or press →) for Correct.",
         "When random flashcard fonts are enabled in Settings, press and hold the front of a card to peek in the default font and see the font's name.",
-        "Use ‹ › and Current above the card to revisit reviewed words and swipe again to overwrite.",
+        history_line,
         "Click the trash icon at the top right of a card to permanently delete it from your deck.",
     ];
     for item in items {
@@ -3399,15 +3772,43 @@ fn numeric_slider(
     (*value - initial).abs() > 1e-9
 }
 
-/// The right end of the reader's bar, from the right: settings, then the highlight toggle.
-fn bar_buttons(ui: &mut Ui, show_settings: &mut bool, highlight: &mut bool) {
-    if ui.add(egui::Button::new("⚙").min_size(egui::vec2(0.0, BAR_HEIGHT)).selected(*show_settings)).on_hover_text("Settings, with the font size and text direction").clicked() {
-        *show_settings = !*show_settings;
+fn main_tab_button(label: &str, active: bool, enabled: bool, palette: Palette) -> egui::Button<'static> {
+    let text = if active {
+        RichText::new(label).strong().color(theme::contrast_text(palette.button_blue))
+    } else if !enabled {
+        RichText::new(label).color(palette.secondary_text.gamma_multiply(0.5))
+    } else {
+        RichText::new(label).color(palette.secondary_text)
+    };
+    let mut btn = egui::Button::new(text)
+        .min_size(egui::vec2(0.0, BAR_HEIGHT))
+        .corner_radius(egui::CornerRadius::same(6));
+    if active {
+        btn = btn.fill(palette.button_blue).stroke(egui::Stroke::NONE);
+    } else {
+        btn = btn.fill(Color32::TRANSPARENT).stroke(egui::Stroke::NONE);
     }
-    let hint = if *highlight { "Highlighting words: click to stop" } else { "Highlight words, colored by their parts" };
-    if ui.add(egui::Button::new(HIGHLIGHT_ICON).min_size(egui::vec2(0.0, BAR_HEIGHT)).selected(*highlight)).on_hover_text(hint).clicked() {
-        *highlight = !*highlight;
-    }
+    btn
+}
+
+fn stats_tab_button(label: &str, active: bool, is_toggle: bool, palette: Palette) -> egui::Button<'static> {
+    let text = if active {
+        RichText::new(label).strong().color(palette.accent)
+    } else {
+        RichText::new(label).color(palette.secondary_text)
+    };
+    let (fill, stroke) = if active {
+        (palette.accent.gamma_multiply(0.14), egui::Stroke::new(1.0, palette.accent))
+    } else if is_toggle {
+        (Color32::TRANSPARENT, egui::Stroke::new(1.0, palette.separator))
+    } else {
+        (Color32::TRANSPARENT, egui::Stroke::NONE)
+    };
+    egui::Button::new(text)
+        .fill(fill)
+        .stroke(stroke)
+        .min_size(egui::vec2(0.0, BAR_HEIGHT))
+        .corner_radius(egui::CornerRadius::same(6))
 }
 
 /// Height of the reader's bar, and width of its chapter buttons.
@@ -3417,8 +3818,6 @@ const ARROW_WIDTH: f32 = 24.0;
 const MAX_CHAPTER_LIST: f32 = 320.0;
 const MIN_WIDE_CHAPTER_LIST: f32 = 200.0;
 const MIN_CHAPTER_LIST: f32 = 40.0;
-/// The book name is cut to this width when the chapter controls are centered.
-const MAX_NAME_WIDTH: f32 = 260.0;
 /// The highlight toggle's icon (a marker), in the emoji font egui ships.
 const HIGHLIGHT_ICON: &str = "🖍";
 
@@ -4313,15 +4712,41 @@ impl eframe::App for ViewerApp {
             egui::scroll_area::ScrollSource::default()
         };
 
-        let content = egui::Frame::new().fill(palette.content).inner_margin(egui::Margin::same(18));
         let reader_frame = egui::Frame::new().fill(palette.content).inner_margin(egui::Margin::symmetric(16, 8));
-        if !self.state_loaded || !self.reviews_loaded {
+        let ready = self.state_loaded && self.reviews_loaded;
+        let show_fixed_top_bar = ready && !(self.view == View::Reader && self.reader.is_some());
+        if show_fixed_top_bar {
+            egui::Panel::top("top-bar")
+                .exact_size(TOP_BAR_HEIGHT)
+                .frame(
+                    egui::Frame::new()
+                        .fill(palette.sidebar)
+                        .inner_margin(egui::Margin::symmetric(12, 6))
+                        .stroke(egui::Stroke::NONE),
+                )
+                .show_separator_line(true)
+                .show(ui, |ui| {
+                    self.main_top_bar_contents(ui, palette);
+                });
+        }
+        let active_reader = self.view == View::Reader && self.reader.is_some();
+        if show_fixed_top_bar && active_reader {
+            ctx.request_discard("switched to reader");
+            if ctx.will_discard() {
+                return;
+            }
+        }
+
+        if !ready {
             // Nothing until the saved state is read (on the web, from storage, a few frames later): it says
             // whether to show the reader, flashcards or the statistics
             egui::CentralPanel::default().frame(egui::Frame::new().fill(palette.content)).show(ui, |_| {});
-        } else if self.view == View::Reader && self.reader.is_some() {
+        } else if active_reader {
             self.plot_rects.clear();
             egui::CentralPanel::default().frame(reader_frame).show(ui, |ui| self.reader_view(ui, palette));
+            if ctx.will_discard() {
+                return;
+            }
         } else if self.view == View::Flashcards && self.flashcards.is_some() {
             self.plot_rects.clear();
             egui::CentralPanel::default().frame(reader_frame).show(ui, |ui| self.flashcards_view(ui, palette));
@@ -4331,35 +4756,23 @@ impl eframe::App for ViewerApp {
         } else if self.wanted_flashcards.is_some() {
             self.plot_rects.clear();
             egui::CentralPanel::default().frame(reader_frame).show(ui, |ui| self.opening_flashcards_view(ui, palette));
-        } else if ui.available_width() < STACK_BELOW_WIDTH {
-            // Phones and narrow windows: the books, then the charts, in one scrolling column
-            egui::CentralPanel::default().frame(content).show(ui, |ui| {
-                let viewport_height = ui.available_height();
-                egui::ScrollArea::vertical().auto_shrink(false).scroll_source(scrolling).show(ui, |ui| {
-                    egui::Frame::new()
-                        .fill(palette.sidebar)
-                        .corner_radius(egui::CornerRadius::same(10))
-                        .inner_margin(egui::Margin::same(12))
-                        .show(ui, |ui| self.sidebar(ui, palette));
-                    ui.add_space(12.0);
-                    self.central(ui, palette, viewport_height, true);
-                });
-            });
         } else {
-            egui::Panel::left("books")
-                .resizable(true)
-                .default_size(290.0)
-                .frame(egui::Frame::new().fill(palette.sidebar).inner_margin(egui::Margin::same(14)))
+            let horizontal = is_horizontal_layout(ctx.content_rect().size());
+            egui::Panel::top("stats-sub-bar")
+                .exact_size(SUB_BAR_HEIGHT)
+                .frame(
+                    egui::Frame::new()
+                        .fill(palette.content)
+                        .inner_margin(egui::Margin::symmetric(12, 5))
+                        .stroke(egui::Stroke::NONE),
+                )
+                .show_separator_line(true)
                 .show(ui, |ui| {
-                    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.sidebar(ui, palette));
+                    self.statistics_sub_bar_contents(ui, palette, horizontal);
                 });
-            egui::CentralPanel::default().frame(content).show(ui, |ui| {
-                let viewport_height = ui.available_height();
-                egui::ScrollArea::vertical()
-                    .auto_shrink(false)
-                    .scroll_source(scrolling)
-                    .show(ui, |ui| self.central(ui, palette, viewport_height, false));
-            });
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(palette.content))
+                .show(ui, |ui| self.statistics_view(ui, palette, horizontal, scrolling));
         }
         self.settings_window(&ctx, palette);
         // After drawing, so the window shows this frame while the slow work runs
@@ -4747,5 +5160,109 @@ mod tests {
                 out.textures_delta.clear();
             }
         }
+    }
+
+    #[test]
+    fn reader_overlay_bars_auto_hide_and_reveal_on_interaction() {
+        let ctx = egui::Context::default();
+        let top_rect = egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(400.0, TOP_BAR_HEIGHT));
+        let bottom_rect = egui::Rect::from_min_size(pos2(0.0, 600.0 - TOP_BAR_HEIGHT), egui::vec2(400.0, TOP_BAR_HEIGHT));
+        let mut bars = ReaderOverlayBars::new();
+
+        let mut step = |time: f64, events: Vec<Event>, keep_open: bool| -> (bool, bool) {
+            let input = RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(400.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    bars.update(ui.ctx(), top_rect, bottom_rect, 1.0, keep_open, false, ui.layer_id());
+                });
+            });
+            out.textures_delta.clear();
+            (bars.visible, bars.revealed_this_frame)
+        };
+
+        // Starts visible, stays visible before 1.0s, hides at >= 1.0s
+        assert_eq!(step(1.0, vec![], false), (true, false));
+        assert_eq!(step(1.5, vec![], false), (true, false));
+        assert_eq!(step(2.0, vec![], false), (false, false));
+
+        // Stationary cursor or click outside bars does not reveal
+        assert_eq!(step(2.1, vec![Event::PointerMoved(pos2(200.0, 300.0))], false), (false, false));
+
+        // Moving cursor into top bar reveals it and keeps it alive while moving inside
+        assert_eq!(step(2.2, vec![Event::PointerMoved(pos2(100.0, 12.0))], false), (true, false));
+        assert_eq!(step(3.0, vec![Event::PointerMoved(pos2(120.0, 14.0))], false), (true, false));
+        // Still inside bar without moving: hides 1.0s after last movement, and stays hidden while stationary
+        assert_eq!(step(3.9, vec![], false), (true, false));
+        assert_eq!(step(4.0, vec![], false), (false, false));
+        assert_eq!(step(4.5, vec![], false), (false, false));
+
+        // Clicking inside hidden bottom bar reveals it and marks revealed_this_frame
+        let bottom_pt = pos2(200.0, 585.0);
+        step(5.0, vec![Event::PointerMoved(bottom_pt)], false);
+        // Move away first so hover doesn't reveal before click, then tap bottom bar directly
+        step(5.1, vec![Event::PointerMoved(pos2(200.0, 300.0))], false);
+        assert_eq!(step(6.2, vec![], false), (false, false));
+        step(6.3, vec![Event::PointerButton { pos: bottom_pt, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }], false);
+        assert_eq!(
+            step(6.35, vec![Event::PointerButton { pos: bottom_pt, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }], false),
+            (true, true)
+        );
+
+        // keep_open keeps bars visible beyond delay
+        assert_eq!(step(10.0, vec![], true), (true, false));
+    }
+
+    #[test]
+    fn layout_mode_distinguishes_vertical_and_horizontal() {
+        assert!(!is_horizontal_layout(egui::vec2(390.0, 844.0)));
+        assert!(!is_horizontal_layout(egui::vec2(550.0, 500.0)));
+        assert!(is_horizontal_layout(egui::vec2(667.0, 375.0)));
+        assert!(is_horizontal_layout(egui::vec2(1280.0, 800.0)));
+    }
+
+    #[test]
+    fn reader_overlay_bar_is_visible_on_first_frame() {
+        fn find_statistics_opacity(shape: &egui::epaint::Shape) -> Option<f32> {
+            match shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == "Statistics" => Some(text.opacity_factor),
+                egui::epaint::Shape::Vec(shapes) => shapes.iter().find_map(find_statistics_opacity),
+                _ => None,
+            }
+        }
+        fn has_full_fill_rect(shape: &egui::epaint::Shape, rect: egui::Rect, color: egui::Color32) -> bool {
+            match shape {
+                egui::epaint::Shape::Rect(r) => r.rect == rect && r.fill == color,
+                egui::epaint::Shape::Vec(shapes) => shapes.iter().any(|s| has_full_fill_rect(s, rect, color)),
+                _ => false,
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let top_rect = egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(400.0, TOP_BAR_HEIGHT));
+        let fill = egui::Color32::from_rgb(240, 240, 240);
+        let input = RawInput {
+            time: Some(1.0),
+            screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(400.0, 600.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let ctx = ui.ctx().clone();
+            show_reader_overlay_bar(&ctx, egui::Id::unique("reader-top-overlay"), top_rect, |ui| {
+                ui.painter().rect_filled(top_rect, 0.0, fill);
+                let _ = ui.button("Statistics");
+            });
+        });
+        out.textures_delta.clear();
+        assert!(
+            out.shapes.iter().any(|c| has_full_fill_rect(&c.shape, top_rect, fill)),
+            "expected reader overlay bar background at full opacity on frame 1"
+        );
+        let opacity = out.shapes.iter().find_map(|c| find_statistics_opacity(&c.shape));
+        assert_eq!(opacity, Some(1.0), "expected reader overlay bar text at full opacity on frame 1");
     }
 }

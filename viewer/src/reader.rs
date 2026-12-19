@@ -31,6 +31,9 @@ pub const DEFAULT_HIGHLIGHT: bool = false;
 /// Space above kana before pitch-accent lines, as a share of the reading's font size.
 pub const DEFAULT_PITCH_GAP: f32 = 0.10;
 pub const PITCH_GAPS: RangeInclusive<f32> = 0.0..=1.0;
+/// Seconds without interaction before the reader's top and bottom bars hide.
+pub const DEFAULT_BAR_HIDE_SECS: f32 = 3.0;
+pub const BAR_HIDE_SECS: RangeInclusive<f32> = 0.1..=10.0;
 /// Rounding of the rectangles under words (highlighted, hovered, selected), in font sizes (and in points, at
 /// least and at most).
 const WORD_RADIUS: f32 = 0.2;
@@ -656,7 +659,6 @@ fn draw_char(painter: &Painter, c: char, cell: Rect, font: &FontId, color: Color
 pub struct Reader {
     pub book: u64,
     pub chapter: usize,
-    book_name: String,
     title: Vec<char>,
     chapters: usize,
     text: String,
@@ -688,6 +690,8 @@ pub struct Reader {
     /// Where the word window was in the last frame, to open the kanji window next to it
     word_popup_rect: Option<Rect>,
     popups: u64,
+    /// Ignore the next word-popup click/close (e.g. a tap that revealed hidden reader bars)
+    suppress_click: bool,
 }
 
 impl Reader {
@@ -698,7 +702,7 @@ impl Reader {
         reader
     }
 
-    fn from_text(book: u64, book_name: &str, title: &str, text: &str, pdf: bool, chapters: usize) -> Self {
+    fn from_text(book: u64, _book_name: &str, title: &str, text: &str, pdf: bool, chapters: usize) -> Self {
         let mut at = 0;
         let paragraphs = text
             .split('\n')
@@ -712,7 +716,6 @@ impl Reader {
         Self {
             book,
             chapter: 0,
-            book_name: book_name.to_string(),
             title: title.chars().map(full_width).collect(),
             chapters,
             text: text.to_string(),
@@ -733,7 +736,16 @@ impl Reader {
             kanji_popup: None,
             word_popup_rect: None,
             popups: 0,
+            suppress_click: false,
         }
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    pub fn suppress_next_click(&mut self) {
+        self.suppress_click = true;
     }
 
     /// Open at a saved place (see [`BookReaderState`]).
@@ -813,11 +825,6 @@ impl Reader {
             }
             paragraph.words = start..self.words.len();
         }
-    }
-
-    /// Book name, for the top bar.
-    pub fn book_name(&self) -> &str {
-        &self.book_name
     }
 
     /// What comes right after word `index` (see [`Next`]): its first ending, or the next word if nothing is between them.
@@ -951,18 +958,21 @@ impl Reader {
         };
         self.layout = Some(layout);
 
-        match clicked {
-            Some(Some((word, anchor, pivot))) => {
-                self.popups += 1;
-                self.word_popup = Some(WordPopup { word, anchor, pivot, id: self.popups });
-                self.kanji_popup = None;
+        let suppress_click = std::mem::take(&mut self.suppress_click);
+        if !suppress_click {
+            match clicked {
+                Some(Some((word, anchor, pivot))) => {
+                    self.popups += 1;
+                    self.word_popup = Some(WordPopup { word, anchor, pivot, id: self.popups });
+                    self.kanji_popup = None;
+                }
+                // A click beside the words closes the windows
+                Some(None) => {
+                    self.word_popup = None;
+                    self.kanji_popup = None;
+                }
+                None => {}
             }
-            // A click beside the words closes the windows
-            Some(None) => {
-                self.word_popup = None;
-                self.kanji_popup = None;
-            }
-            None => {}
         }
         self.popups_ui(ui.ctx(), lookup, book, size, pitch_gap, palette);
         response

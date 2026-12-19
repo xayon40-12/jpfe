@@ -14,6 +14,23 @@ use crate::theme::{ColorSettings, ThemeMode};
 /// Log scale of each plot by default, in storage order: new words, characters, density, words learned so far.
 pub const DEFAULT_LOG_SCALES: [bool; 4] = [true; 4];
 
+/// Which columns are shown by default in horizontal Statistics mode (`Books`, `SRS`, `Words`).
+pub const DEFAULT_STATS_COLUMNS: [bool; 3] = [true, true, true];
+
+fn default_stats_columns() -> [bool; 3] {
+    DEFAULT_STATS_COLUMNS
+}
+
+/// Active sub-tab in the Statistics view (vertical mode, and last focused column in horizontal mode).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StatsTab {
+    #[default]
+    Books,
+    Srs,
+    Words,
+}
+
 /// Everything remembered between sessions, besides the files and analyses.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -35,6 +52,13 @@ pub struct SavedState {
     pub reader_highlight: bool,
     /// Space above kana before pitch-accent lines, as a share of the reading's font size
     pub reader_pitch_gap: f32,
+    /// Seconds without interaction before the reader's top and bottom bars auto-hide
+    pub reader_bar_hide_secs: f32,
+    /// Active sub-tab in the Statistics view (local-only per-device preference)
+    pub stats_tab: StatsTab,
+    /// Visible columns in horizontal Statistics mode: Books, SRS, Words (local-only per-device preference)
+    #[serde(default = "default_stats_columns")]
+    pub stats_columns: [bool; 3],
     /// Light / dark / auto appearance preference
     pub theme_mode: ThemeMode,
     /// Customizable dictionary window HSL color scheme
@@ -88,6 +112,9 @@ impl Default for SavedState {
             reader_paginate: reader::DEFAULT_PAGINATE,
             reader_highlight: reader::DEFAULT_HIGHLIGHT,
             reader_pitch_gap: reader::DEFAULT_PITCH_GAP,
+            reader_bar_hide_secs: reader::DEFAULT_BAR_HIDE_SECS,
+            stats_tab: StatsTab::default(),
+            stats_columns: DEFAULT_STATS_COLUMNS,
             theme_mode: ThemeMode::default(),
             colors: ColorSettings::default(),
             srs: SrsSettings::default(),
@@ -110,6 +137,14 @@ impl SavedState {
         let mut state: SavedState = bytes.and_then(|b| serde_json::from_slice(b).ok()).unwrap_or_default();
         state.srs_forecast_days = crate::srs::sanitize_chart_days(state.srs_forecast_days);
         state.srs_accuracy_days = crate::srs::sanitize_chart_days(state.srs_accuracy_days);
+        state.reader_bar_hide_secs = if state.reader_bar_hide_secs.is_finite() {
+            state.reader_bar_hide_secs.clamp(*reader::BAR_HIDE_SECS.start(), *reader::BAR_HIDE_SECS.end())
+        } else {
+            reader::DEFAULT_BAR_HIDE_SECS
+        };
+        if !state.stats_columns.iter().any(|&v| v) {
+            state.stats_columns = DEFAULT_STATS_COLUMNS;
+        }
         if state.settings_modified == 0 && !state.has_default_settings() {
             state.settings_modified = 1;
         }
@@ -122,8 +157,8 @@ impl SavedState {
     /// Whether the synced settings are all at their defaults.
     pub fn has_default_settings(&self) -> bool {
         let default = SavedState::default();
-        (self.settings, &self.log_scales, self.reader_font_size, self.reader_vertical, self.reader_paginate, self.reader_highlight, self.reader_pitch_gap, self.theme_mode, self.colors, self.srs, &self.fonts)
-            == (default.settings, &default.log_scales, default.reader_font_size, default.reader_vertical, default.reader_paginate, default.reader_highlight, default.reader_pitch_gap, default.theme_mode, default.colors, default.srs, &default.fonts)
+        (self.settings, &self.log_scales, self.reader_font_size, self.reader_vertical, self.reader_paginate, self.reader_highlight, self.reader_pitch_gap, self.reader_bar_hide_secs, self.theme_mode, self.colors, self.srs, &self.fonts)
+            == (default.settings, &default.log_scales, default.reader_font_size, default.reader_vertical, default.reader_paginate, default.reader_highlight, default.reader_pitch_gap, default.reader_bar_hide_secs, default.theme_mode, default.colors, default.srs, &default.fonts)
             && (self.srs_forecast_days, self.srs_accuracy_days) == (default.srs_forecast_days, default.srs_accuracy_days)
     }
 }
@@ -251,6 +286,14 @@ mod tests {
 
         let roundtrip = SavedState::load(Some(&serde_json::to_vec(&changed_all).unwrap()));
         assert!(!roundtrip.srs.show_all_kanji_front);
+        assert!(roundtrip.srs.history_swipe_down);
+
+        let changed_swipe = SavedState::load(Some(br#"{"srs":{"history_swipe_down":false}}"#));
+        assert!(!changed_swipe.srs.history_swipe_down);
+        assert_eq!(changed_swipe.settings_modified, 1);
+
+        let roundtrip_swipe = SavedState::load(Some(&serde_json::to_vec(&changed_swipe).unwrap()));
+        assert!(!roundtrip_swipe.srs.history_swipe_down);
     }
 
     #[test]
@@ -259,5 +302,30 @@ mod tests {
         // Another device's clock was ahead: just after its time
         assert_eq!(stamp_at(1000, 5000), 5001);
         assert_eq!(stamp_at(1000, u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn reader_bar_hide_secs_and_stats_layout_load_sanitize_and_track_modified() {
+        let legacy = SavedState::load(Some(br#"{"reader_font_size":20.0}"#));
+        assert_eq!(legacy.reader_bar_hide_secs, 3.0);
+        assert_eq!(legacy.reader_bar_hide_secs, reader::DEFAULT_BAR_HIDE_SECS);
+        assert_eq!(legacy.stats_tab, StatsTab::Books);
+        assert_eq!(legacy.stats_columns, DEFAULT_STATS_COLUMNS);
+        assert_eq!(legacy.settings_modified, 0);
+
+        let clamped = SavedState::load(Some(br#"{"reader_bar_hide_secs":99.0,"stats_tab":"words","stats_columns":[false,false,false]}"#));
+        assert_eq!(clamped.reader_bar_hide_secs, *reader::BAR_HIDE_SECS.end());
+        assert_eq!(clamped.stats_tab, StatsTab::Words);
+        assert_eq!(clamped.stats_columns, DEFAULT_STATS_COLUMNS);
+        assert_eq!(clamped.settings_modified, 1);
+
+        let local_only = SavedState::load(Some(br#"{"stats_tab":"srs","stats_columns":[true,false,true]}"#));
+        assert_eq!(local_only.stats_tab, StatsTab::Srs);
+        assert_eq!(local_only.stats_columns, [true, false, true]);
+        assert_eq!(local_only.settings_modified, 0);
+
+        let roundtrip = SavedState::load(Some(&serde_json::to_vec(&local_only).unwrap()));
+        assert_eq!(roundtrip.stats_tab, StatsTab::Srs);
+        assert_eq!(roundtrip.stats_columns, [true, false, true]);
     }
 }

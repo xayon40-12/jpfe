@@ -251,6 +251,16 @@ Intonation overlines previously shared `palette.reading`, kanji on'yomi shared `
 - **Intonation gap default raised to `0.10×`**: `DEFAULT_PITCH_GAP` (`viewer/src/reader.rs`) was updated from `0.05` to `0.10` to match the palette mockup.
 - **Persistence & Sync**: `theme_mode` and `colors` are persisted in `SavedState`, synced in Dropbox `SettingsRecord` (serde-defaulted for backwards compatibility), and reset by **Restore defaults**.
 
+### 13. Top-tab navigation, responsive Statistics columns, and auto-hiding Reader overlay bars
+
+Replaced the sidebar + per-view header icons (`📖`/`🃏`/`📊`) with a unified top navigation bar, responsive Statistics columns, and zero-reflow auto-hiding Reader overlay bars (`viewer/src/app.rs`, `viewer/src/reader.rs`, `viewer/src/state.rs`, `viewer/src/sync/mod.rs`, `viewer/src/storage.rs`, `viewer/index.html`):
+
+- **Fixed top navigation band (`TOP_BAR_HEIGHT = 36.0`)**: Shows **Statistics**, **Reader**, and **Flashcards** tabs on the left and a right-aligned **⚙** Settings cogwheel across Statistics and Flashcards (and as a floating overlay in the Reader).
+- **Responsive Statistics sub-bar (`SUB_BAR_HEIGHT = 34.0`)**: Displays **Books**, **SRS**, and **Words**. In vertical/narrow viewports (`width < height || width < 600.0`), buttons act as radio tabs (`SavedState::stats_tab`, local-only). In horizontal viewports (`width >= height && width >= 600.0`), buttons become toggles (`SavedState::stats_columns`, local-only and never synced, keeping at least one column visible) showing selected columns side by side in tab order. In narrow **Words** columns, the book title wraps onto its own line above the export/download buttons rather than hiding behind them.
+- **Floating auto-hiding Reader top and bottom overlay bars**: Both `reader-top-overlay` (main tabs + Settings) and `reader-bottom-overlay` (`‹`/chapter list/`›` + `🖍` highlight toggle) float over the Reader via `show_reader_overlay_bar`, which seeds `egui::AreaState` with exact size and sets `.fade_in(false)` so both bars render at full opacity on frame 1 without an invisible sizing pass or fade-in flicker. Switching to or from the Reader also triggers `ctx.request_discard` on the transition pass so Statistics never flashes for one frame and Reader height never jumps.
+- **Configurable auto-hide delay (`reader_bar_hide_secs`)**: Idle delay is configurable from `0.1` to `10.0s` in Settings (default `DEFAULT_BAR_HIDE_SECS = 3.0`), persisted in `SavedState` and synced via `SettingsRecord`. The bars stay visible while the pointer moves in their zone or while Settings / the chapter popup is open, hide without reflowing reader text once the delay elapses, and reappear on hover movement or click/tap (`Reader::suppress_next_click` prevents the reveal tap from opening or dismissing a word popup).
+- **Plain-HTTP LAN/Wi-Fi web startup & `wasm-opt -O3`**: `viewer/src/storage.rs` guards `navigator.storage.getDirectory()` via `storage_manager()` so non-secure HTTP contexts (e.g. testing from a phone on the local Wi-Fi at `http://192.168.1.190:8080`) fall back cleanly to in-memory/IndexedDB storage instead of throwing inside `spawn_local` and leaving the app on a blank screen. `viewer/index.html` sets `data-wasm-opt="3"` for release optimization.
+
 ## Rejected or replaced approaches
 
 - **Egui's own window scrolling** for the dictionary windows: it always takes the maximum height, leaving empty space under short entries. Replaced by a scroll area that shrinks to its content.
@@ -283,7 +293,7 @@ Intonation overlines previously shared `palette.reading`, kanji on'yomi shared `
 - **に於いて and に於ける** come out as the verb おく, written in kana (UniDic's lemma 於く is not a JMdict word). They are particle phrases, better treated as expressions (において, における); see the expressions item in word-grouping.md.
 - **Phrases UniDic misreads as one kana verb** show in kana (役にたちそう as たちそう, from 立ち添う); they were wrong before too, under a kanji lemma.
 - **PDF paragraphs** whose sentence ends exactly at the end of a full line are not joined to the next line when it is not indented, which some PDFs do for continuations (陰の実力者になりたくて).
-- **On phones, the chapter list** in the reader's top bar is cut short (e.g. "0: プ…"); it still works.
+- **On phones, the chapter list** in the reader's bottom bar is cut short (e.g. "0: プ…"); it still works.
 - **Names UniDic does not tag as names** are highlighted as plain nouns: proper nouns follow UniDic's tag, which some invented katakana names of the novels do not get (ロズワール, ルイジェルド: unknown to UniDic, tagged 普通名詞, not in JMdict; 46,000 occurrences). UniDic also splits many invented names into known fragments, colored each on its own (カゲ + ノー, where ノー is the interjection "no"; グレイ + ラット).
 - **ように and そうな** (UniDic's 形状詞 stems of the auxiliaries ようだ and そうだ) take the color of JMdict's 様 "appearing" (a noun, 9,800 times) and そう: they are grammar, which the tokenizer does not tell apart from other 形状詞.
 - **Honorific suffixes of their own** (さん, 様, 君) are nouns; grouping them with the name before them would be a tokenizer change that changes word lists.

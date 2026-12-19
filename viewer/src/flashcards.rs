@@ -1,6 +1,6 @@
 //! SRS flashcards: learning words in order of first appearance per chapter, showing the reader's
 //! dictionary window (with clickable kanji) and the first sentence on the back, swipe / arrow-key
-//! grading, and Previous / Next / Current history navigation with overwrite.
+//! grading, and vertical-swipe / return-to-current history navigation with overwrite.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -312,13 +312,24 @@ enum CardOrigin {
     New { chapter: usize },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragLock {
+    Horizontal,
+    VerticalHistory,
+    Scroll,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct SwipeDrag {
     origin: Pos2,
     delta: egui::Vec2,
-    locked: Option<bool>,
+    locked: Option<DragLock>,
     pressed_at: f64,
     peeked_default: bool,
+    can_swipe_down: bool,
+    can_swipe_up: bool,
+    in_scroll_zone: bool,
+    started_in_card: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -380,6 +391,12 @@ pub struct Flashcards {
     last_font_btn_rect: Rect,
     #[cfg(test)]
     last_sentence_rect: Rect,
+    #[cfg(test)]
+    last_current_btn_rect: Rect,
+    #[cfg(test)]
+    last_card_rect: Rect,
+    #[cfg(test)]
+    last_dict_scroll_y: f32,
     popups: u64,
     hint_dismissed: bool,
     card_serial: u64,
@@ -420,7 +437,7 @@ impl Flashcards {
             history_cursor: None,
             current: None,
             current_revealed: false,
-            history_revealed: true,
+            history_revealed: false,
             sentence_expanded: false,
             last_dict_scroll: None,
             extra_new_today: 0,
@@ -435,6 +452,12 @@ impl Flashcards {
             last_font_btn_rect: Rect::NOTHING,
             #[cfg(test)]
             last_sentence_rect: Rect::NOTHING,
+            #[cfg(test)]
+            last_current_btn_rect: Rect::NOTHING,
+            #[cfg(test)]
+            last_card_rect: Rect::NOTHING,
+            #[cfg(test)]
+            last_dict_scroll_y: 0.0,
             popups: 0,
             hint_dismissed: false,
             card_serial: 0,
@@ -508,6 +531,48 @@ impl Flashcards {
         self.pending_delete = None;
         self.font_popup_open = false;
         self.drag = None;
+    }
+
+    fn reset_history_transient(&mut self) {
+        self.sentence_expanded = false;
+        self.last_dict_scroll = None;
+        self.kanji_popup = None;
+        self.pending_delete = None;
+        self.font_popup_open = false;
+        self.drag = None;
+    }
+
+    fn go_history_prev(&mut self) {
+        if self.history.is_empty() || self.history_cursor == Some(0) {
+            return;
+        }
+        self.history_cursor = Some(match self.history_cursor {
+            None => self.history.len() - 1,
+            Some(i) => i.saturating_sub(1),
+        });
+        self.history_revealed = false;
+        self.reset_history_transient();
+    }
+
+    fn go_history_next(&mut self) {
+        let Some(i) = self.history_cursor else {
+            return;
+        };
+        self.history_cursor = if i + 1 < self.history.len() {
+            Some(i + 1)
+        } else {
+            None
+        };
+        self.history_revealed = false;
+        self.reset_history_transient();
+    }
+
+    fn go_history_current(&mut self) {
+        if self.history_cursor.is_none() {
+            return;
+        }
+        self.history_cursor = None;
+        self.reset_history_transient();
     }
 
     /// Recompute FSRS states if `events_version` or `srs_settings` changed, and seed/sync history.
@@ -602,7 +667,7 @@ impl Flashcards {
         }
         if history_index + 1 < self.history.len() {
             self.history_cursor = Some(history_index + 1);
-            self.history_revealed = true;
+            self.history_revealed = false;
         } else {
             self.history_cursor = None;
             self.current_revealed = false;
@@ -639,6 +704,9 @@ impl Flashcards {
             }
             None => None,
         };
+        if self.history_cursor.is_some() {
+            self.history_revealed = false;
+        }
         if self.current.as_ref().is_some_and(|c| c.word == word) {
             self.current = None;
             self.current_revealed = false;
@@ -970,46 +1038,8 @@ impl Flashcards {
         let (due_count, new_left, _quota) = self.due_and_new_counts(books, lookup, srs_settings, now_ms);
         let chapter_progress = self.chapter_progress(books, generation, tokenizer.as_deref_mut(), lookup);
 
-        // Navigation & status strip: ‹ › Current + status counter
+        // Status line (Due/New or History counter)
         ui.horizontal_wrapped(|ui| {
-            let can_prev = !self.history.is_empty() && self.history_cursor != Some(0);
-            let can_next = self.history_cursor.is_some();
-            if ui.add_enabled(can_prev, egui::Button::new("‹")).on_hover_text("Previous reviewed card").clicked() {
-                self.history_cursor = Some(match self.history_cursor {
-                    None => self.history.len() - 1,
-                    Some(i) => i.saturating_sub(1),
-                });
-                self.history_revealed = true;
-                self.sentence_expanded = false;
-                self.last_dict_scroll = None;
-                self.kanji_popup = None;
-                self.pending_delete = None;
-                self.font_popup_open = false;
-                self.drag = None;
-            }
-            if ui.add_enabled(can_next, egui::Button::new("›")).on_hover_text("Next reviewed card").clicked() {
-                self.history_cursor = match self.history_cursor {
-                    Some(i) if i + 1 < self.history.len() => Some(i + 1),
-                    _ => None,
-                };
-                self.history_revealed = true;
-                self.sentence_expanded = false;
-                self.last_dict_scroll = None;
-                self.kanji_popup = None;
-                self.pending_delete = None;
-                self.font_popup_open = false;
-                self.drag = None;
-            }
-            if ui.add_enabled(can_next, egui::Button::new("Current")).on_hover_text("Return to current card").clicked() {
-                self.history_cursor = None;
-                self.sentence_expanded = false;
-                self.last_dict_scroll = None;
-                self.kanji_popup = None;
-                self.pending_delete = None;
-                self.font_popup_open = false;
-                self.drag = None;
-            }
-            ui.add_space(6.0);
             if let Some(i) = self.history_cursor {
                 ui.label(
                     RichText::new(format!("History {}/{}", i + 1, self.history.len()))
@@ -1056,7 +1086,80 @@ impl Flashcards {
         // Determine active display target (history entry vs current card)
         let viewing_history = self.history_cursor.and_then(|i| self.history.get(i).cloned().map(|e| (i, e)));
         if viewing_history.is_none() && self.current.is_none() {
+            #[cfg(test)]
+            {
+                self.last_current_btn_rect = Rect::NOTHING;
+            }
+            let empty_area = ui.available_rect_before_wrap();
             self.empty_state_ui(ui, books, tokenizer.is_some(), palette);
+            if !self.history.is_empty() && !show_settings {
+                let down_is_prev = srs_settings.history_swipe_down;
+                if !ctx.egui_wants_keyboard_input() {
+                    let (down_key, up_key) = ctx.input(|i| (i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::ArrowUp)));
+                    if (down_is_prev && down_key && !up_key) || (!down_is_prev && up_key && !down_key) {
+                        self.go_history_prev();
+                        ctx.request_repaint();
+                        return None;
+                    }
+                }
+                let (pressed, down, origin, pos, now_sec) = ctx.input(|i| {
+                    (
+                        i.pointer.primary_pressed(),
+                        i.pointer.primary_down(),
+                        i.pointer.press_origin(),
+                        i.pointer.latest_pos(),
+                        i.time,
+                    )
+                });
+                if pressed {
+                    if let Some(orig) = origin.filter(|o| empty_area.contains(*o) && ctx.layer_id_at(*o) == Some(ui.layer_id())) {
+                        self.drag = Some(SwipeDrag {
+                            origin: orig,
+                            delta: egui::Vec2::ZERO,
+                            locked: None,
+                            pressed_at: now_sec,
+                            peeked_default: false,
+                            can_swipe_down: down_is_prev,
+                            can_swipe_up: !down_is_prev,
+                            in_scroll_zone: false,
+                            started_in_card: false,
+                        });
+                    }
+                } else if down {
+                    if let (Some(mut drag), Some(pos)) = (self.drag, pos) {
+                        drag.delta = pos - drag.origin;
+                        let toward_prev = if down_is_prev { drag.delta.y > 12.0 } else { drag.delta.y < -12.0 };
+                        if drag.locked.is_none() && toward_prev && drag.delta.y.abs() > drag.delta.x.abs() * 1.3 {
+                            drag.locked = Some(DragLock::VerticalHistory);
+                        }
+                        self.drag = Some(drag);
+                        if drag.locked == Some(DragLock::VerticalHistory) {
+                            let threshold = (empty_area.height() * 0.12).clamp(44.0, 96.0);
+                            let ready = drag.delta.y.abs() >= threshold;
+                            let (label, y) = if down_is_prev {
+                                (if ready { "↓ Release for previous" } else { "↓ Previous" }, empty_area.top() + 20.0)
+                            } else {
+                                (if ready { "↑ Release for previous" } else { "↑ Previous" }, empty_area.bottom() - 20.0)
+                            };
+                            let banner = Rect::from_center_size(pos2(empty_area.center().x, y), vec2(180.0, 26.0));
+                            ui.painter().rect_filled(banner, CornerRadius::same(6), palette.accent);
+                            ui.painter().text(banner.center(), Align2::CENTER_CENTER, label, FontId::proportional(13.0), theme::contrast_text(palette.accent));
+                            ctx.request_repaint();
+                        }
+                    }
+                } else if let Some(drag) = self.drag.take() {
+                    if drag.locked == Some(DragLock::VerticalHistory) {
+                        let threshold = (empty_area.height() * 0.12).clamp(44.0, 96.0);
+                        let triggered = if down_is_prev { drag.delta.y >= threshold } else { drag.delta.y <= -threshold };
+                        if triggered {
+                            self.go_history_prev();
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            } else {
+                self.drag = None;
+            }
             return None;
         }
 
@@ -1147,10 +1250,26 @@ impl Flashcards {
                     self.font_popup_open = false;
                 }
                 if self.kanji_popup.is_none() && !self.font_popup_open {
-                    let (left, right) = ctx.input(|i| (i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight)));
+                    let (left, right, down_key, up_key) = ctx.input(|i| {
+                        (
+                            i.key_pressed(egui::Key::ArrowLeft),
+                            i.key_pressed(egui::Key::ArrowRight),
+                            i.key_pressed(egui::Key::ArrowDown),
+                            i.key_pressed(egui::Key::ArrowUp),
+                        )
+                    });
                     if left != right {
                         let grade = if left { GRADE_AGAIN } else { GRADE_GOOD };
                         action = Some(make_action(card_t, &word_key, grade, &word_ctx, &history_info));
+                    } else if down_key != up_key {
+                        let go_prev = (down_key && srs_settings.history_swipe_down) || (up_key && !srs_settings.history_swipe_down);
+                        if go_prev {
+                            self.go_history_prev();
+                        } else {
+                            self.go_history_next();
+                        }
+                        ctx.request_repaint();
+                        return None;
                     }
                 }
             }
@@ -1174,32 +1293,52 @@ impl Flashcards {
         let mut delete_clicked = false;
         let mut font_btn_rect = Rect::NOTHING;
         let mut font_btn_clicked = false;
+        let mut current_btn_rect = Rect::NOTHING;
+        let mut return_to_current = false;
         let mut clicked_kanji: Option<char> = None;
         let mut flip_requested = false;
         let mut swipe_grade: Option<u8> = None;
         let mut button_grade: Option<u8> = None;
 
-        // Current visual drag offset if locked into a horizontal swipe (only the card moves; buttons stay fixed)
+        // Current visual drag offset if locked into a horizontal swipe or vertical history swipe
         let drag_dx = self
             .drag
-            .filter(|d| d.locked == Some(true))
+            .filter(|d| d.locked == Some(DragLock::Horizontal))
             .map_or(0.0, |d| d.delta.x.clamp(-70.0, 70.0));
+        let drag_dy = self
+            .drag
+            .filter(|d| d.locked == Some(DragLock::VerticalHistory))
+            .map_or(0.0, |d| {
+                if d.delta.y > 0.0 && d.can_swipe_down {
+                    d.delta.y.clamp(0.0, 56.0)
+                } else if d.delta.y < 0.0 && d.can_swipe_up {
+                    d.delta.y.clamp(-56.0, 0.0)
+                } else {
+                    0.0
+                }
+            });
         let base_left = area.left() + side_margin;
+        let base_card_rect = Rect::from_min_size(pos2(base_left, area.top()), vec2(card_width, card_outer_h));
+        let scroll_zone = back_scroll_zone(base_card_rect);
         let card_left = base_left + drag_dx;
-        let card_col_rect = Rect::from_min_size(pos2(card_left, area.top()), vec2(card_width, card_outer_h));
+        let card_top = area.top() + drag_dy;
+        let card_col_rect = Rect::from_min_size(pos2(card_left, card_top), vec2(card_width, card_outer_h));
         let buttons_rect = Rect::from_min_size(pos2(base_left, area.bottom() - buttons_h - bottom_pad), vec2(card_width, buttons_h));
+        let panel_swipe_rect = Rect::from_min_max(area.min, pos2(area.right(), buttons_rect.top()));
 
         ui.scope_builder(egui::UiBuilder::new().max_rect(card_col_rect), |ui| {
             ui.set_clip_rect(area.expand(2.0));
             ui.set_width(card_width);
             let mut frame = theme::card(palette);
-            if let Some(d) = self.drag.filter(|d| d.locked == Some(true)) {
+            if let Some(d) = self.drag.filter(|d| d.locked == Some(DragLock::Horizontal)) {
                 let color = if d.delta.x < 0.0 {
                     palette.button_red
                 } else {
                     palette.button_green
                 };
                 frame = frame.stroke(Stroke::new(2.0, color));
+            } else if self.drag.is_some_and(|d| d.locked == Some(DragLock::VerticalHistory)) {
+                frame = frame.stroke(Stroke::new(2.0, palette.accent));
             }
             let inner_w = (card_width - 24.0).max(180.0);
             let inner_h = (card_outer_h - 26.0).max(140.0);
@@ -1272,7 +1411,7 @@ impl Flashcards {
                         });
                     });
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
-                        && self.drag.is_none_or(|d| d.locked != Some(true) && !d.peeked_default)
+                        && self.drag.is_none_or(|d| !matches!(d.locked, Some(DragLock::Horizontal | DragLock::VerticalHistory)) && !d.peeked_default)
                         && !delete_clicked
                         && !font_btn_clicked
                         && !self.font_popup_open
@@ -1319,10 +1458,18 @@ impl Flashcards {
                     let sent_inner_w = (inner_w - 20.0).max(100.0);
                     let item_gap = body * 0.35;
                     let text_color = ui.visuals().text_color();
-                    let scroll_source = if self.drag.is_some_and(|d| d.locked == Some(true)) {
-                        egui::scroll_area::ScrollSource { drag: egui::scroll_area::DragScroll::Never, ..Default::default() }
-                    } else {
-                        egui::scroll_area::ScrollSource::default()
+                    let allow_drag_scroll = match self.drag {
+                        Some(d) => d.in_scroll_zone && !matches!(d.locked, Some(DragLock::Horizontal | DragLock::VerticalHistory)),
+                        None => true,
+                    };
+                    let scroll_source = egui::scroll_area::ScrollSource {
+                        scroll_bar: false,
+                        drag: if allow_drag_scroll {
+                            egui::scroll_area::DragScroll::Always
+                        } else {
+                            egui::scroll_area::DragScroll::Never
+                        },
+                        mouse_wheel: true,
                     };
 
                     if has_sentence && !self.sentence_expanded {
@@ -1524,8 +1671,8 @@ impl Flashcards {
             });
             card_rect = card_resp.response.rect;
 
-            // Drag feedback banner when actively swiping left/right
-            if let Some(d) = self.drag.filter(|d| d.locked == Some(true)) {
+            // Drag feedback banner when actively swiping left/right or up/down for history
+            if let Some(d) = self.drag.filter(|d| d.locked == Some(DragLock::Horizontal)) {
                 let threshold = (card_rect.width() * 0.18).clamp(48.0, 110.0);
                 let ready = d.delta.x.abs() >= threshold;
                 let (label, color) = if d.delta.x < 0.0 {
@@ -1536,6 +1683,39 @@ impl Flashcards {
                 let banner = Rect::from_center_size(pos2(card_rect.center().x, card_rect.top() + 20.0), vec2(180.0, 26.0));
                 ui.painter().rect_filled(banner, CornerRadius::same(6), color);
                 ui.painter().text(banner.center(), Align2::CENTER_CENTER, label, FontId::proportional(13.0), theme::contrast_text(color));
+            } else if let Some(d) = self.drag.filter(|d| d.locked == Some(DragLock::VerticalHistory)) {
+                let v_threshold = (card_rect.height() * 0.12).clamp(44.0, 96.0);
+                let down_is_prev = srs_settings.history_swipe_down;
+                let to_current = self.history_cursor.is_some_and(|i| i + 1 >= self.history.len());
+                if d.delta.y > 0.0 && d.can_swipe_down {
+                    let ready = d.delta.y >= v_threshold;
+                    let label = if down_is_prev {
+                        if ready { "↓ Release for previous" } else { "↓ Previous" }
+                    } else if to_current {
+                        if ready { "↓ Release for current" } else { "↓ Current" }
+                    } else if ready {
+                        "↓ Release for next"
+                    } else {
+                        "↓ Next"
+                    };
+                    let banner = Rect::from_center_size(pos2(card_rect.center().x, card_rect.top() + 20.0), vec2(180.0, 26.0));
+                    ui.painter().rect_filled(banner, CornerRadius::same(6), palette.accent);
+                    ui.painter().text(banner.center(), Align2::CENTER_CENTER, label, FontId::proportional(13.0), theme::contrast_text(palette.accent));
+                } else if d.delta.y < 0.0 && d.can_swipe_up {
+                    let ready = -d.delta.y >= v_threshold;
+                    let label = if !down_is_prev {
+                        if ready { "↑ Release for previous" } else { "↑ Previous" }
+                    } else if to_current {
+                        if ready { "↑ Release for current" } else { "↑ Current" }
+                    } else if ready {
+                        "↑ Release for next"
+                    } else {
+                        "↑ Next"
+                    };
+                    let banner = Rect::from_center_size(pos2(card_rect.center().x, card_rect.bottom() - 20.0), vec2(180.0, 26.0));
+                    ui.painter().rect_filled(banner, CornerRadius::same(6), palette.accent);
+                    ui.painter().text(banner.center(), Align2::CENTER_CENTER, label, FontId::proportional(13.0), theme::contrast_text(palette.accent));
+                }
             }
         });
 
@@ -1549,15 +1729,20 @@ impl Flashcards {
         ui.scope_builder(egui::UiBuilder::new().max_rect(buttons_rect), |ui| {
             ui.add_enabled_ui(!modal_open, |ui| {
                 ui.horizontal(|ui| {
+                    let btn_gap = 8.0;
+                    ui.spacing_mut().item_spacing.x = btn_gap;
+                    let in_history = history_info.is_some();
+                    let cur_btn_w = buttons_h;
+                    let main_w = if in_history { (card_width - cur_btn_w - btn_gap).max(160.0) } else { card_width };
                     if !revealed {
-                        if ui.add_sized([card_width, buttons_h], theme::primary_button("Show answer (Space)", palette)).clicked() {
+                        if ui.add_sized([main_w, buttons_h], theme::primary_button("Show answer (Space)", palette)).clicked() {
                             flip_requested = true;
                         }
                     } else {
                         let card_state = self.states.get(&word_key);
                         let good_hint = srs::preview_next_interval(card_state, &word_key, GRADE_GOOD, card_t, srs_settings);
                         let again_hint = srs::preview_next_interval(card_state, &word_key, GRADE_AGAIN, card_t, srs_settings);
-                        let half = ((card_width - 8.0) / 2.0).max(100.0);
+                        let half = ((main_w - btn_gap) / 2.0).max(80.0);
                         let wrong_btn = egui::Button::new(format!("← Wrong ({again_hint})"))
                             .stroke(Stroke::new(1.0, palette.button_red));
                         if ui.add_sized([half, buttons_h], wrong_btn).clicked() {
@@ -1571,6 +1756,13 @@ impl Flashcards {
                         .corner_radius(CornerRadius::same(6));
                         if ui.add_sized([half, buttons_h], right_btn).clicked() {
                             button_grade = Some(GRADE_GOOD);
+                        }
+                    }
+                    if in_history {
+                        let cur_resp = return_to_current_button(ui, vec2(cur_btn_w, buttons_h), srs_settings.history_swipe_down, palette);
+                        current_btn_rect = cur_resp.rect;
+                        if cur_resp.clicked() {
+                            return_to_current = true;
                         }
                     }
                 });
@@ -1594,6 +1786,15 @@ impl Flashcards {
             self.last_delete_btn_rect = delete_btn_rect;
             self.last_font_btn_rect = font_btn_rect;
             self.last_sentence_rect = sentence_rect;
+            self.last_current_btn_rect = current_btn_rect;
+            self.last_card_rect = card_rect;
+            self.last_dict_scroll_y = dict_scroll_y.unwrap_or(0.0);
+        }
+
+        if return_to_current {
+            self.go_history_current();
+            ctx.request_repaint();
+            return None;
         }
 
         if flip_requested {
@@ -1621,17 +1822,33 @@ impl Flashcards {
             });
             if pressed && !show_settings && !delete_clicked && !font_btn_clicked {
                 if let Some(orig) = origin.filter(|o| {
-                    card_rect.contains(*o)
+                    panel_swipe_rect.union(card_rect).contains(*o)
                         && !delete_btn_rect.contains(*o)
                         && !font_btn_rect.contains(*o)
                         && ctx.layer_id_at(*o) == Some(ui.layer_id())
                 }) {
+                    let can_prev = !self.history.is_empty() && self.history_cursor != Some(0);
+                    let can_next = self.history_cursor.is_some();
+                    let down_is_prev = srs_settings.history_swipe_down;
+                    let down_has_target = if down_is_prev { can_prev } else { can_next };
+                    let up_has_target = if down_is_prev { can_next } else { can_prev };
+                    let in_scroll_zone = revealed && scroll_zone.contains(orig);
+                    let started_in_card = card_rect.contains(orig);
+                    let (can_swipe_down, can_swipe_up) = if in_scroll_zone {
+                        (false, false)
+                    } else {
+                        (down_has_target, up_has_target)
+                    };
                     self.drag = Some(SwipeDrag {
                         origin: orig,
                         delta: egui::Vec2::ZERO,
                         locked: None,
                         pressed_at: now_sec,
                         peeked_default: false,
+                        can_swipe_down,
+                        can_swipe_up,
+                        in_scroll_zone,
+                        started_in_card,
                     });
                     if !revealed && random_active {
                         ctx.request_repaint_after(std::time::Duration::from_secs_f64(HOLD_PEEK_SECS));
@@ -1641,27 +1858,50 @@ impl Flashcards {
                 if let (Some(mut drag), Some(pos)) = (self.drag, pos) {
                     drag.delta = pos - drag.origin;
                     if drag.locked.is_none() {
-                        if drag.delta.x.abs() > SWIPE_LOCK_PX && drag.delta.x.abs() > drag.delta.y.abs() * 1.3 {
-                            drag.locked = Some(true);
+                        if drag.started_in_card && drag.delta.x.abs() > SWIPE_LOCK_PX && drag.delta.x.abs() > drag.delta.y.abs() * 1.3 {
+                            drag.locked = Some(DragLock::Horizontal);
                         } else if drag.delta.y.abs() > 12.0 {
-                            drag.locked = Some(false);
+                            if (drag.delta.y > 0.0 && drag.can_swipe_down) || (drag.delta.y < 0.0 && drag.can_swipe_up) {
+                                drag.locked = Some(DragLock::VerticalHistory);
+                            } else {
+                                drag.locked = Some(DragLock::Scroll);
+                            }
                         }
                     }
                     self.drag = Some(drag);
-                    if drag.locked == Some(true) {
+                    if matches!(drag.locked, Some(DragLock::Horizontal | DragLock::VerticalHistory)) {
                         ctx.request_repaint();
                     }
                 }
             } else if let Some(drag) = self.drag.take() {
-                if drag.locked == Some(true) {
+                if drag.locked == Some(DragLock::Horizontal) {
                     let threshold = (card_rect.width() * 0.18).clamp(48.0, 110.0);
                     if drag.delta.x <= -threshold {
                         swipe_grade = Some(GRADE_AGAIN);
                     } else if drag.delta.x >= threshold {
                         swipe_grade = Some(GRADE_GOOD);
                     }
+                } else if drag.locked == Some(DragLock::VerticalHistory) {
+                    let v_threshold = (card_rect.height() * 0.12).clamp(44.0, 96.0);
+                    let down_is_prev = srs_settings.history_swipe_down;
+                    if drag.delta.y >= v_threshold && drag.can_swipe_down {
+                        if down_is_prev {
+                            self.go_history_prev();
+                        } else {
+                            self.go_history_next();
+                        }
+                        ctx.request_repaint();
+                    } else if drag.delta.y <= -v_threshold && drag.can_swipe_up {
+                        if down_is_prev {
+                            self.go_history_next();
+                        } else {
+                            self.go_history_prev();
+                        }
+                        ctx.request_repaint();
+                    }
                 } else if drag.locked.is_none()
                     && revealed
+                    && drag.started_in_card
                     && !show_settings
                     && !delete_clicked
                     && clicked_kanji.is_none()
@@ -1696,7 +1936,7 @@ impl Flashcards {
                     i.smooth_scroll_delta.y.abs() > 0.5
                         && i.pointer.latest_pos().is_some_and(|p| card_rect.contains(p) && !sentence_rect.contains(p))
                 });
-                let drag_scrolled_card = self.drag.is_some_and(|d| d.locked == Some(false) && !sentence_rect.contains(d.origin));
+                let drag_scrolled_card = self.drag.is_some_and(|d| d.locked == Some(DragLock::Scroll) && d.in_scroll_zone && !sentence_rect.contains(d.origin));
                 if dict_offset_changed || wheel_scrolled_card || drag_scrolled_card {
                     self.sentence_expanded = false;
                     ctx.request_repaint();
@@ -1915,8 +2155,61 @@ impl Flashcards {
     }
 }
 
+/// Central scrollable region on the back of a flashcard, leaving borders/margins for vertical history swipes.
+fn back_scroll_zone(card_rect: Rect) -> Rect {
+    let edge_x = (card_rect.width() * 0.14).clamp(36.0, 64.0);
+    let edge_y = (card_rect.height() * 0.09).clamp(44.0, 60.0);
+    Rect::from_min_max(
+        pos2(
+            (card_rect.left() + edge_x).min(card_rect.center().x),
+            (card_rect.top() + edge_y).min(card_rect.center().y),
+        ),
+        pos2(
+            (card_rect.right() - edge_x).max(card_rect.center().x),
+            (card_rect.bottom() - edge_y).max(card_rect.center().y),
+        ),
+    )
+}
+
 fn is_word_learned(states: &HashMap<String, CardState>, word: &str) -> bool {
     states.get(word).is_some_and(|s| s.ever_correct)
+}
+
+/// Compact jump-to-current button shown to the right of the bottom actions when browsing history.
+fn return_to_current_button(ui: &mut Ui, size: egui::Vec2, point_down: bool, palette: Palette) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered() || resp.is_pointer_button_down_on();
+        let fill = if hovered {
+            ui.visuals().widgets.hovered.bg_fill
+        } else {
+            ui.visuals().widgets.inactive.bg_fill
+        };
+        let stroke = if hovered {
+            Stroke::new(1.0, palette.accent)
+        } else {
+            Stroke::new(1.0, palette.separator)
+        };
+        let painter = ui.painter();
+        painter.rect(rect, CornerRadius::same(6), fill, stroke, egui::StrokeKind::Inside);
+        let color = if hovered { palette.accent } else { ui.visuals().text_color() };
+        let icon_stroke = Stroke::new(1.75, color);
+        let cx = rect.center().x;
+        let cy = rect.center().y;
+        if point_down {
+            painter.line_segment([pos2(cx - 6.0, cy + 6.5), pos2(cx + 6.0, cy + 6.5)], icon_stroke);
+            painter.line_segment([pos2(cx, cy - 7.0), pos2(cx, cy + 2.5)], icon_stroke);
+            painter.line_segment([pos2(cx - 4.5, cy - 2.0), pos2(cx, cy + 2.5)], icon_stroke);
+            painter.line_segment([pos2(cx + 4.5, cy - 2.0), pos2(cx, cy + 2.5)], icon_stroke);
+        } else {
+            painter.line_segment([pos2(cx - 6.0, cy - 6.5), pos2(cx + 6.0, cy - 6.5)], icon_stroke);
+            painter.line_segment([pos2(cx, cy - 2.5), pos2(cx, cy + 7.0)], icon_stroke);
+            painter.line_segment([pos2(cx - 4.5, cy + 2.0), pos2(cx, cy - 2.5)], icon_stroke);
+            painter.line_segment([pos2(cx + 4.5, cy + 2.0), pos2(cx, cy - 2.5)], icon_stroke);
+        }
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Return to current card")
 }
 
 /// Minimalist light-grey trashbin icon button for permanently deleting a card.
@@ -3321,5 +3614,375 @@ mod tests {
         let comma_idx = pos_back.iter().position(|(t, _)| t == ", ").expect("missing ', ' for remaining JMdict spellings");
         assert!(dot_idx < comma_idx, "book spellings with ・ should appear before remaining JMdict spellings: {pos_back:?}");
         assert!(pos_back[comma_idx..].iter().any(|(t, _)| t == "勤"), "expected remaining JMdict spelling 勤め after ', ': {pos_back:?}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn vertical_swipe_navigates_history_and_bottom_button_returns_to_current() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+
+        let mut tok = tokenizer();
+        let lookup = Lookup::embedded();
+        let book = make_book(&[("第1話", "犬が走る。猫は寝る。鳥が飛ぶ。")], None);
+        let books = [book];
+        let settings = SrsSettings::default();
+        let now_ms = 1_800_000_000_000;
+        let palette = Palette::of(&egui::Visuals::light());
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+
+        let log = vec![
+            ReviewEvent { t: now_ms - 20_000, w: "犬".into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None },
+            ReviewEvent { t: now_ms - 10_000, w: "猫".into(), g: GRADE_AGAIN, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None },
+        ];
+        let mut fc = Flashcards::new(books[0].id);
+        fc.sync_events(&log, 1, &settings);
+
+        let mut t = 1.0_f64;
+        let mut run = |fc: &mut Flashcards, events: Vec<Event>| -> Vec<String> {
+            t += 0.05;
+            let input = RawInput {
+                time: Some(t),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 700.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    fc.ui(ui, &books, 1, Some(&mut tok), Some(&lookup), &settings, now_ms, 20.0, reader::DEFAULT_PITCH_GAP, &FlashcardFontConfig::default(), palette, false);
+                });
+            });
+            output.textures_delta.clear();
+            let mut items = Vec::new();
+            for clipped in &output.shapes {
+                collect_text_positions(&clipped.shape, &mut items);
+            }
+            items.into_iter().map(|(s, _)| s).collect()
+        };
+
+        let drag = |fc: &mut Flashcards, run: &mut dyn FnMut(&mut Flashcards, Vec<Event>) -> Vec<String>, from: Pos2, to: Pos2| {
+            run(fc, vec![Event::PointerMoved(from)]);
+            run(fc, vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+            run(fc, vec![Event::PointerMoved(to)]);
+            run(fc, vec![Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        };
+
+        // Initially on current card: no top ‹ › Current buttons, no bottom-right return-to-current button
+        let texts = run(&mut fc, vec![]);
+        assert_eq!(fc.history_cursor, None);
+        assert_eq!(fc.last_current_btn_rect, Rect::NOTHING);
+        assert!(!texts.iter().any(|s| s == "Current"));
+
+        // Swipe down on card front -> moves to most recent history entry (index 1, 猫), showing front by default
+        let mid = pos2(200.0, 260.0);
+        drag(&mut fc, &mut run, mid, mid + vec2(0.0, 120.0));
+        run(&mut fc, vec![]);
+        assert_eq!(fc.history_cursor, Some(1));
+        assert!(!fc.history_revealed);
+        assert_ne!(fc.last_current_btn_rect, Rect::NOTHING);
+
+        // Swipe down again -> moves to older history entry (index 0, 犬), showing front by default
+        drag(&mut fc, &mut run, mid, mid + vec2(0.0, 120.0));
+        run(&mut fc, vec![]);
+        assert_eq!(fc.history_cursor, Some(0));
+        assert!(!fc.history_revealed);
+
+        // Swipe up -> moves forward to index 1 (猫), showing front by default
+        drag(&mut fc, &mut run, mid + vec2(0.0, 120.0), mid);
+        run(&mut fc, vec![]);
+        assert_eq!(fc.history_cursor, Some(1));
+        assert!(!fc.history_revealed);
+
+        // Swipe down back to index 0, then click the bottom-right return-to-current button -> jumps straight to None
+        drag(&mut fc, &mut run, mid, mid + vec2(0.0, 120.0));
+        run(&mut fc, vec![]);
+        assert_eq!(fc.history_cursor, Some(0));
+        assert!(!fc.history_revealed);
+        let cur_pos = fc.last_current_btn_rect.center();
+        run(&mut fc, vec![Event::PointerMoved(cur_pos)]);
+        run(&mut fc, vec![Event::PointerButton { pos: cur_pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        run(&mut fc, vec![Event::PointerButton { pos: cur_pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        run(&mut fc, vec![]);
+        assert_eq!(fc.history_cursor, None);
+        assert_eq!(fc.last_current_btn_rect, Rect::NOTHING);
+
+        // Swipe down from caught-up empty state enters history (index 5) on its front
+        let all_done_log = vec![
+            ReviewEvent { t: now_ms - 60_000, w: "犬".into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None },
+            ReviewEvent { t: now_ms - 50_000, w: "走る".into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None },
+            ReviewEvent { t: now_ms - 40_000, w: "猫".into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None },
+            ReviewEvent { t: now_ms - 30_000, w: "寝る".into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None },
+            ReviewEvent { t: now_ms - 20_000, w: "鳥".into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None },
+            ReviewEvent { t: now_ms - 10_000, w: "飛ぶ".into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None },
+        ];
+        let mut fc_empty = Flashcards::new(books[0].id);
+        fc_empty.sync_events(&all_done_log, 1, &settings);
+        let empty_texts = run(&mut fc_empty, vec![]);
+        assert!(empty_texts.iter().any(|s| s.contains("All caught up")));
+        drag(&mut fc_empty, &mut run, mid, mid + vec2(0.0, 120.0));
+        run(&mut fc_empty, vec![]);
+        assert_eq!(fc_empty.history_cursor, Some(5));
+        assert!(!fc_empty.history_revealed);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn history_swipe_steps_forward_one_by_one_to_current_and_respects_direction_setting() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+
+        let mut tok = tokenizer();
+        let lookup = Lookup::embedded();
+        // Words with multi-sense definitions (走る, 見る, 行く, 立つ) that make the dictionary ScrollArea tall
+        let book = make_book(&[("第1話", "走る。見る。行く。立つ。犬。")], None);
+        let books = [book];
+        let now_ms = 1_800_000_000_000;
+        let palette = Palette::of(&egui::Visuals::light());
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+
+        let log = vec![
+            ReviewEvent { t: now_ms - 40_000, w: "走る".into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None },
+            ReviewEvent { t: now_ms - 30_000, w: "見る".into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None },
+            ReviewEvent { t: now_ms - 20_000, w: "行く".into(), g: GRADE_AGAIN, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None },
+            ReviewEvent { t: now_ms - 10_000, w: "立つ".into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None },
+        ];
+
+        let mut t = 1.0_f64;
+        let mut run = |fc: &mut Flashcards, settings: &SrsSettings, events: Vec<Event>| -> Vec<String> {
+            t += 0.05;
+            let input = RawInput {
+                time: Some(t),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 560.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    fc.ui(ui, &books, 1, Some(&mut tok), Some(&lookup), settings, now_ms, 20.0, reader::DEFAULT_PITCH_GAP, &FlashcardFontConfig::default(), palette, false);
+                });
+            });
+            output.textures_delta.clear();
+            let mut items = Vec::new();
+            for clipped in &output.shapes {
+                collect_text_positions(&clipped.shape, &mut items);
+            }
+            items.into_iter().map(|(s, _)| s).collect()
+        };
+
+        let drag = |fc: &mut Flashcards, settings: &SrsSettings, run: &mut dyn FnMut(&mut Flashcards, &SrsSettings, Vec<Event>) -> Vec<String>, from: Pos2, to: Pos2| {
+            run(fc, settings, vec![Event::PointerMoved(from)]);
+            run(fc, settings, vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+            run(fc, settings, vec![Event::PointerMoved(to)]);
+            run(fc, settings, vec![Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        };
+
+        // 1. Default (history_swipe_down: true): go back 3 cards, then forward one by one all the way to current
+        let default_settings = SrsSettings::default();
+        assert!(default_settings.history_swipe_down);
+        let mut fc = Flashcards::new(books[0].id);
+        fc.sync_events(&log, 1, &default_settings);
+        run(&mut fc, &default_settings, vec![]);
+
+        let mid = pos2(200.0, 220.0);
+        drag(&mut fc, &default_settings, &mut run, mid, mid + vec2(0.0, 120.0));
+        run(&mut fc, &default_settings, vec![]);
+        assert_eq!(fc.history_cursor, Some(3));
+        assert!(!fc.history_revealed);
+
+        drag(&mut fc, &default_settings, &mut run, mid, mid + vec2(0.0, 120.0));
+        run(&mut fc, &default_settings, vec![]);
+        assert_eq!(fc.history_cursor, Some(2));
+        assert!(!fc.history_revealed);
+
+        drag(&mut fc, &default_settings, &mut run, mid, mid + vec2(0.0, 120.0));
+        run(&mut fc, &default_settings, vec![]);
+        assert_eq!(fc.history_cursor, Some(1));
+        assert!(!fc.history_revealed);
+
+        // Now step forward one by one all the way to None
+        drag(&mut fc, &default_settings, &mut run, mid + vec2(0.0, 120.0), mid);
+        run(&mut fc, &default_settings, vec![]);
+        assert_eq!(fc.history_cursor, Some(2));
+        assert!(!fc.history_revealed);
+
+        drag(&mut fc, &default_settings, &mut run, mid + vec2(0.0, 120.0), mid);
+        run(&mut fc, &default_settings, vec![]);
+        assert_eq!(fc.history_cursor, Some(3));
+        assert!(!fc.history_revealed);
+
+        drag(&mut fc, &default_settings, &mut run, mid + vec2(0.0, 120.0), mid);
+        run(&mut fc, &default_settings, vec![]);
+        assert_eq!(fc.history_cursor, None);
+
+        // 2. Reversed (history_swipe_down: false): swipe UP goes back, swipe DOWN goes forward to current
+        let rev_settings = SrsSettings { history_swipe_down: false, ..SrsSettings::default() };
+        drag(&mut fc, &rev_settings, &mut run, mid + vec2(0.0, 120.0), mid);
+        run(&mut fc, &rev_settings, vec![]);
+        assert_eq!(fc.history_cursor, Some(3));
+        assert!(!fc.history_revealed);
+
+        drag(&mut fc, &rev_settings, &mut run, mid + vec2(0.0, 120.0), mid);
+        run(&mut fc, &rev_settings, vec![]);
+        assert_eq!(fc.history_cursor, Some(2));
+        assert!(!fc.history_revealed);
+
+        drag(&mut fc, &rev_settings, &mut run, mid, mid + vec2(0.0, 120.0));
+        run(&mut fc, &rev_settings, vec![]);
+        assert_eq!(fc.history_cursor, Some(3));
+        assert!(!fc.history_revealed);
+
+        drag(&mut fc, &rev_settings, &mut run, mid, mid + vec2(0.0, 120.0));
+        run(&mut fc, &rev_settings, vec![]);
+        assert_eq!(fc.history_cursor, None);
+
+        // 3. Reversed direction in caught-up empty state: swipe UP enters history
+        let full_log = vec![
+            ReviewEvent { t: now_ms - 50_000, w: "走る".into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None },
+            ReviewEvent { t: now_ms - 40_000, w: "見る".into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None },
+            ReviewEvent { t: now_ms - 30_000, w: "行く".into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None },
+            ReviewEvent { t: now_ms - 20_000, w: "立つ".into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None },
+            ReviewEvent { t: now_ms - 10_000, w: "犬".into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None },
+        ];
+        let mut fc_empty = Flashcards::new(books[0].id);
+        fc_empty.sync_events(&full_log, 1, &rev_settings);
+        let empty_texts = run(&mut fc_empty, &rev_settings, vec![]);
+        assert!(empty_texts.iter().any(|s| s.contains("All caught up")));
+        drag(&mut fc_empty, &rev_settings, &mut run, mid + vec2(0.0, 120.0), mid);
+        run(&mut fc_empty, &rev_settings, vec![]);
+        assert_eq!(fc_empty.history_cursor, Some(4));
+        assert!(!fc_empty.history_revealed);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn back_side_center_scrolls_while_borders_and_margins_navigate_history() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+
+        let mut tok = tokenizer();
+        let lookup = Lookup::embedded();
+        let book = make_book(&[("第1話", "走る。見る。行く。立つ。犬。")], None);
+        let books = [book];
+        let settings = SrsSettings::default();
+        let now_ms = 1_800_000_000_000;
+        let palette = Palette::of(&egui::Visuals::light());
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+
+        let log = vec![
+            ReviewEvent { t: now_ms - 40_000, w: "走る".into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None },
+            ReviewEvent { t: now_ms - 30_000, w: "見る".into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None },
+            ReviewEvent { t: now_ms - 20_000, w: "行く".into(), g: GRADE_AGAIN, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None },
+            ReviewEvent { t: now_ms - 10_000, w: "立つ".into(), g: GRADE_GOOD, m: None, b: Some("h0".into()), c: Some(0), s: None, d: None },
+        ];
+        let mut fc = Flashcards::new(books[0].id);
+        fc.sync_events(&log, 1, &settings);
+
+        let mut t = 1.0_f64;
+        let mut run_sized = |fc: &mut Flashcards, width: f32, height: f32, events: Vec<Event>| {
+            t += 0.05;
+            let input = RawInput {
+                time: Some(t),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, height))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    fc.ui(ui, &books, 1, Some(&mut tok), Some(&lookup), &settings, now_ms, 20.0, reader::DEFAULT_PITCH_GAP, &FlashcardFontConfig::default(), palette, false);
+                });
+            });
+            output.textures_delta.clear();
+        };
+
+        let click_at = |fc: &mut Flashcards, run_sized: &mut dyn FnMut(&mut Flashcards, f32, f32, Vec<Event>), w: f32, h: f32, pos: Pos2| {
+            run_sized(fc, w, h, vec![Event::PointerMoved(pos)]);
+            run_sized(fc, w, h, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+            run_sized(fc, w, h, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+            run_sized(fc, w, h, vec![]);
+        };
+        let drag_sized = |fc: &mut Flashcards, run_sized: &mut dyn FnMut(&mut Flashcards, f32, f32, Vec<Event>), w: f32, h: f32, from: Pos2, to: Pos2| {
+            run_sized(fc, w, h, vec![Event::PointerMoved(from)]);
+            run_sized(fc, w, h, vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+            run_sized(fc, w, h, vec![Event::PointerMoved(from.lerp(to, 0.5))]);
+            run_sized(fc, w, h, vec![Event::PointerMoved(to)]);
+            run_sized(fc, w, h, vec![Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+            run_sized(fc, w, h, vec![]);
+        };
+
+        // Phone-sized viewport (400x520): swipe down into history -> opens on front
+        run_sized(&mut fc, 400.0, 520.0, vec![]);
+        let card = fc.last_card_rect;
+        drag_sized(&mut fc, &mut run_sized, 400.0, 520.0, card.center(), card.center() + vec2(0.0, 120.0));
+        assert_eq!(fc.history_cursor, Some(3));
+        assert!(!fc.history_revealed);
+
+        // Reveal back of card, then drag vertically in the center -> scrolls dictionary without changing history
+        let center = fc.last_card_rect.center();
+        click_at(&mut fc, &mut run_sized, 400.0, 520.0, center);
+        assert!(fc.history_revealed);
+        assert_eq!(fc.last_dict_scroll_y, 0.0);
+        let center = fc.last_card_rect.center();
+        drag_sized(&mut fc, &mut run_sized, 400.0, 520.0, center, center - vec2(0.0, 120.0));
+        assert!(fc.last_dict_scroll_y > 0.0, "expected center drag on back side to scroll dictionary");
+        assert_eq!(fc.history_cursor, Some(3));
+        assert!(fc.history_revealed);
+
+        // Left border inside card on back -> swipes back to index 2 and opens front
+        let card = fc.last_card_rect;
+        let left_border = pos2(card.left() + 12.0, card.center().y - 40.0);
+        drag_sized(&mut fc, &mut run_sized, 400.0, 520.0, left_border, left_border + vec2(0.0, 110.0));
+        assert_eq!(fc.history_cursor, Some(2));
+        assert!(!fc.history_revealed);
+
+        // Reveal index 2 back, right border inside card -> swipes forward to index 3 and opens front
+        let center = fc.last_card_rect.center();
+        click_at(&mut fc, &mut run_sized, 400.0, 520.0, center);
+        assert!(fc.history_revealed);
+        let card = fc.last_card_rect;
+        let right_border = pos2(card.right() - 12.0, card.center().y + 40.0);
+        drag_sized(&mut fc, &mut run_sized, 400.0, 520.0, right_border, right_border - vec2(0.0, 110.0));
+        assert_eq!(fc.history_cursor, Some(3));
+        assert!(!fc.history_revealed);
+
+        // Reveal index 3 back, top border -> swipes back to index 2 and opens front
+        let center = fc.last_card_rect.center();
+        click_at(&mut fc, &mut run_sized, 400.0, 520.0, center);
+        assert!(fc.history_revealed);
+        let card = fc.last_card_rect;
+        let top_border = pos2(card.center().x, card.top() + 16.0);
+        drag_sized(&mut fc, &mut run_sized, 400.0, 520.0, top_border, top_border + vec2(0.0, 110.0));
+        assert_eq!(fc.history_cursor, Some(2));
+        assert!(!fc.history_revealed);
+
+        // Reveal index 2 back, bottom border -> swipes forward to index 3 and opens front
+        let center = fc.last_card_rect.center();
+        click_at(&mut fc, &mut run_sized, 400.0, 520.0, center);
+        assert!(fc.history_revealed);
+        let card = fc.last_card_rect;
+        let bottom_border = pos2(card.center().x, card.bottom() - 16.0);
+        drag_sized(&mut fc, &mut run_sized, 400.0, 520.0, bottom_border, bottom_border - vec2(0.0, 110.0));
+        assert_eq!(fc.history_cursor, Some(3));
+        assert!(!fc.history_revealed);
+
+        // Wide viewport (800x520): outer panel margins left and right of the card also navigate history
+        run_sized(&mut fc, 800.0, 520.0, vec![]);
+        let center = fc.last_card_rect.center();
+        click_at(&mut fc, &mut run_sized, 800.0, 520.0, center);
+        assert!(fc.history_revealed);
+        let card = fc.last_card_rect;
+        assert!(card.left() > 40.0);
+        let outer_left = pos2(20.0, card.center().y - 40.0);
+        drag_sized(&mut fc, &mut run_sized, 800.0, 520.0, outer_left, outer_left + vec2(0.0, 110.0));
+        assert_eq!(fc.history_cursor, Some(2));
+        assert!(!fc.history_revealed);
+
+        let center = fc.last_card_rect.center();
+        click_at(&mut fc, &mut run_sized, 800.0, 520.0, center);
+        assert!(fc.history_revealed);
+        let card = fc.last_card_rect;
+        let outer_right = pos2(780.0, card.center().y + 40.0);
+        drag_sized(&mut fc, &mut run_sized, 800.0, 520.0, outer_right, outer_right - vec2(0.0, 110.0));
+        assert_eq!(fc.history_cursor, Some(3));
+        assert!(!fc.history_revealed);
     }
 }
