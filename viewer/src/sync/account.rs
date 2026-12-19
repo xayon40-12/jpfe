@@ -123,7 +123,6 @@ impl Account {
         let note = |ui: &mut Ui, text: &str| {
             ui.label(RichText::new(text).small().color(palette.secondary_text));
         };
-        ui.label("Dropbox sync");
         let Some(key) = APP_KEY else {
             note(ui, "Not available in this build: it needs a Dropbox app key (see docs/dropbox-setup.md).");
             return;

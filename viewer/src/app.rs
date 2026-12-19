@@ -317,6 +317,8 @@ pub struct ViewerApp {
     srs_settings: SrsSettings,
     edited_srs_settings: SrsSettings,
     show_settings: bool,
+    settings_was_open: bool,
+    settings_open_epoch: u64,
     /// Show load times and storage errors in the sidebar
     debug: bool,
     /// For each book, its words not learned in the other books
@@ -511,6 +513,8 @@ impl ViewerApp {
             srs_settings: SrsSettings::default(),
             edited_srs_settings: SrsSettings::default(),
             show_settings: false,
+            settings_was_open: false,
+            settings_open_epoch: 0,
             debug: false,
             remaining: None,
             view: View::Statistics,
@@ -1658,8 +1662,12 @@ impl ViewerApp {
     }
 
     fn settings_window(&mut self, ctx: &egui::Context, palette: Palette) {
+        if self.show_settings && !self.settings_was_open {
+            self.settings_open_epoch = self.settings_open_epoch.wrapping_add(1);
+        }
         let mut numeric_rects = Vec::new();
         let mut open = self.show_settings;
+        let epoch = self.settings_open_epoch;
         egui::Window::new("Settings")
             .open(&mut open)
             .collapsible(false)
@@ -1675,10 +1683,13 @@ impl ViewerApp {
                 // buttons, which stay in view. egui's own window scrolling left the end of the settings out of reach
                 // on phones.
                 let max_height = (ctx.content_rect().height() - 170.0).max(120.0);
-                egui::ScrollArea::vertical()
-                    .max_height(max_height)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| self.settings_ui(ui, palette, &mut numeric_rects));
+                ui.push_id(("settings-session", epoch), |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("settings-scroll", epoch))
+                        .max_height(max_height)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| self.settings_ui(ui, palette, &mut numeric_rects));
+                });
                 ui.separator();
                 ui.horizontal(|ui| {
                     if ui.button("Restore defaults").clicked() {
@@ -1704,6 +1715,7 @@ impl ViewerApp {
                 });
             });
         self.show_settings &= open;
+        self.settings_was_open = self.show_settings;
         if !self.show_settings {
             numeric_rects.clear();
         }
@@ -1712,207 +1724,219 @@ impl ViewerApp {
 
     /// The settings, in the settings window.
     fn settings_ui(&mut self, ui: &mut Ui, palette: Palette, numeric_rects: &mut Vec<(egui::Rect, bool)>) {
-        let s = &mut self.edited_settings;
         let note = |ui: &mut Ui, text: &str| {
             ui.label(RichText::new(text).small().color(palette.secondary_text));
             ui.add_space(4.0);
         };
-        ui.label("Appearance");
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.theme_mode, ThemeMode::Auto, "Auto");
-            ui.selectable_value(&mut self.theme_mode, ThemeMode::Light, "Light");
-            ui.selectable_value(&mut self.theme_mode, ThemeMode::Dark, "Dark");
-        });
-        note(ui, "Auto follows your device or phone's light/dark mode.");
+        let section = |ui: &mut Ui, title: &str, body: &mut dyn FnMut(&mut Ui)| {
+            egui::CollapsingHeader::new(title).default_open(false).show(ui, |ui| body(ui));
+        };
 
-        egui::CollapsingHeader::new("Colors").default_open(true).show(ui, |ui| {
+        section(ui, "Appearance", &mut |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.theme_mode, ThemeMode::Auto, "Auto");
+                ui.selectable_value(&mut self.theme_mode, ThemeMode::Light, "Light");
+                ui.selectable_value(&mut self.theme_mode, ThemeMode::Dark, "Dark");
+            });
+            note(ui, "Auto follows your device or phone's light/dark mode.");
+        });
+
+        section(ui, "Colors", &mut |ui| {
             color_settings_ui(ui, &mut self.color_settings, palette, numeric_rects);
         });
-        ui.separator();
 
-        font_settings_ui(ui, &mut self.font_settings, &mut self.font_manager, &self.inbox, palette);
-        ui.separator();
-
-        ui.label("Reader font size");
-        let mut font_size = round_decimals(f64::from(self.reader_font_size), 0);
-        if numeric_slider(
-            ui,
-            "reader-font-size",
-            &mut font_size,
-            f64::from(*reader::FONT_SIZES.start())..=f64::from(*reader::FONT_SIZES.end()),
-            1.0,
-            0,
-            "pt",
-            palette,
-            numeric_rects,
-        ) {
-            self.reader_font_size = font_size as f32;
-        }
-        note(ui, "In the reader, you can also pinch, or scroll with Shift held down.");
-
-        ui.label("Intonation gap");
-        let mut pitch_gap = round_decimals(f64::from(self.reader_pitch_gap), 2);
-        if numeric_slider(
-            ui,
-            "reader-pitch-gap",
-            &mut pitch_gap,
-            f64::from(*reader::PITCH_GAPS.start())..=f64::from(*reader::PITCH_GAPS.end()),
-            0.01,
-            2,
-            "×",
-            palette,
-            numeric_rects,
-        ) {
-            self.reader_pitch_gap = pitch_gap as f32;
-        }
-        note(ui, "Space above kana before pitch-accent lines, as a share of the font size.");
-
-        ui.label("Reader text direction");
-        ui.horizontal(|ui| {
-            ui.radio_value(&mut self.reader_vertical, true, "Vertical (縦書き)");
-            ui.radio_value(&mut self.reader_vertical, false, "Horizontal (横書き)");
+        section(ui, "Fonts", &mut |ui| {
+            font_settings_ui(ui, &mut self.font_settings, &mut self.font_manager, &self.inbox, palette);
         });
-        note(ui, "Vertical text reads from top to bottom, in columns from right to left.");
-        ui.checkbox(&mut self.reader_paginate, "Paginate");
-        note(ui, "One page at a time: drag the page sideways, or press the arrow keys, to turn it. Off, the text scrolls.");
-        ui.checkbox(&mut self.reader_highlight, "Highlight words");
-        note(ui, "Every word on a color for its part of speech, with its prefix, endings and suffixes in their own colors.");
 
-        ui.label("Reader bar auto-hide");
-        let mut hide_secs = round_decimals(f64::from(self.reader_bar_hide_secs), 1);
-        if numeric_slider(
-            ui,
-            "reader-bar-hide",
-            &mut hide_secs,
-            f64::from(*reader::BAR_HIDE_SECS.start())..=f64::from(*reader::BAR_HIDE_SECS.end()),
-            0.1,
-            1,
-            "s",
-            palette,
-            numeric_rects,
-        ) {
-            self.reader_bar_hide_secs = hide_secs as f32;
-        }
-        note(ui, "Seconds without interacting with the reader's top and bottom bars before they hide.");
-        ui.separator();
+        section(ui, "Reader", &mut |ui| {
+            ui.label("Reader font size");
+            let mut font_size = round_decimals(f64::from(self.reader_font_size), 0);
+            if numeric_slider(
+                ui,
+                "reader-font-size",
+                &mut font_size,
+                f64::from(*reader::FONT_SIZES.start())..=f64::from(*reader::FONT_SIZES.end()),
+                1.0,
+                0,
+                "pt",
+                palette,
+                numeric_rects,
+            ) {
+                self.reader_font_size = font_size as f32;
+            }
+            note(ui, "In the reader, you can also pinch, or scroll with Shift held down.");
 
-        ui.label("Coverage target");
-        numeric_slider(ui, "coverage-target", &mut s.target_percentage, 50.0..=100.0, 0.1, 1, "%", palette, numeric_rects);
-        note(ui, "Each chapter's list stops once its words cover this share of the chapter's words.");
+            ui.label("Intonation gap");
+            let mut pitch_gap = round_decimals(f64::from(self.reader_pitch_gap), 2);
+            if numeric_slider(
+                ui,
+                "reader-pitch-gap",
+                &mut pitch_gap,
+                f64::from(*reader::PITCH_GAPS.start())..=f64::from(*reader::PITCH_GAPS.end()),
+                0.01,
+                2,
+                "×",
+                palette,
+                numeric_rects,
+            ) {
+                self.reader_pitch_gap = pitch_gap as f32;
+            }
+            note(ui, "Space above kana before pitch-accent lines, as a share of the font size.");
 
-        ui.label("Minimum occurrences in the book");
-        let mut min_count = s.min_book_count as f64;
-        if numeric_slider(ui, "min-book-count", &mut min_count, 1.0..=20.0, 1.0, 0, "", palette, numeric_rects) {
-            s.min_book_count = min_count.round() as usize;
-        }
-        note(ui, "Words that appear fewer times in the whole book are left out.");
+            ui.label("Reader text direction");
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut self.reader_vertical, true, "Vertical (縦書き)");
+                ui.radio_value(&mut self.reader_vertical, false, "Horizontal (横書き)");
+            });
+            note(ui, "Vertical text reads from top to bottom, in columns from right to left.");
+            ui.checkbox(&mut self.reader_paginate, "Paginate");
+            note(ui, "One page at a time: drag the page sideways, or press the arrow keys, to turn it. Off, the text scrolls.");
+            ui.checkbox(&mut self.reader_highlight, "Highlight words");
+            note(ui, "Every word on a color for its part of speech, with its prefix, endings and suffixes in their own colors.");
 
-        ui.label("Minimum chapters in the book");
-        let mut min_chapters = s.min_chapters as f64;
-        if numeric_slider(ui, "min-chapters", &mut min_chapters, 1.0..=20.0, 1.0, 0, "", palette, numeric_rects) {
-            s.min_chapters = min_chapters.round() as usize;
-        }
-        note(ui, "Words found in fewer chapters are left out, so that a word repeated in a single scene is not listed.");
-
-        ui.checkbox(&mut s.hide_previous_words, "Only words new to the book");
-        note(ui, "Leave out words already listed in an earlier chapter of the same book.");
-
-        ui.checkbox(&mut s.hide_katakana_words, "Leave out katakana-only words");
-        note(ui, "Mostly loanwords such as パソコン or エルフ, which are often easy to guess.");
-
-        ui.checkbox(&mut s.include_particles, "Include particles and auxiliary verbs (助詞・助動詞)");
-        note(ui, "Changing this analyzes the books again.");
-
-        ui.separator();
-        ui.label("SRS Flashcards");
-        let mut retention_pct = (self.edited_srs_settings.target_retention * 100.0).round();
-        if numeric_slider(ui, "srs-retention", &mut retention_pct, 70.0..=95.0, 1.0, 0, "%", palette, numeric_rects) {
-            self.edited_srs_settings.target_retention = (retention_pct / 100.0).clamp(0.70, 0.95);
-        }
-        note(ui, "Target recall probability (80–85% keeps reviews light while reading reinforces words).");
-
-        ui.label("Daily review budget");
-        let mut daily_budget = self.edited_srs_settings.daily_budget as f64;
-        if numeric_slider(ui, "srs-daily-budget", &mut daily_budget, 50.0..=500.0, 1.0, 0, "", palette, numeric_rects) {
-            self.edited_srs_settings.daily_budget = daily_budget.round() as usize;
-        }
-        note(ui, "Target total reviews per day used by the damped new-word pacing controller.");
-
-        ui.label("Max new words per day");
-        let mut max_new = self.edited_srs_settings.max_new_per_day as f64;
-        if numeric_slider(ui, "srs-max-new", &mut max_new, 5.0..=100.0, 1.0, 0, "", palette, numeric_rects) {
-            self.edited_srs_settings.max_new_per_day = max_new.round() as usize;
-        }
-        let now_ms = crate::state::now_millis();
-        let today = srs::study_day(now_ms);
-        let preview_states = srs::replay(&self.reviews, &self.edited_srs_settings);
-        let quota = srs::daily_new_quota(&preview_states, today, &self.edited_srs_settings);
-        note(
-            ui,
-            &format!("Live damping α: {:.2} · Today's new-word limit: {}", self.edited_srs_settings.alpha, quota),
-        );
-        ui.checkbox(&mut self.edited_srs_settings.prefer_kanji_front, "Prefer kanji on flashcard front");
-        note(
-            ui,
-            "Show the kanji spelling on the front whenever the book uses it, even if kana is more frequent. Off, uses whichever spelling appears most often in the book.",
-        );
-        ui.checkbox(&mut self.edited_srs_settings.show_all_kanji_front, "Show all kanji spellings on flashcard front");
-        note(
-            ui,
-            "When a word has multiple kanji spellings in the book, list all of them on the front (most frequent at the top, ties by first appearance).",
-        );
-        ui.label("Flashcard history swipe");
-        ui.horizontal_wrapped(|ui| {
-            ui.radio_value(&mut self.edited_srs_settings.history_swipe_down, true, "Swipe down for history");
-            ui.radio_value(&mut self.edited_srs_settings.history_swipe_down, false, "Swipe up for history");
+            ui.label("Reader bar auto-hide");
+            let mut hide_secs = round_decimals(f64::from(self.reader_bar_hide_secs), 1);
+            if numeric_slider(
+                ui,
+                "reader-bar-hide",
+                &mut hide_secs,
+                f64::from(*reader::BAR_HIDE_SECS.start())..=f64::from(*reader::BAR_HIDE_SECS.end()),
+                0.1,
+                1,
+                "s",
+                palette,
+                numeric_rects,
+            ) {
+                self.reader_bar_hide_secs = hide_secs as f32;
+            }
+            note(ui, "Seconds without interacting with the reader's top and bottom bars before they hide.");
         });
-        note(
-            ui,
-            "Direction to swipe to revisit earlier cards; the opposite swipe moves back toward the current card.",
-        );
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(!self.reviews.is_empty(), egui::Button::new("Export reviews (.jsonl)"))
-                .clicked()
-            {
-                if let Err(e) = platform::save_file("reviews.jsonl", srs::encode_jsonl(&self.reviews), FileKind::Jsonl) {
-                    self.errors.push(format!("Export failed: {e:#}"));
+
+        section(ui, "Word lists", &mut |ui| {
+            let s = &mut self.edited_settings;
+            ui.label("Coverage target");
+            numeric_slider(ui, "coverage-target", &mut s.target_percentage, 50.0..=100.0, 0.1, 1, "%", palette, numeric_rects);
+            note(ui, "Each chapter's list stops once its words cover this share of the chapter's words.");
+
+            ui.label("Minimum occurrences in the book");
+            let mut min_count = s.min_book_count as f64;
+            if numeric_slider(ui, "min-book-count", &mut min_count, 1.0..=20.0, 1.0, 0, "", palette, numeric_rects) {
+                s.min_book_count = min_count.round() as usize;
+            }
+            note(ui, "Words that appear fewer times in the whole book are left out.");
+
+            ui.label("Minimum chapters in the book");
+            let mut min_chapters = s.min_chapters as f64;
+            if numeric_slider(ui, "min-chapters", &mut min_chapters, 1.0..=20.0, 1.0, 0, "", palette, numeric_rects) {
+                s.min_chapters = min_chapters.round() as usize;
+            }
+            note(ui, "Words found in fewer chapters are left out, so that a word repeated in a single scene is not listed.");
+
+            ui.checkbox(&mut s.hide_previous_words, "Only words new to the book");
+            note(ui, "Leave out words already listed in an earlier chapter of the same book.");
+
+            ui.checkbox(&mut s.hide_katakana_words, "Leave out katakana-only words");
+            note(ui, "Mostly loanwords such as パソコン or エルフ, which are often easy to guess.");
+
+            ui.checkbox(&mut s.include_particles, "Include particles and auxiliary verbs (助詞・助動詞)");
+            note(ui, "Changing this analyzes the books again.");
+        });
+
+        section(ui, "SRS Flashcards", &mut |ui| {
+            ui.label("Target retention");
+            let mut retention_pct = (self.edited_srs_settings.target_retention * 100.0).round();
+            if numeric_slider(ui, "srs-retention", &mut retention_pct, 70.0..=95.0, 1.0, 0, "%", palette, numeric_rects) {
+                self.edited_srs_settings.target_retention = (retention_pct / 100.0).clamp(0.70, 0.95);
+            }
+            note(ui, "Target recall probability (80–85% keeps reviews light while reading reinforces words).");
+
+            ui.label("Daily review budget");
+            let mut daily_budget = self.edited_srs_settings.daily_budget as f64;
+            if numeric_slider(ui, "srs-daily-budget", &mut daily_budget, 50.0..=500.0, 1.0, 0, "", palette, numeric_rects) {
+                self.edited_srs_settings.daily_budget = daily_budget.round() as usize;
+            }
+            note(ui, "Target total reviews per day used by the damped new-word pacing controller.");
+
+            ui.label("Max new words per day");
+            let mut max_new = self.edited_srs_settings.max_new_per_day as f64;
+            if numeric_slider(ui, "srs-max-new", &mut max_new, 5.0..=100.0, 1.0, 0, "", palette, numeric_rects) {
+                self.edited_srs_settings.max_new_per_day = max_new.round() as usize;
+            }
+            let now_ms = crate::state::now_millis();
+            let today = srs::study_day(now_ms);
+            let preview_states = srs::replay(&self.reviews, &self.edited_srs_settings);
+            let quota = srs::daily_new_quota(&preview_states, today, &self.edited_srs_settings);
+            note(
+                ui,
+                &format!("Live damping α: {:.2} · Today's new-word limit: {}", self.edited_srs_settings.alpha, quota),
+            );
+            ui.checkbox(&mut self.edited_srs_settings.prefer_kanji_front, "Prefer kanji on flashcard front");
+            note(
+                ui,
+                "Show the kanji spelling on the front whenever the book uses it, even if kana is more frequent. Off, uses whichever spelling appears most often in the book.",
+            );
+            ui.checkbox(&mut self.edited_srs_settings.show_all_kanji_front, "Show all kanji spellings on flashcard front");
+            note(
+                ui,
+                "When a word has multiple kanji spellings in the book, list all of them on the front (most frequent at the top, ties by first appearance).",
+            );
+            ui.label("Flashcard history swipe");
+            ui.horizontal_wrapped(|ui| {
+                ui.radio_value(&mut self.edited_srs_settings.history_swipe_down, true, "Swipe down for history");
+                ui.radio_value(&mut self.edited_srs_settings.history_swipe_down, false, "Swipe up for history");
+            });
+            note(
+                ui,
+                "Direction to swipe to revisit earlier cards; the opposite swipe moves back toward the current card.",
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(!self.reviews.is_empty(), egui::Button::new("Export reviews (.jsonl)"))
+                    .clicked()
+                {
+                    if let Err(e) = platform::save_file("reviews.jsonl", srs::encode_jsonl(&self.reviews), FileKind::Jsonl) {
+                        self.errors.push(format!("Export failed: {e:#}"));
+                    }
                 }
-            }
-            if ui.button("Import reviews (.jsonl)").clicked() {
-                platform::pick_reviews_file(&self.inbox, ui.ctx());
+                if ui.button("Import reviews (.jsonl)").clicked() {
+                    platform::pick_reviews_file(&self.inbox, ui.ctx());
+                }
+            });
+            note(ui, "Importing merges with your existing reviews without overwriting newer history, and syncs via Dropbox if connected.");
+            if let Some(status) = &self.reviews_import_status {
+                note(ui, status);
             }
         });
-        note(ui, "Importing merges with your existing reviews without overwriting newer history, and syncs via Dropbox if connected.");
-        if let Some(status) = &self.reviews_import_status {
-            note(ui, status);
-        }
 
-        ui.separator();
-        self.account.ui(ui, palette, &self.inbox);
-
-        ui.separator();
-        ui.checkbox(&mut self.debug, "Show debug information");
-        note(ui, "Load times, memory and storage errors, under the Open button.");
-
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            let small = |text: &str| egui::RichText::new(text).small().color(palette.secondary_text);
-            ui.label(small("Words are found with "));
-            ui.hyperlink_to(small("UniDic").color(palette.accent), "https://clrd.ninjal.ac.jp/unidic/");
-            ui.label(small(" (BSD) and "));
-            ui.hyperlink_to(small("JMdict").color(palette.accent), "https://www.edrdg.org/wiki/index.php/JMdict-EDICT_Dictionary_Project");
-            ui.label(small(", the property of the EDRDG, used under "));
-            ui.hyperlink_to(small("CC BY-SA 4.0").color(palette.accent), "https://www.edrdg.org/edrdg/licence.html");
-            ui.label(small("."));
+        section(ui, "Dropbox sync", &mut |ui| {
+            self.account.ui(ui, palette, &self.inbox);
         });
 
-        ui.separator();
-        reader_help(ui, self.reader_vertical, self.reader_paginate, palette);
-        ui.separator();
-        flashcards_help(ui, self.edited_srs_settings.history_swipe_down, palette);
+        section(ui, "How to use the reader", &mut |ui| {
+            reader_help(ui, self.reader_vertical, self.reader_paginate, palette);
+        });
+
+        section(ui, "How to use flashcards", &mut |ui| {
+            flashcards_help(ui, self.edited_srs_settings.history_swipe_down, palette);
+        });
+
+        section(ui, "Debug & About", &mut |ui| {
+            ui.checkbox(&mut self.debug, "Show debug information");
+            note(ui, "Load times, memory and storage errors, under the Open button.");
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let small = |text: &str| egui::RichText::new(text).small().color(palette.secondary_text);
+                ui.label(small("Words are found with "));
+                ui.hyperlink_to(small("UniDic").color(palette.accent), "https://clrd.ninjal.ac.jp/unidic/");
+                ui.label(small(" (BSD) and "));
+                ui.hyperlink_to(small("JMdict").color(palette.accent), "https://www.edrdg.org/wiki/index.php/JMdict-EDICT_Dictionary_Project");
+                ui.label(small(", the property of the EDRDG, used under "));
+                ui.hyperlink_to(small("CC BY-SA 4.0").color(palette.accent), "https://www.edrdg.org/edrdg/licence.html");
+                ui.label(small("."));
+            });
+        });
     }
 
     fn leave_reader(&mut self) {
@@ -3121,7 +3145,6 @@ impl ViewerApp {
 /// How to use the reader, for its current text direction and pagination: a short list at the bottom of the
 /// settings window, until the reader's actions have a place of their own.
 fn reader_help(ui: &mut Ui, vertical: bool, paginate: bool, palette: Palette) {
-    ui.label(RichText::new("How to use the reader").strong());
     let (next, previous, next_key, previous_key) = if vertical { ("right", "left", "←", "→") } else { ("left", "right", "→", "←") };
     let mut items = vec![
         "Click or tap a word to see its dictionary entry, then a kanji in that window to see the kanji.".to_string(),
@@ -3148,7 +3171,6 @@ fn reader_help(ui: &mut Ui, vertical: bool, paginate: bool, palette: Palette) {
 }
 
 fn flashcards_help(ui: &mut Ui, history_swipe_down: bool, palette: Palette) {
-    ui.label(RichText::new("How to use flashcards").strong());
     let history_line = if history_swipe_down {
         "Swipe down (or press ↓) to revisit earlier cards, swipe up (or press ↑) to move forward, or use the return-to-current button at the bottom right. On the back of a card, swipe along the borders or margins to navigate history and drag in the center to scroll."
     } else {
@@ -3302,7 +3324,7 @@ fn font_settings_ui(
     ui.add_space(4.0);
 
     if settings.random_flashcard_font {
-        egui::CollapsingHeader::new("Flashcard font pool").default_open(true).show(ui, |ui| {
+        egui::CollapsingHeader::new("Flashcard font pool").default_open(false).show(ui, |ui| {
             let mut active_total = 1usize;
             let mut ready_count = usize::from(
                 settings.ui_font == BUILTIN_FONT_ID || manager.is_ready(&settings.ui_font),
@@ -5264,5 +5286,51 @@ mod tests {
         );
         let opacity = out.shapes.iter().find_map(|c| find_statistics_opacity(&c.shape));
         assert_eq!(opacity, Some(1.0), "expected reader overlay bar text at full opacity on frame 1");
+    }
+
+    #[test]
+    fn settings_sections_collapse_every_time_settings_opens() {
+        let ctx = egui::Context::default();
+        let mut t = 1.0_f64;
+        let mut run = |epoch: u64, events: Vec<Event>| -> (bool, egui::Rect) {
+            t += 0.05;
+            let mut body_shown = false;
+            let mut header_rect = egui::Rect::NOTHING;
+            let input = RawInput {
+                time: Some(t),
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(400.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.push_id(("settings-session", epoch), |ui| {
+                        let resp = egui::CollapsingHeader::new("Appearance").default_open(false).show(ui, |ui| {
+                            ui.label("Auto");
+                            body_shown = true;
+                        });
+                        header_rect = resp.header_response.rect;
+                    });
+                });
+            });
+            out.textures_delta.clear();
+            (body_shown, header_rect)
+        };
+
+        // Opening Settings (epoch 1): section starts collapsed
+        let (shown, rect) = run(1, vec![]);
+        assert!(!shown);
+
+        // Clicking header expands section during epoch 1
+        let click_pos = rect.center();
+        run(1, vec![Event::PointerMoved(click_pos)]);
+        run(1, vec![Event::PointerButton { pos: click_pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        run(1, vec![Event::PointerButton { pos: click_pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        let (shown, _) = run(1, vec![]);
+        assert!(shown);
+
+        // Reopening Settings (epoch 2): section starts collapsed again
+        let (shown, _) = run(2, vec![]);
+        assert!(!shown);
     }
 }
